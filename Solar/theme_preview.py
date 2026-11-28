@@ -183,7 +183,9 @@ class ThemePreview(QFrame):
         tc = ThemeColors.from_theme_manager(manager, theme_name)
         line_height = ed.SendScintilla(SCI_TEXTHEIGHT, 0)
         manager.apply_fold_icons(
-            ed, tc.editor_bg_color, tc.fg_color, line_height)
+            ed, tc.editor_bg_color, tc.fg_color, line_height,
+            dpr=ed.devicePixelRatioF(),
+            width=FOLD_ICON_SIZE)
 
         # Демо: caret-line и выделение
         colors = theme.get("colors", {})

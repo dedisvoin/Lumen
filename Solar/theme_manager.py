@@ -163,30 +163,34 @@ FOLD_MARKERS = (
 
 
 def _fold_icon(kind: str, fill: QColor, outline: QColor,
-               width: int = FOLD_ICON_SIZE, height: Optional[int] = None) -> QPixmap:
-    """Рисует иконку фолдинга с антиалиасингом.
+               width: int = FOLD_ICON_SIZE, height: Optional[int] = None,
+               dpr: float = 1.0) -> QPixmap:
+    """Рисует иконку фолдинга для Scintilla-маркера.
 
-    Рендерим в scale-раз больше и плавно уменьшаем — так мелкие иконки
-    получаются чёткими, без «лесенок» встроенных маркеров Scintilla.
+    Важно: Scintilla ожидает pixmap в пикселях маркера, поэтому возвращаем
+    pixmap точного размера (width x height) без devicePixelRatio-метаданных,
+    иначе при HiDPI/зуме маркер переполняет строку и наезжает на соседние.
+    Для качества рендерим с supersampling и уменьшаем.
     """
-    h = width if height is None else height
-    scale = 1
-    bw, bh = width * scale, h * scale
+    w = max(1, int(width))
+    h = max(1, int(height if height is not None else width))
+    ss = max(2, int(float(dpr) + 0.9999), 2)
+    bw, bh = w * ss, h * ss
 
     pm = QPixmap(bw, bh)
     pm.fill(fill)
 
     p = QPainter(pm)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
-    #p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
 
-    pen = QPen(outline, max(1, scale * 1))
+    pen = QPen(outline, float(ss))
     pen.setCapStyle(Qt.PenCapStyle.FlatCap)
     pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
     p.setPen(pen)
     p.setBrush(QColor(fill))
 
-    cx, cy = bw / 2.0, bh / 2.0
+    cx = bw / 2.0
+    cy = bh / 2.0
 
     def hline(x1, x2, y):
         p.drawLine(QPointF(x1, y), QPointF(x2, y))
@@ -195,37 +199,32 @@ def _fold_icon(kind: str, fill: QColor, outline: QColor,
         p.drawLine(QPointF(x, y1), QPointF(x, y2))
 
     if kind in ("closed", "open", "closed_connected", "open_connected"):
-        # Кружок с плюсом/минусом, отцентрированный по высоте строки.
-        # У свернутых блоков (closed) линию дерева не рисуем — только кружок;
-        # у развёрнутых (open) линия продолжается к детям.
-        r = bw * 0.4
-        cy = bh / 2.0
+        r = min(bw * 0.40, (bh - 2.0 * ss) * 0.5)
+        r = max(1.5 * ss, r)
         if kind == "open":
-            vline(cx, bh / 2, bh)          # линия вниз — к детям
+            vline(cx, cy + r, bh)
         elif kind != "closed":
-            vline(cx, 0, bh)               # линия сквозь всю ячейку
+            vline(cx, 0, bh)
         p.drawEllipse(QRectF(cx - r, cy - r, 2 * r, 2 * r))
-        arm = r * 0.50
+        arm = max(1.0 * ss, r * 0.50)
         if kind.startswith("closed"):
-            vline(cx, cy - arm, cy + arm)   # вертикаль плюса
-        hline(cx - arm, cx + arm, cy)       # горизонталь (+/−)
+            vline(cx, cy - arm, cy + arm)
+        hline(cx - arm, cx + arm, cy)
 
     elif kind == "midtail":
-        # «├»: вертикаль на всю высоту + ручка вправо
         vline(cx, 0, bh)
         hline(cx, bw, cy)
     elif kind == "tail":
-        # «└»: уголок
         vline(cx, 0, cy)
         hline(cx, bw, cy)
     elif kind == "sub":
-        # «|»: вертикаль на всю высоту + ручка вправо
-        vline(cx, 0, cy*2)
+        vline(cx, 0, bh)
     p.end()
 
-    return pm.scaled(width, h,
-                     Qt.AspectRatioMode.IgnoreAspectRatio,
-                     Qt.TransformationMode.SmoothTransformation)
+    if ss != 1:
+        pm = pm.scaled(w, h, Qt.AspectRatioMode.IgnoreAspectRatio,
+                       Qt.TransformationMode.SmoothTransformation)
+    return pm
 
 
 # ----------------------------------------------------------------------
@@ -259,18 +258,16 @@ class ThemeManager:
         return list(self.themes.keys())
 
     def apply_fold_icons(self, editor: QsciScintilla, fill: QColor,
-                         outline: QColor, line_height: int = 12):
-        """Заменяет встроенные маркеры фолдинга на отрисованные иконки.
-
-        fill    — цвет заливки (фон fold-маржина, чтобы кружки сливались с ним),
-        outline — цвет линий и символов.
-        """
+                         outline: QColor, line_height: int = 12,
+                         dpr: float = 1.0, width: int = FOLD_ICON_SIZE):
+        """Заменяет встроенные маркеры фолдинга на отрисованные HiDPI-иконки."""
+        width = max(1, int(width))
+        height = max(1, int(line_height))
         for marker_id, kind in FOLD_MARKERS:
-            # Все иконки — на всю высоту строки, чтобы хвосты и уголки
-            # стыковались в непрерывные линии дерева
             pm = _fold_icon(kind, fill, outline,
-                            width=FOLD_ICON_SIZE,
-                            height=max(line_height, FOLD_ICON_SIZE))
+                            width=width,
+                            height=height,
+                            dpr=dpr)
             editor.markerDefine(pm, marker_id)
 
     def apply_theme(self, editor: QsciScintilla, theme_name: str,

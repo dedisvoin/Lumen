@@ -38,6 +38,7 @@ from Solar.scintilla_constants import (
     SCI_TEXTWIDTH, SCI_GETCHARAT, SCI_GETLINEENDPOSITION,
     SCI_TEXTHEIGHT, SCI_COLOURISE, SCI_GETSTYLEAT,
     SCI_POINTXFROMPOSITION, SCI_POINTYFROMPOSITION,
+    SCI_SETFIRSTVISIBLELINE, SCI_LINESONSCREEN,
     SCI_SETCURSOR, SC_CURSORNORMAL, SC_CURSORHAND,
     SCI_SETCARETSTYLE,
     SCI_INSERTTEXT, SCI_DELETERANGE,
@@ -963,6 +964,12 @@ class LspEditorBridge(QObject):
         ed = self.editor
         pos = min(pos, ed.SendScintilla(SCI_GETLENGTH))
         ed.SendScintilla(SCI_GOTOPOS, pos)
+        line = ed.SendScintilla(SCI_LINEFROMPOSITION, pos)
+        first = ed.SendScintilla(SCI_GETFIRSTVISIBLELINE)
+        lines_on_screen = ed.SendScintilla(SCI_LINESONSCREEN)
+        # Центрируем по видимым строкам (учитывает фолдинг).
+        target_first = max(0, line - lines_on_screen // 2)
+        ed.SendScintilla(SCI_SETFIRSTVISIBLELINE, target_first)
         ed.SendScintilla(SCI_SCROLLCARET)
         self._flash_definition(ed, pos)
         ed.setFocus()

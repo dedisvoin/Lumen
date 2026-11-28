@@ -99,6 +99,7 @@ class CodeEditor(QsciScintilla):
         self._current_lexer: Optional[QsciLexer] = None
         self._margin_font: QFont = QFont(code_font_family(), 11)
         self.is_read_only: bool = False
+        self._font_size = CODE_FONT_SIZE
 
         self.setUtf8(True)
         self.setEolMode(QsciScintilla.EolMode.EolUnix)
@@ -164,7 +165,11 @@ class CodeEditor(QsciScintilla):
         self.setMarginLineNumbers(2, True)
         # Fold-маргин (margin 3)
         self.setFolding(QsciScintilla.FoldStyle.CircledTreeFoldStyle, 3)
-        self.setMarginWidth(3, FOLD_ICON_SIZE)  # фиксируем ширину fold-маржина под иконки
+        self._fold_margin_base = FOLD_ICON_SIZE
+        self._show_fold_margin = True
+        self._fold_icon_size_key = None
+        self._fold_rebuild_pending = False
+        self.setMarginWidth(3, self._fold_margin_width())  # ширина fold-маржина (зумируется)
 
         # QSS контекстного меню (правая кнопка) — попапы не наследуют
         # стиль главного окна, собираем из темы в apply_theme
@@ -219,8 +224,6 @@ class CodeEditor(QsciScintilla):
         # (find bar, snippets, LSP go-to) настраиваются явно.
         for _ind in range(32):
             self.SendScintilla(SCI_INDICSETSTYLE, _ind, INDIC_HIDDEN)
-
-        self._font_size = CODE_FONT_SIZE
 
         self._default_font = QFont(code_font_family(), CODE_FONT_SIZE)
         self._default_font.setFixedPitch(True)
@@ -597,7 +600,8 @@ class CodeEditor(QsciScintilla):
         так что переключение в Apply не пересобирает маркеры и не трогает
         уже свёрнутые блоки.
         """
-        self.setMarginWidth(3, FOLD_ICON_SIZE if show else 0)
+        self._show_fold_margin = bool(show)
+        self.setMarginWidth(3, self._fold_margin_width() if self._show_fold_margin else 0)
 
     def apply_fold_on_open(self):
         """Сворачивание при открытии файла (настройка editor.fold_on_open).
@@ -633,6 +637,11 @@ class CodeEditor(QsciScintilla):
 
     # --- zoom через изменение размера шрифта ---
 
+    def _fold_margin_width(self) -> int:
+        """Ширина fold-маргина, масштабируется как bookmark-маргин."""
+        return max(self._fold_margin_base, int(round(
+            self._fold_margin_base * self._font_size / CODE_FONT_SIZE)))
+
     def _apply_font_size(self):
         """Применяет _font_size ко всем шрифтам редактора."""
         self._lsp_bridge.hide_popup()
@@ -658,7 +667,10 @@ class CodeEditor(QsciScintilla):
         self._margin_font.setFixedPitch(True)
         self.setMarginsFont(self._margin_font)
         self.update_margin_width()
-        self._rebuild_fold_icons()
+        self.setMarginWidth(3, self._fold_margin_width() if self._show_fold_margin else 0)
+        # Перерисовка после relayout: высота строки Scintilla обновляется не сразу.
+        QTimer.singleShot(0, self._rebuild_fold_icons)
+        QTimer.singleShot(30, self._rebuild_fold_icons)
         # Шрифт списка автодополнения тоже следует за зумом
         if self._current_theme:
             self._completion.apply_theme(self._current_theme)
@@ -670,15 +682,30 @@ class CodeEditor(QsciScintilla):
 
     def _rebuild_fold_icons(self):
         """Пересобирает иконки фолдинга под текущую тему и высоту строки."""
-        if not self._current_theme:
+        self._fold_rebuild_pending = False
+        try:
+            if not self._current_theme:
+                return
+        except RuntimeError:
             return
         tc = ThemeColors.from_theme_manager(
             self.theme_manager, self._current_theme
         )
-        # SCI_TEXTHEIGHT: высота строки в пикселях
-        line_height = self.SendScintilla(SCI_TEXTHEIGHT, 0)
+        line_height = self.textHeight(0) or self.SendScintilla(SCI_TEXTHEIGHT, 0) or 1
+        line_height = max(1, int(line_height))
+        width = self._fold_margin_width() if self._show_fold_margin else 0
+        dpr = self.devicePixelRatioF()
+        bg_name = tc.editor_bg_color.name()
+        fg_name = QColor(tc.fg).name() if tc.fg else tc.editor_bg_color.name()
+        key = (line_height, width, dpr, bg_name, fg_name)
+        if key == self._fold_icon_size_key:
+            return
+        self._fold_icon_size_key = key
+        if width <= 0:
+            return
         self.theme_manager.apply_fold_icons(
-            self, tc.editor_bg_color, tc.fg_color, line_height
+            self, tc.editor_bg_color, tc.fg_color, line_height,
+            dpr=dpr, width=width,
         )
 
     def zoomIn(self, *args):
@@ -710,6 +737,13 @@ class CodeEditor(QsciScintilla):
         # pre_paint прячет каретку Scintilla, если она лежит в сдвигаемой
         # inlay-области — иначе она рисуется на старом месте поверх оверлея.
         try:
+            lh = self.textHeight(0)
+            if lh > 0 and self._show_fold_margin:
+                key_h = int(lh)
+                if self._fold_icon_size_key is None or self._fold_icon_size_key[0] != key_h:
+                    if not self._fold_rebuild_pending:
+                        self._fold_rebuild_pending = True
+                        QTimer.singleShot(0, self._rebuild_fold_icons)
             self._lsp_bridge.pre_paint()
         except RuntimeError:
             pass
