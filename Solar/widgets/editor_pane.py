@@ -854,6 +854,34 @@ class EditorPane(QWidget):
         return self._add_tab_widget(widget, "Symbols",
                                     {"type": "symbols"})
 
+    def _take_lsp_servers_widget(self, data: dict,
+                                 source) -> Optional[LspServersWidget]:
+        """Отцепляет живой LspServersWidget от исходного таб-виджета."""
+        if not isinstance(source, QTabBar):
+            return None
+        tab_widget = source.parent()
+        if not isinstance(tab_widget, QTabWidget):
+            return None
+        idx = data.get("drag_index", -1)
+        if not (0 <= idx < tab_widget.count()):
+            return None
+        widget = tab_widget.widget(idx)
+        if not isinstance(widget, LspServersWidget):
+            return None
+        if data.get("widget_id") is not None and id(widget) != data["widget_id"]:
+            return None
+        tab_widget.removeTab(idx)
+        bar = tab_widget.tabBar()
+        if bar is not None:
+            bar._terminal_handed_off = True
+        return widget
+
+    def _add_lsp_servers_widget(self,
+                                widget: LspServersWidget) -> LspServersWidget:
+        """Добавляет живой LspServersWidget вкладкой (live-перенос)."""
+        return self._add_tab_widget(widget, "LSP Servers",
+                                    {"type": "lsp_servers"})
+
     def _take_codesnap_widget(self, data: dict, source):
         from PyQt6.QtWidgets import QTabBar, QTabWidget
         from Solar.codesnap.tab import CodeSnapTab
@@ -914,6 +942,12 @@ class EditorPane(QWidget):
             widget = self._take_symbols_widget(data, source)
             if widget is not None:
                 return self._add_symbols_widget(widget)
+            return
+
+        if data.get("type") == "lsp_servers":
+            widget = self._take_lsp_servers_widget(data, source)
+            if widget is not None:
+                return self._add_lsp_servers_widget(widget)
             return
 
         if data.get("type") == "codesnap":
@@ -1037,6 +1071,8 @@ class EditorPane(QWidget):
             elif isinstance(widget, DiagnosticsWidget):
                 widget.apply_theme(theme_name)
             elif isinstance(widget, SymbolsWidget):
+                widget.apply_theme(theme_name)
+            elif isinstance(widget, LspServersWidget):
                 widget.apply_theme(theme_name)
 
     def activate_editor(self, editor: CodeEditor) -> bool:

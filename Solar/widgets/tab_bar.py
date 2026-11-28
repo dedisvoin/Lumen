@@ -185,6 +185,9 @@ class DraggableTabBar(QTabBar):
             elif isinstance(widget, SymbolsWidget):
                 # Вкладка символов — такая же эфемерная, переносится живьём
                 tab_data["widget_id"] = id(widget)
+            elif isinstance(widget, LspServersWidget):
+                # Вкладка LSP-серверов — эфемерная, переносится живьём
+                tab_data["widget_id"] = id(widget)
         tab_data["title"] = tab_text
 
         mime = QMimeData()

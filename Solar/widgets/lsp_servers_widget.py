@@ -7,11 +7,11 @@ LspServersWidget — вкладка со списком LSP-серверов и 
 
 from typing import Optional
 
-from PyQt6.QtCore import Qt, QTimer, QRectF, QSize, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QFontMetrics, QPainter
+from PyQt6.QtCore import Qt, QTimer, QRectF, QSize
+from PyQt6.QtGui import QColor, QFont, QPainter, QTextOption
 from PyQt6.QtWidgets import (
-    QApplication, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
-    QPushButton, QSplitter, QTextEdit, QToolButton, QVBoxLayout, QWidget,
+    QAbstractItemView, QHBoxLayout, QHeaderView, QSplitter,
+    QTableWidget, QTableWidgetItem, QTextEdit, QToolButton, QVBoxLayout, QWidget,
 )
 
 from Solar.font_settings import code_font_family
@@ -74,30 +74,42 @@ class LspServersWidget(QWidget):
         self._ok = "#a6e3a1"
         self._warn = "#f9e2af"
         self._err = "#f38ba8"
+        self._selected_key = None
 
-        self._title = QLabel("LSP Servers")
-        self._title.setFont(QFont(code_font_family(), 10))
         self._refresh = _HoverButton(self)
         self._refresh.setText("Refresh")
         self._refresh.setToolTip("Refresh list")
         self._refresh.clicked.connect(self.refresh)
 
         header = QHBoxLayout()
-        header.addWidget(self._title)
         header.addStretch(1)
         header.addWidget(self._refresh)
 
-        self._list = QListWidget()
-        self._list.setFont(QFont(code_font_family(), 9))
-        self._list.currentItemChanged.connect(self._on_select)
+        self._table = QTableWidget(0, 4)
+        self._table.horizontalHeader().setVisible(False)
+        self._table.verticalHeader().setVisible(False)
+        self._table.setShowGrid(False)
+        self._table.setAlternatingRowColors(False)
+        self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self._table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self._table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self._table.setFont(QFont(code_font_family(), 9))
+        self._table.horizontalHeader().setStretchLastSection(True)
+        self._table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self._table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self._table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self._table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self._table.itemSelectionChanged.connect(self._on_select)
 
         self._log = QTextEdit()
         self._log.setReadOnly(True)
         self._log.setFont(QFont(code_font_family(), 9))
-        self._log.setLineWrapMode(QTextEdit.LineWrapMode.NoWrap)
+        self._log.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
+        self._log.setWordWrapMode(QTextOption.WrapMode.WrapAnywhere)
 
         self._split = QSplitter(Qt.Orientation.Vertical)
-        self._split.addWidget(self._list)
+        self._split.setHandleWidth(1)
+        self._split.addWidget(self._table)
         self._split.addWidget(self._log)
         self._split.setSizes([200, 400])
 
@@ -132,21 +144,62 @@ class LspServersWidget(QWidget):
         self._theme_name = theme_name
         tc = ThemeColors.from_theme_manager(self._theme_manager, theme_name)
         self._fg = tc.fg
-        self._muted = tc.comment if tc.comment else tc.fg
-        self._accent = tc.accent if tc.accent else tc.fg
+        self._muted = tc.muted or tc.fg
+        self._accent = tc.accent or tc.fg
+        self._ok = getattr(tc, "success", None) or tc.accent or "#a6e3a1"
+        self._warn = tc.warning or "#f9e2af"
+        self._err = tc.error or "#f38ba8"
+        bg = tc.editor_bg_color.name()
         hover = QColor(self._fg)
         hover.setAlpha(20)
         self._refresh.set_hover_color(hover)
-        self.setStyleSheet(f"QWidget {{ background: {tc.bg}; color: {self._fg}; }}")
-        self._list.setStyleSheet(
-            f"QListWidget {{ background: {tc.bg}; color: {self._fg}; border: none; }}"
-            + scrollbar_qss(tc)
+        self._refresh.setStyleSheet(
+            f"QToolButton {{ color: {self._fg}; border: none; background: transparent;"
+            f" padding: 2px 8px; }}"
         )
-        self._log.setStyleSheet(
-            f"QTextEdit {{ background: {tc.bg}; color: {self._fg}; border: none; }}"
-            + scrollbar_qss(tc)
-        )
-        self._title.setStyleSheet(f"color: {self._fg};")
+        self.setStyleSheet(f"""
+            LspServersWidget {{
+                background: {bg};
+                color: {self._fg};
+            }}
+            QLabel {{
+                color: {self._fg};
+                background: transparent;
+            }}
+            QTableWidget {{
+                background: {bg};
+                color: {self._fg};
+                border: none;
+                outline: none;
+                gridline-color: transparent;
+            }}
+            QTableWidget::item {{
+                padding: 2px 6px;
+                border: none;
+            }}
+            QTableWidget::item:selected {{
+                background: {tc.selection or tc.accent or self._muted};
+                color: {self._fg};
+            }}
+            QHeaderView::section {{
+                background: {bg};
+                color: {self._muted};
+                border: none;
+                padding: 4px 6px;
+            }}
+            QTextEdit {{
+                background: {bg};
+                color: {self._fg};
+                border: none;
+            }}
+            QSplitter::handle {{
+                background: {tc.border};
+            }}
+            QSplitter::handle:vertical {{
+                height: 1px;
+            }}
+        """ + scrollbar_qss(bg, QColor(self._fg)))
+        pass
         self.refresh()
 
     def showEvent(self, event):
@@ -159,43 +212,81 @@ class LspServersWidget(QWidget):
         super().hideEvent(event)
         self._timer.stop()
 
+    def _status_key(self, st: dict) -> tuple:
+        return (st.get("language_id") or "", st.get("root") or "")
+
+    def _state_color(self, state: str) -> QColor:
+        if state == "running":
+            return QColor(self._ok)
+        if state == "starting":
+            return QColor(self._warn)
+        if state == "error":
+            return QColor(self._err)
+        return QColor(self._muted)
+
     def refresh(self):
-        self._list.clear()
         try:
             manager = get_lsp_manager()
             statuses = manager.lsp_statuses()
         except Exception:
             statuses = []
+
+        current_row = self._table.currentRow()
+        if 0 <= current_row < self._table.rowCount():
+            cur = self._table.item(current_row, 0)
+            st = cur.data(Qt.ItemDataRole.UserRole) if cur else None
+            if isinstance(st, dict):
+                self._selected_key = self._status_key(st)
+
+        self._table.blockSignals(True)
+        self._table.setRowCount(0)
         if not statuses:
-            item = QListWidgetItem("No LSP servers running/configured")
-            item.setForeground(QColor(self._muted))
-            self._list.addItem(item)
-            self._log.clear()
+            self._table.setRowCount(1)
+            msg = QTableWidgetItem("No LSP servers configured")
+            msg.setForeground(QColor(self._muted))
+            msg.setFlags(msg.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            self._table.setItem(0, 0, msg)
+            for col in range(1, 4):
+                empty = QTableWidgetItem("")
+                empty.setFlags(empty.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                self._table.setItem(0, col, empty)
+            self._table.setSpan(0, 0, 1, 4)
+            self._table.blockSignals(False)
+            self._selected_key = None
+            self._log.setPlainText("No logs available")
             return
-        for st in statuses:
+
+        self._table.clearSpans()
+        self._table.setRowCount(len(statuses))
+        select_row = 0
+        for i, st in enumerate(statuses):
             server = st.get("server") or "?"
             lang = st.get("language_id") or "?"
             state = st.get("state") or "?"
             err = st.get("error") or ""
-            text = f"{server}  •  {lang}  •  {state}"
-            if err and state == "error":
-                text += "  (error)"
-            item = QListWidgetItem(text)
-            if state == "running":
-                item.setForeground(QColor(self._ok))
-            elif state == "starting":
-                item.setForeground(QColor(self._warn))
-            elif state == "error":
-                item.setForeground(QColor(self._err))
-            else:
-                item.setForeground(QColor(self._muted))
-            item.setData(Qt.ItemDataRole.UserRole, st)
-            self._list.addItem(item)
-        if self._list.count() > 0 and self._list.currentRow() < 0:
-            self._list.setCurrentRow(0)
-        self._on_select(self._list.currentItem(), None)
+            root = st.get("root") or ""
+            values = [server, lang, state, root]
+            for col, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                if col == 2:
+                    item.setForeground(self._state_color(state))
+                else:
+                    item.setForeground(QColor(self._fg))
+                tip = err or " | ".join(values)
+                item.setToolTip(tip)
+                item.setData(Qt.ItemDataRole.UserRole, st)
+                self._table.setItem(i, col, item)
+            if self._selected_key and self._status_key(st) == self._selected_key:
+                select_row = i
 
-    def _on_select(self, item: Optional[QListWidgetItem], _prev):
+        self._table.selectRow(select_row)
+        self._table.blockSignals(False)
+        self._on_select()
+
+    def _on_select(self):
+        row = self._table.currentRow()
+        item = self._table.item(row, 0) if row >= 0 else None
         if item is None:
             self._log.clear()
             return
@@ -203,18 +294,58 @@ class LspServersWidget(QWidget):
         if not isinstance(st, dict):
             self._log.clear()
             return
+        self._selected_key = self._status_key(st)
         try:
             manager = get_lsp_manager()
-            session = None
-            for key, s in sorted(manager._sessions.items()):
-                if key[0] == (st.get("language_id") or ""):
-                    session = s
-                    break
-            text = ""
+            session = manager._sessions.get(
+                (st.get("language_id") or "", st.get("root") or ""))
+            parts = []
+            server = st.get("server") or "?"
+            lang = st.get("language_id") or "?"
+            state = st.get("state") or "?"
+            root = st.get("root") or ""
+            parts.append(f"Server: {server}")
+            parts.append(f"Language: {lang}")
+            parts.append(f"State: {state}")
+            if root:
+                parts.append(f"Root: {root}")
+            err = st.get("error") or ""
+            if err:
+                parts.append("")
+                parts.append("Error:")
+                parts.append(err)
+            stderr = session.stderr_text().strip() if session is not None else ""
+            trace = ""
             if session is not None:
-                text = session.stderr_text() or ""
-            if not text:
-                text = st.get("error") or "No logs available"
-            self._log.setPlainText(text)
+                try:
+                    trace = session.trace_text().strip()
+                except Exception:
+                    trace = ""
+            if trace:
+                parts.append("")
+                parts.append("trace:")
+                parts.append(trace)
+            if stderr:
+                parts.append("")
+                parts.append("stderr:")
+                parts.append(stderr)
+            if not err and not trace and not stderr:
+                parts.append("")
+                if session is None:
+                    parts.append("No active session / no logs available")
+                else:
+                    parts.append("No logs available")
+            text = "\n".join(parts)
+            sb = self._log.verticalScrollBar()
+            at_bottom = sb.value() >= (sb.maximum() - 4)
+            old_value = sb.value()
+            if self._log.toPlainText() != text:
+                self._log.setPlainText(text)
+                if at_bottom:
+                    sb.setValue(sb.maximum())
+                else:
+                    sb.setValue(min(old_value, sb.maximum()))
         except Exception as e:
-            self._log.setPlainText(str(e))
+            text = str(e)
+            if self._log.toPlainText() != text:
+                self._log.setPlainText(text)

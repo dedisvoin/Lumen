@@ -11,6 +11,7 @@ import logging
 import os
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
@@ -85,6 +86,11 @@ class LspServer(QObject):
         self._err_reader = threading.Thread(target=self._err_loop, daemon=True)
         self._err_reader.start()
 
+        # Трасса JSON-RPC: запросы/ответы/уведомления для вкладки LSP Servers.
+        self._trace_lines: List[str] = []
+        self._trace_lock = threading.Lock()
+        self._trace_limit = 600
+
         self._next_id = 1  # 0 занят под initialize
         self._pending: Dict[int, Callable[[Optional[dict]], None]] = {}
         self._versions: Dict[str, int] = {}
@@ -106,6 +112,9 @@ class LspServer(QObject):
                 "hover": {"contentFormat": ["plaintext", "markdown"]},
                 "definition": {},
                 "rename": {},
+                "documentSymbol": {
+                    "hierarchicalDocumentSymbolSupport": True,
+                },
             }
         }
         if config.pull_diagnostics:
@@ -167,6 +176,23 @@ class LspServer(QObject):
         with self._err_lock:
             return "\n".join(self._stderr_lines)
 
+    def trace_text(self) -> str:
+        """Последние строки трассы JSON-RPC (requests/responses/notifications)."""
+        with self._trace_lock:
+            return "\n".join(self._trace_lines)
+
+    def _trace(self, direction: str, msg: dict):
+        try:
+            payload = json.dumps(msg, ensure_ascii=False, separators=(",", ":"))
+        except Exception:
+            payload = repr(msg)
+        if len(payload) > 4000:
+            payload = payload[:4000] + "…<truncated>"
+        line = f"{time.strftime('%H:%M:%S')} {direction} {payload}"
+        with self._trace_lock:
+            self._trace_lines.append(line)
+            del self._trace_lines[:-self._trace_limit]
+
     def _read_loop(self):
         stream = self._proc.stdout
         content_length = None
@@ -203,6 +229,7 @@ class LspServer(QObject):
     # --- приём сообщений (главный поток; сигнал message — queued) ---
 
     def _on_message(self, msg: dict):
+        self._trace("<-", msg)
         if "method" in msg:
             method = msg["method"]
             if method == "textDocument/publishDiagnostics":
@@ -279,6 +306,7 @@ class LspServer(QObject):
     # --- отправка ---
 
     def _send(self, msg: dict):
+        self._trace("->", msg)
         try:
             self._proc.stdin.write(encode(msg))
             self._proc.stdin.flush()

@@ -84,19 +84,51 @@ class LspManager(QObject):
             {language_id, server, state, error, root}
 
         state: "running" — сессия есть и initialize завершён;
-               "error" — сессия завершилась с ошибкой (или не стартовала);
-               "not_started" — для языка есть конфиг, но сессии ещё нет.
+               "starting" — сессия создана, но initialize ещё не завершён;
+               "error" — есть ошибка запуска/работы сервера;
+               "not_started" — для языка есть конфиг, но сессии ещё нет;
+               "disabled" — LSP глобально выключен.
         """
+        from Solar.lexers.registry import lsp_language_ids
+
         out: List[dict] = []
+        seen = set()
         for (lang, root), session in sorted(self._sessions.items()):
+            err = self._errors.get(lang) or ""
             state = "running" if session.ready else "starting"
+            if err and not session.ready:
+                state = "error"
             out.append({
                 "language_id": lang,
                 "server": (session.config.server_name
                            or os.path.basename(session.config.command[0])),
                 "state": state,
-                "error": self._errors.get(lang) or "",
+                "error": err,
                 "root": root,
+            })
+            seen.add(lang)
+
+        for lang in lsp_language_ids():
+            if lang in seen:
+                continue
+            cfg = lsp_config(lang, ignore_enabled=True)
+            if cfg is None:
+                continue
+            err = self._errors.get(lang) or ""
+            if lsp_config(lang) is None:
+                state = "disabled"
+            elif err:
+                state = "error"
+            else:
+                state = "not_started"
+            out.append({
+                "language_id": lang,
+                "server": (cfg.server_name
+                           or (os.path.basename(cfg.command[0])
+                               if cfg.command else "?")),
+                "state": state,
+                "error": err,
+                "root": "",
             })
         return out
 

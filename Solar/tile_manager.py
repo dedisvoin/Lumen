@@ -542,7 +542,14 @@ class TileManager:
                                 active = n
                             tabs.append({"type": "lsp_servers"})
                         else:
-                            continue
+                            td = w.tabs.tabBar().tabData(i)
+                            tab_type = td.get("type") if isinstance(td, dict) else None
+                            if tab_type in ("diagnostics", "symbols", "lsp_servers"):
+                                if i == cur:
+                                    active = n
+                                tabs.append({"type": tab_type})
+                            else:
+                                continue
                         n += 1
                     if not tabs:
                         return None
@@ -650,6 +657,10 @@ class TileManager:
                     continue
                 if tab_type == "symbols":
                     pane.add_symbols_tab(activate=(j == active))
+                    j += 1
+                    continue
+                if tab_type == "lsp_servers":
+                    pane.add_lsp_servers_tab(activate=(j == active))
                     j += 1
                     continue
                 if tab_type == "terminal":

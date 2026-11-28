@@ -11,11 +11,12 @@ enums, namespace'ы) активного редактора.
 
 import html
 import os
+import re
 
-from PyQt6.QtCore import Qt, QEvent, QPoint, QSize, QTimer
+from PyQt6.QtCore import Qt, QEvent, QPoint, QRect, QSize, QTimer
 from PyQt6.QtGui import (
     QAbstractTextDocumentLayout, QColor, QFont, QFontMetrics, QPalette,
-    QPainter, QTextDocument, QTextOption,
+    QPainter, QPixmap, QTextDocument, QTextOption,
 )
 from PyQt6.QtWidgets import (
     QAbstractItemView, QApplication, QHeaderView, QHBoxLayout, QLabel,
@@ -39,6 +40,41 @@ _REFRESH_MS = 800          # период автообновления, пока
 _SYMBOL_NAV_ROLE = Qt.ItemDataRole.UserRole  # (editor, byte_pos, start, file_uri)
 _PLAIN_ROLE = Qt.ItemDataRole.UserRole + 1  # текст без разметки (для элизии)
 _DEPTH_ROLE = Qt.ItemDataRole.UserRole + 2  # глубина вложенности
+_KIND_ROLE = Qt.ItemDataRole.UserRole + 3   # LSP SymbolKind
+_NAME_ROLE = Qt.ItemDataRole.UserRole + 4   # имя символа (для C++ подсветки)
+
+_CPP_KIND_LABEL = {
+    1: "file", 2: "module", 3: "namespace", 4: "package", 5: "class",
+    6: "method", 7: "property", 8: "field", 9: "constructor", 10: "enum",
+    11: "interface", 12: "function", 13: "variable", 14: "constant",
+    22: "enum member", 23: "struct", 24: "event", 25: "operator",
+    26: "type param",
+}
+
+# LSP SymbolKind -> стиль токена Solar (для C++ подсветки имени/категории)
+_SYMBOL_KIND_STYLE = {
+    1: "variable", 2: "ns", 3: "ns", 4: "ns", 5: "class",
+    6: "func", 7: "variable", 8: "variable", 9: "func", 10: "type",
+    11: "class", 12: "func", 13: "variable", 14: "lit",
+    22: "lit", 23: "class", 24: "variable", 25: "func",
+    26: "type",
+}
+
+_CPP_TYPE_WORDS = {
+    "void", "bool", "char", "short", "int", "long", "float", "double",
+    "signed", "unsigned", "auto", "size_t", "ssize_t", "ptrdiff_t",
+    "intptr_t", "uintptr_t", "wchar_t", "char8_t", "char16_t", "char32_t",
+    "int8_t", "int16_t", "int32_t", "int64_t",
+    "uint8_t", "uint16_t", "uint32_t", "uint64_t",
+}
+
+_CPP_KEYWORDS = {
+    "const", "constexpr", "consteval", "constinit", "static", "inline",
+    "virtual", "explicit", "friend", "mutable", "volatile", "noexcept",
+    "override", "final", "typename", "template", "class", "struct",
+    "enum", "union", "namespace", "using", "typedef", "public", "private",
+    "protected", "operator", "extern", "register", "thread_local",
+}
   
 _CELL_PAD = 6             # горизонтальный отступ текста в ячейке, px
 
@@ -47,7 +83,7 @@ _SPAN_STYLE = {
     "kw": ("keyword", "#c678dd"),
     "mod": ("modifier", "#c678dd"),
     "type": ("type", "#61afef"),
-    "ns": ("class_name", "#61afef"),
+    "ns": ("namespace", "#56b6c2"),
     "lit": ("literal", "#94e2d5"),
     "dir": ("directive", "#f392a8"),
     "obj": ("variable", None),
@@ -86,40 +122,81 @@ class _SymbolDelegate(QStyledItemDelegate):
         self.initStyleOption(opt, index)
         painter.save()
         painter.setClipRect(opt.rect)
-        if ((opt.state & QStyle.StateFlag.State_MouseOver)
-                or index.row() == self._widget._hover_row):
+        hovered = ((opt.state & QStyle.StateFlag.State_MouseOver)
+                   or index.row() == self._widget._hover_row)
+        if hovered:
             painter.fillRect(opt.rect, self._widget._hover_bg)
+
         plain = index.data(_PLAIN_ROLE)
+        width = max(10, opt.rect.width() - _CELL_PAD)
+        hover_name = self._widget._hover_bg.name(QColor.NameFormat.HexArgb)
+        dpr = max(1.5, float(self._widget.devicePixelRatioF()))
         if plain is None:
-            # колонка без подписей (номер строки) — рисуем напрямую
-            t = index.data(Qt.ItemDataRole.DisplayRole) or ""
+            text = index.data(Qt.ItemDataRole.DisplayRole) or ""
             fm = QFontMetrics(opt.font)
-            elided = fm.elidedText(
-                t, Qt.TextElideMode.ElideRight, opt.rect.width() - _CELL_PAD)
-            painter.setPen(QColor(self.fg))
-            y = opt.rect.top() + (opt.rect.height() - fm.height()) / 2 \
-                + fm.ascent()
-            painter.drawText(
-                int(opt.rect.left() + _CELL_PAD), int(y), elided)
-            painter.restore()
-            return
-        depth = int(index.data(_DEPTH_ROLE) or 0)
-        html = self._widget._detail_html(
-            self._elided_plain(opt, index), depth)
-        doc = QTextDocument()
-        doc.setDocumentMargin(0)
-        doc.setDefaultFont(opt.font)
-        tw = QTextOption()
-        tw.setWrapMode(QTextOption.WrapMode.NoWrap)
-        doc.setDefaultTextOption(tw)
-        doc.setTextWidth(opt.rect.width())
-        doc.setHtml(html)
-        y = opt.rect.top() + (opt.rect.height() - doc.size().height()) / 2
-        painter.translate(
-            QPoint(int(opt.rect.left() + _CELL_PAD), int(max(y, 0))))
-        ctx = QAbstractTextDocumentLayout.PaintContext()
-        ctx.palette.setColor(QPalette.ColorRole.Text, QColor(self.fg))
-        doc.documentLayout().draw(painter, ctx)
+            elided = fm.elidedText(text, Qt.TextElideMode.ElideRight, width)
+            key = ("plain", elided, opt.font.key(), self.fg, hovered, hover_name, dpr)
+        else:
+            depth = int(index.data(_DEPTH_ROLE) or 0)
+            kind = int(index.data(_KIND_ROLE) or 0)
+            name = index.data(_NAME_ROLE) or ""
+            elided = QFontMetrics(opt.font).elidedText(
+                plain, Qt.TextElideMode.ElideRight, width)
+            key = ("sym", elided, depth, kind, name, opt.font.key(), self.fg, hovered, hover_name, dpr)
+
+        size = opt.rect.size()
+        pix = self._widget._paint_cache.get(key)
+        if pix is None or abs(pix.devicePixelRatio() - dpr) > 0.01 or pix.height() != int(size.height() * dpr):
+            pix = QPixmap(size * dpr)
+            pix.setDevicePixelRatio(dpr)
+            pix.fill(Qt.GlobalColor.transparent)
+            pp = QPainter(pix)
+            try:
+                logical_rect = QRect(0, 0, size.width(), size.height())
+                if hovered:
+                    pp.fillRect(logical_rect, self._widget._hover_bg)
+                if plain is None:
+                    fm = QFontMetrics(opt.font)
+                    pp.setPen(QColor(self.fg))
+                    y = (size.height() - fm.height()) / 2 + fm.ascent()
+                    pp.drawText(int(_CELL_PAD), int(y), elided)
+                else:
+                    html = self._widget._detail_html(elided, depth, kind, name)
+                    doc = QTextDocument()
+                    doc.setDocumentMargin(0)
+                    doc.setDefaultFont(opt.font)
+                    tw = QTextOption()
+                    tw.setWrapMode(QTextOption.WrapMode.NoWrap)
+                    doc.setDefaultTextOption(tw)
+                    doc.setTextWidth(size.width())
+                    doc.setHtml(html)
+                    y = (size.height() - doc.size().height()) / 2
+                    pp.translate(QPoint(int(_CELL_PAD), int(max(y, 0))))
+                    ctx = QAbstractTextDocumentLayout.PaintContext()
+                    ctx.palette.setColor(QPalette.ColorRole.Text, QColor(self.fg))
+                    doc.documentLayout().draw(pp, ctx)
+            finally:
+                pp.end()
+            self._widget._paint_cache[key] = pix
+            if len(self._widget._paint_cache) > 512:
+                self._widget._paint_cache.clear()
+        elif pix.width() != int(size.width() * dpr):
+            # Resize: elided text same, reuse content on new-sized pixmap.
+            new_pix = QPixmap(size * dpr)
+            new_pix.setDevicePixelRatio(dpr)
+            new_pix.fill(Qt.GlobalColor.transparent)
+            pp = QPainter(new_pix)
+            try:
+                logical_rect = QRect(0, 0, size.width(), size.height())
+                if hovered:
+                    pp.fillRect(logical_rect, self._widget._hover_bg)
+                pp.drawPixmap(0, 0, pix)
+            finally:
+                pp.end()
+            pix = new_pix
+            self._widget._paint_cache[key] = pix
+
+        painter.drawPixmap(opt.rect.topLeft(), pix)
         painter.restore()
 
     def sizeHint(self, option, index):
@@ -161,6 +238,7 @@ class SymbolsWidget(QWidget):
             0, QHeaderView.ResizeMode.Stretch)
         self._hover_bg = QColor("#26303f")
         self._hover_row = -1
+        self._paint_cache = {}
         self._table.setMouseTracking(True)
         self._table.viewport().setMouseTracking(True)
         self._table.viewport().installEventFilter(self)
@@ -253,18 +331,59 @@ class SymbolsWidget(QWidget):
                 "func": self._accent, "com": self._muted,
                 "punct": self._muted}.get(style, self._fg)
 
-    def _detail_html(self, text: str, depth: int = 0) -> str:
-        """Подпись символа -> HTML: Lumen-токены, цвета как в hover-попапе.
-
-        Строка начинается с `<span>`: QTableWidgetItem рендерит HTML только
-        если текст начинается с тега (отступы `&nbsp;` детекцию сломали бы).
-        """
+    def _detail_html(self, text: str, depth: int = 0, kind: int = 0, name: str = "") -> str:
+        """Подпись символа -> HTML: Lumen-токены, цвета как в hover-попапе."""
         pad = "&nbsp;&nbsp;" * depth
         if lumen_token_spans is None:
             return f"<span>{pad}{html.escape(text)}</span>"
         parts = ["<span>", pad]
-        for style, tok in lumen_token_spans(text):
+        spans = lumen_token_spans(text)
+        for i, (style, tok) in enumerate(spans):
             esc = html.escape(tok).replace(" ", "&nbsp;")
+            prv = next((spans[j][1] for j in range(i - 1, -1, -1) if spans[j][1].strip()), None)
+            nxt = next((spans[j][1] for j in range(i + 1, len(spans)) if spans[j][1].strip()), None)
+            if kind:
+                # В C++ квалифицированных именах: std::vector -> std ns, vector type.
+                if style == "ns" and prv == "::" and nxt not in ("::", "("):
+                    style = "type"
+                # C++: имя функции подсвечиваем как функцию, остальное - обычной подсветкой.
+                if name and tok == name and kind in (6, 9, 12, 25):
+                    parts.append(f'<span style="color:{self._span_color("func")};">{esc}</span>')
+                    continue
+                if style == "fg":
+                    if kind in (6, 9, 12, 25):
+                        # Типы/возврат/параметры вне имени не красим в цвет функции.
+                        if tok in _CPP_KEYWORDS:
+                            style = "kw"
+                        elif tok in _CPP_TYPE_WORDS or tok[:1].isupper():
+                            style = "type"
+                        else:
+                            style = "fg"
+                    elif kind == 3:
+                        if tok in _CPP_KEYWORDS or tok == "namespace":
+                            style = "kw"
+                        elif tok == name:
+                            style = "ns"
+                        else:
+                            style = "fg"
+                    elif kind in (5, 10, 11, 23):
+                        if tok in _CPP_KEYWORDS:
+                            style = "kw"
+                        elif tok in _CPP_TYPE_WORDS or tok[:1].isupper():
+                            style = "type"
+                        else:
+                            style = _SYMBOL_KIND_STYLE.get(kind, "fg")
+                    elif kind in (7, 8, 13, 14):
+                        if tok == name:
+                            style = "variable"
+                        elif tok in _CPP_KEYWORDS:
+                            style = "kw"
+                        elif tok in _CPP_TYPE_WORDS or tok[:1].isupper():
+                            style = "type"
+                        else:
+                            style = "fg"
+                    else:
+                        style = _SYMBOL_KIND_STYLE.get(kind, "fg")
             if style == "fg":
                 parts.append(esc)
             else:
@@ -332,6 +451,7 @@ class SymbolsWidget(QWidget):
 
     def refresh(self):
         """Запрашивает дерево символов активного редактора и обновляет список."""
+        self._paint_cache.clear()
         editor = self._active_editor()
         if editor is None:
             self._table.setUpdatesEnabled(False)
@@ -374,13 +494,21 @@ class SymbolsWidget(QWidget):
 
         self._table.setUpdatesEnabled(False)
         self._table.setRowCount(len(rows))
+        lang = (getattr(editor, "language_id", "") or "").lower()
+        is_cpp = lang in ("c", "cpp", "c++")
         for i, (name, detail, kind, start, file, depth) in enumerate(rows):
-            text = detail or name
-            display = text.replace("\n", " ")
+            display = self._symbol_text(name, detail, kind, is_cpp=is_cpp).replace("\n", " ")
             nav = QTableWidgetItem(display)
             nav.setData(_PLAIN_ROLE, display)
             nav.setData(_DEPTH_ROLE, depth)
-            nav.setToolTip(text + self._kind_suffix(name, start))
+            nav.setData(_KIND_ROLE, kind if is_cpp else 0)
+            nav.setData(_NAME_ROLE, name if is_cpp else "")
+            tip = self._symbol_text(name, detail, kind, is_cpp=is_cpp)
+            if is_cpp:
+                kind_label = _CPP_KIND_LABEL.get(kind)
+                if kind_label:
+                    tip = f"[{kind_label}] {tip}"
+            nav.setToolTip(tip + self._kind_suffix(name, start))
             pos = 0
             if start and not file:
                 try:
@@ -396,6 +524,48 @@ class SymbolsWidget(QWidget):
             self._table.setItem(i, 0, nav)
         self._table.setUpdatesEnabled(True)
         self._set_counts(len(rows), os.path.basename(fp) if fp else "")
+
+    def _symbol_text(self, name: str, detail: str, kind: int, is_cpp: bool = False) -> str:
+        """Формирует отображаемую подпись символа."""
+        d = (detail or "").strip().replace("\n", " ")
+        if not is_cpp:
+            return d or name
+
+        # C++: убираем лишние пробелы перед * и & в типах/сигнатурах.
+        d = re.sub(r"\s+([*&])", r"\1", d)
+
+        # C++/clangd: показываем тип/аргументы/класс-функцию-поле и т.д.
+        kind_label = _CPP_KIND_LABEL.get(kind, "")
+        if not d:
+            return f"{kind_label} {name}".strip() if kind_label else name
+        if d == name:
+            return f"{kind_label} {name}".strip() if kind_label else name
+        if d.startswith(name):
+            return d
+
+        # Функции/методы/конструкторы: clangd detail обычно "(args)" или "ret(args)".
+        if kind in (6, 9, 12, 21, 22, 23, 24, 25, 26) or d.startswith("("):
+            if d.startswith("("):
+                return f"{name}{d}"
+            if "(" in d:
+                ret, rest = d.split("(", 1)
+                ret = ret.strip()
+                if ret and ret != name:
+                    return f"{ret} {name}({rest}".strip()
+                return f"{name}({rest}".strip()
+            return f"{d} {name}".strip()
+
+        # Классы/структуры/enum/namespace и т.п.
+        if kind in (2, 3, 4, 5, 10, 11, 23):
+            if kind_label and not d.lower().startswith(kind_label):
+                # detail иногда уже содержит "class X" / "enum X"
+                return f"{kind_label} {name} {d}".strip()
+            return f"{name} {d}".strip() if d and d not in name else name
+
+        # Поля/переменные/параметры/typedefs: "type name" читается естественнее для C++.
+        if kind in (7, 8, 13, 14):
+            return f"{d} {name}".strip()
+        return f"{name}: {d}"
 
     def _kind_suffix(self, name: str, start) -> str:
         if not start:
@@ -539,6 +709,9 @@ class SymbolsWidget(QWidget):
                 yield tm
 
     # --- видимость: автообновление ---
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
 
     def showEvent(self, event):
         super().showEvent(event)

@@ -16,7 +16,7 @@
   },
   {
     "name": "Emit ASM",
-    "commands": "CMD: clang @AT_FILE -S -o @AT_FILE_NAME.asm\nOPEN: @AT_FILE_NAME.asm\nSLEEP: 1\nCMD: del @AT_FILE_NAME.asm",
+    "commands": "clang @AT_FILE -S -o @AT_FILE_NAME.asm\nOPEN: @AT_FILE_NAME.asm\nSLEEP: 2\ndel @AT_FILE_NAME.asm",
     "type": "C++/C"
   },
   {
