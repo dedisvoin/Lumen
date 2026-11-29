@@ -1,5 +1,7 @@
 #include "map"
 #include "unordered_map"
+#include <memory>
+#include <vector>
 
 #include "../runtime/Values.cpp"
 #include "../utils/Strings.cpp"

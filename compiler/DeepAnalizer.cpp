@@ -497,6 +497,33 @@ struct ASTDeepAnalyzer {
     //   * переменная/параметр -> ContextObject::wait_type (аннотация), иначе тип значения;
     //   * поле структуры      -> объявленный тип поля с учётом генериков инстанса;
     //   * иначе               -> тип значения (fallback, как у typeof).
+    void bindCaptured(Function& func, Context& lex) {
+        func.captured.reset();
+        func.captured_chain.clear();
+        std::vector<Context*> chain;
+        for (Context* c = &lex; c; c = c->parent) chain.push_back(c);
+        if (chain.empty()) return;
+        Context* root = chain.back();
+        std::shared_ptr<Context> cur;
+        if (root == &global_context) {
+            cur = std::shared_ptr<Context>(&global_context, [](Context*){});
+        } else {
+            cur = std::make_shared<Context>(*root);
+            cur->parent = nullptr;
+            func.captured_chain.push_back(cur);
+        }
+        for (size_t i = chain.size() - 1; i >= 1; --i) {
+            auto fr = std::make_shared<Context>(*chain[i - 1]);
+            fr->parent = cur.get();
+            func.captured_chain.push_back(fr);
+            cur = fr;
+        }
+        // Ensure root is owned if not global
+        if (root != &global_context && func.captured_chain.empty())
+            func.captured_chain.push_back(cur);
+        func.captured = cur;
+    }
+
     Type staticTypeOfExpr(Node* e, Context& context) {
         Node* n = e;
         while (n && n->type == NodeTypes::NodeScope)
@@ -2908,7 +2935,7 @@ struct ASTDeepAnalyzer {
                                       ? fnd->name_token : fnd->gen_open_token;
                     func.doc_comment = fnd->doc_comment;
                     func.context.parent = &sym.decl_context;
-                    func.captured = sym.decl_context;
+                    bindCaptured(func, sym.decl_context);
 
                     // Символический контекст реификации: generic-имена метода
                     // (A/B) резолвятся как Type(BASE, имя). Без него декл-реификация
@@ -3236,10 +3263,10 @@ ContextObject::Modifiers saved_mods = active_mods;
                 // РєРѕРЅС‚РµРєСЃС‚Сѓ (С‡РёСЃР»Р°, СЃС‚СЂРѕРєРё, Р»РѕРєР°Р»СЊРЅС‹Рµ С„СѓРЅРєС†РёРё Рё С‚.Рї.), Р° РЅРµ Рє РіР»РѕР±Р°Р»СЊРЅРѕР№ РїР°РјСЏС‚Рё.
                 if (context.type == ContextType::FunctionT)
                     func.context.parent = &context;
-                // СЃРЅРёРјРѕРє РѕРєСЂСѓР¶РµРЅРёСЏ Р·Р°С…РІР°С‚Р°: РєР»Р°РґС‘Рј РєРѕРїРёСЋ РІ СЃР°РјСѓ С„СѓРЅРєС†РёСЋ, С‡С‚РѕР±С‹ РїРѕСЃР»Рµ РІС‹С…РѕРґР°
-                // РёР· РѕР±СЉС‘РјР»СЋС‰РµР№ С„СѓРЅРєС†РёРё РІС‹Р·С‹РІР°РµРјР°СЏ Р»СЏРјР±РґР°/Р·Р°РјС‹РєР°РЅРёРµ РІРёРґРµР»Рё Р·Р°С…РІР°С‡РµРЅРЅС‹Рµ Р·РЅР°С‡РµРЅРёСЏ.
+                // Снимок окружения захвата: копируем лекс-цепочку с owning-родителями,
+                // чтобы замыкание переживало выход из объемлющей функции.
                 if (context.type == ContextType::FunctionT)
-                    func.captured = context;
+                    bindCaptured(func, context);
 
                 // Reified-С‚РёРїС‹ РїР°СЂР°РјРµС‚СЂРѕРІ Рё РІРѕР·РІСЂР°С‚Р° РґР»СЏ typeof(РёРјСЏ):
                 // РіРµРЅРµСЂРёРє-РёРјСЏ -> Type(BASE, РёРјСЏ), РєРѕРЅРєСЂРµС‚РЅС‹Р№ С‚РёРї -> reified, auto/any -> Ty::Any.
@@ -6208,9 +6235,8 @@ recv_value = execute(ma->l_node, context);
         Context& call_ctx = *call_ctx_own;
         ctx_pool.push_back(std::move(call_ctx_own));
         call_ctx.parent = &fn.context;
-        // Р»РµРєСЃ-Р·Р°С…РІР°С‚: С†РµРїРѕС‡РєСѓ РїСЂРѕРґРѕР»Р¶Р°РµРј РЅР° СЃРЅРёРјРѕРє РѕРєСЂСѓР¶РµРЅРёСЏ РґРµРєР»Р°СЂР°С†РёРё (РІР»РѕР¶РµРЅРЅС‹Рµ С„СѓРЅРєС†РёРё
-        // РІРёРґСЏС‚ Р»РѕРєР°Р»СЊРЅС‹Рµ РїРµСЂРµРјРµРЅРЅС‹Рµ Рё С„СѓРЅРєС†РёРё РѕР±СЉС‘РјР»СЋС‰РµР№ С„СѓРЅРєС†РёРё).
-        fn.context.parent = fn.captured.variables.empty() ? fn.context.parent : &fn.captured;
+        // Лекс-захват: цепочку продолжаем на owning-снимок окружения декларации.
+        if (fn.captured) fn.context.parent = fn.captured.get();
 
         // РіРµРЅРµСЂРёРє-РёРјРµРЅР° РґРѕСЃС‚СѓРїРЅС‹ РІРЅСѓС‚СЂРё С‚РµР»Р°: value-РіРµРЅРµСЂР°Р»РёРє -> РєРѕРЅСЃС‚Р°РЅС‚Р° (T = 10),
         // С‚РёРї-РіРµРЅРµСЂР°Р»РёРє -> reified Type (T = i64/Any)

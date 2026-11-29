@@ -22,7 +22,8 @@ typedef std::map<String, Type> GenericBindings;
 struct Function {
     String name;
     Context context;
-    Context captured;   // копия контекста захвата на момент декларации (лекс-замыкание)
+    std::shared_ptr<Context> captured;   // owning snapshot кадра захвата (лекс-замыкание)
+    std::vector<std::shared_ptr<Context>> captured_chain; // owned parents of captured snapshot
     FunctionArguments arguments;
     GenericArguments generics;
    Node* body;
