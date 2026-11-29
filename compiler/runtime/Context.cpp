@@ -48,6 +48,10 @@ struct ContextObject {
     // Контекст, в котором нужно резолвить ref_alias_node (тот же, где был
     // объявлен алиас). Nullptr = резолвить в контексте текущего доступа.
     Context* ref_alias_ctx = nullptr;
+    // ref-параметр: объявленный тип аргумента в месте вызова (для typeis(param)).
+    // Параметр объявлен как `any`, но `typeis` должен показывать тип аргумента.
+    Type ref_declared_type = Ty::Null;
+    bool has_ref_declared_type = false;
 
     ContextObject(CtxObjectIdentifier identifier, Value value) :
         identifier(identifier), value(value), modifiers{0, 0, 0, 0, 0, 0} {}

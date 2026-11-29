@@ -10,8 +10,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <algorithm>
 
 namespace rt {
+
+[[noreturn]] static inline void rt_fatal(const std::string& msg) {
+    std::cerr << "runtime error: " << msg << std::endl;
+    std::exit(1);
+}
 
 struct Ctx;
 struct Box;
@@ -138,7 +144,7 @@ struct Box {
                T_i64, T_f16, T_f32, T_f64, T_BOOL, 
                T_CHAR, T_STR, T_ARR, T_TUP, T_FN, T_CLOSURE,
                T_TYPE, T_STRUCTTYPE, T_STRUCT,
-               T_PTR, T_REF, T_REFI } t = T_NULL;
+               T_PTR, T_REF, T_REFI, T_FN_OV } t = T_NULL;
     long long    i = 0;
     double       f = 0;
     bool         b = false;
@@ -146,9 +152,12 @@ struct Box {
     std::string  s;
     std::vector<Box> items;
     FnPtr fp = nullptr;
-    std::shared_ptr<ClosFn> cl; 
+    std::shared_ptr<ClosFn> cl;
+    std::shared_ptr<std::vector<std::pair<std::vector<std::string>, FnPtr>>> fn_ov; 
     
     std::string  tname;
+    std::string  ftype;   // P2-14: сигнатура функции-значения для typeof()
+    std::string  dtype;   // объявленный тип аргумента, принесённый в ref-параметр (typeis)
     
     std::shared_ptr<std::map<std::string, Box>> sm;
     std::shared_ptr<std::map<std::string, std::string>> fdecl;
@@ -176,11 +185,20 @@ struct Box {
     static Box arr(std::vector<Box> x){ Box v; v.t = T_ARR; v.items = std::move(x); return v; }
     static Box tup(std::vector<Box> x){ Box v; v.t = T_TUP; v.items = std::move(x); return v; }
     
-    static Box fn(FnPtr x) { 
-        Box v; v.t = T_FN;  v.fp = x; return v; 
+    static Box fn(FnPtr x, const std::string& sig = "") { 
+        Box v; v.t = T_FN;  v.fp = x; v.ftype = sig; return v; 
+    }
+    static Box fn_ovbox(std::vector<std::pair<std::vector<std::string>, FnPtr>> ov,
+                        const std::string& sig = "") {
+        Box v; v.t = T_FN_OV;
+        v.fn_ov = std::make_shared<std::vector<std::pair<std::vector<std::string>, FnPtr>>>(std::move(ov));
+        v.ftype = sig;
+        return v;
     }
     
-    static Box clos(ClosFn f)   { Box v; v.t = T_CLOSURE; v.cl = std::make_shared<ClosFn>(std::move(f)); return v; }
+    static Box clos(ClosFn f, const std::string& sig = "") {
+        Box v; v.t = T_CLOSURE; v.cl = std::make_shared<ClosFn>(std::move(f)); v.ftype = sig; return v;
+    }
     static Box typ(const std::string& tn) { Box v; v.t = T_TYPE; v.s = tn; return v; }
     static Box struct_type(const std::string& tn) { Box v; v.t = T_STRUCTTYPE; v.s = tn; return v; }
     static Box strct(const std::string& name, std::map<std::string, Box> f,
@@ -215,6 +233,7 @@ static constexpr long long MOD_PUBLIC  = 1LL << 6;
 static inline Box refmods(Box b, long long m) { b.mods = m; return b; }
 // проверка модификатора у значения, пришедшего в ref-параметр
 static inline bool mod_has(const Box& b, long long bit) { return (b.mods & bit) != 0; }
+static inline long long mods_of(const Box& b) { return b.mods; }
 
 // --- арена виртуальной памяти (зеркало VirtualHeap интерпретатора) -------------
 // new-ячейки получают последовательные адреса 0,1,2,…; ptr ± n сдвигает адрес,
@@ -288,6 +307,8 @@ static inline Box derefval(const Box& v) {
     Box* c = derefcell(const_cast<Box&>(v));
     return c ? *c : Box::null();
 }
+// Метаданные объявленного типа ref-аргумента приносятся вызовом (см. reftype ниже,
+// сразу после tyname()).
 // запись через ссылку: пишет в цель (иначе — в саму ячейку)
 static inline Box& setref(Box& slot, Box val) {
     if (slot.t == Box::T_REF && slot.sp) { *(slot.sp) = std::move(val); return *(slot.sp); }
@@ -349,7 +370,10 @@ static inline Box field(const Box& v, const std::string& name) {
     std::map<std::string, Box>* m = smap(v);
     if (!m) return Box::null();
     auto it = m->find(name);
-    if (it != m->end()) return it->second;
+    if (it != m->end()) {
+        if (it->second.t == Box::T_REF || it->second.t == Box::T_REFI) return derefval(it->second);
+        return it->second;
+    }
     // namespace-литерал: промах по членам -> ищем в захваченной области
     if (const Box* r = scope_lookup(v, name)) return *r;
     return Box::null();
@@ -357,7 +381,13 @@ static inline Box field(const Box& v, const std::string& name) {
 // запись поля (авто-разыменование T_PTR, shared_map -> виден всем копиям)
 static inline void putf(const Box& v, const std::string& name, Box val) {
     std::map<std::string, Box>* m = smap(v);
-    if (m) (*m)[name] = std::move(val);
+    if (!m) return;
+    auto it = m->find(name);
+    if (it != m->end() && (it->second.t == Box::T_REF || it->second.t == Box::T_REFI)) {
+        setref(it->second, std::move(val));
+        return;
+    }
+    (*m)[name] = std::move(val);
 }
 
 // Путь по полям структуры obj.a.b: возвращает указатель на ячейку самого вложенного поля.
@@ -607,8 +637,8 @@ static inline Box bin(char op, Box l, Box r) {
             case '+': res = a + b; break;
             case '-': res = a - b; break;
             case '*': res = a * b; break;
-            case '/': res = a / b; break;
-            case '%': res = std::fmod(a, b); break;
+            case '/': if (b == 0.0) rt_fatal("division by zero"); res = a / b; break;
+            case '%': if (b == 0.0) rt_fatal("division by zero"); res = std::fmod(a, b); break;
         }
         return make_f(rt_, res);
     }
@@ -617,8 +647,8 @@ static inline Box bin(char op, Box l, Box r) {
         case '+': res = a + b; break;
         case '-': res = a - b; break;
         case '*': res = a * b; break;
-        case '/': res = a / b; break;
-        case '%': res = a % b; break;
+        case '/': if (b == 0) rt_fatal("division by zero"); res = a / b; break;
+        case '%': if (b == 0) rt_fatal("division by zero"); res = a % b; break;
         case '|': res = a | b; break;
         case '&': res = a & b; break;
         case '^': res = a ^ b; break;
@@ -658,29 +688,77 @@ static inline std::string type_box_name(const Box& v) {
     if (v.t == Box::T_TYPE || v.t == Box::T_STRUCTTYPE) return v.s;
     return "";
 }
-static inline bool type_name_eq(const std::string& a, const std::string& b) {
-    if (a == b) return true;
-    if (a.find(" | ") == std::string::npos && b.find(" | ") == std::string::npos)
-        return false;
-    auto split = [](const std::string& s) {
-        std::vector<std::string> r;
-        size_t pos = 0;
-        while (pos < s.size()) {
-            size_t sep = s.find(" | ", pos);
-            if (sep == std::string::npos) { r.push_back(s.substr(pos)); break; }
-            r.push_back(s.substr(pos, sep - pos));
-            pos = sep + 3;
+// Разделение юниона только по верхнему уровню: `|` внутри Array[...] / Tuple[...]
+// / (Function[](...) -> ...) — часть имени типа, а не разделитель юниона.
+static inline std::vector<std::string> split_union_top(const std::string& s) {
+    std::vector<std::string> r;
+    size_t pos = 0;
+    int depth = 0;
+    auto trim = [](std::string p) {
+        while (!p.empty() && (p.front() == ' ' || p.back() == ' ')) {
+            if (p.front() == ' ') p.erase(p.begin());
+            else p.pop_back();
         }
-        return r;
+        return p;
     };
-    auto va = split(a), vb = split(b);
-    if (va.size() != vb.size()) return false;
-    for (auto& x : va) {
-        bool found = false;
-        for (auto& y : vb) if (x == y) { found = true; break; }
-        if (!found) return false;
+    for (size_t i = 0; i < s.size(); ++i) {
+        char c = s[i];
+        if (c == '[' || c == '(') { ++depth; continue; }
+        if (c == ']' || c == ')') { --depth; continue; }
+        if (c != '|' || depth != 0) continue;
+        std::string part = trim(s.substr(pos, i - pos));
+        if (!part.empty()) r.push_back(part);
+        pos = i + 1;
+        while (pos < s.size() && s[pos] == ' ') ++pos;
     }
-    return true;
+    std::string last = trim(s.substr(pos));
+    if (!last.empty()) r.push_back(last);
+    return r;
+}
+
+// Каноническое имя: вложенные юнионы внутри [...] / (...) тоже сравниваются как
+// множества, поэтому `Array[i64 | str]` и `Array[str | i64]` — один тип.
+static inline std::string canonical_type_name(const std::string& s) {
+    auto members = split_union_top(s);
+    std::vector<std::string> canonical;
+    for (const auto& member : members) {
+        std::string out;
+        size_t pos = 0;
+        while (pos < member.size()) {
+            char c = member[pos];
+            if (c == '[' || c == '(') {
+                char close = (c == '[') ? ']' : ')';
+                size_t depth = 1;
+                size_t i = pos + 1;
+                for (; i < member.size() && depth > 0; ++i) {
+                    if (member[i] == c) ++depth;
+                    else if (member[i] == close) --depth;
+                }
+                if (depth == 0) {
+                    out += c;
+                    // i — индекс сразу после закрывающей скобки.
+                    out += canonical_type_name(member.substr(pos + 1, i - pos - 2));
+                    out += close;
+                    pos = i;
+                    continue;
+                }
+            }
+            out += c;
+            ++pos;
+        }
+        canonical.push_back(out);
+    }
+    std::sort(canonical.begin(), canonical.end());
+    std::string result;
+    for (size_t i = 0; i < canonical.size(); ++i) {
+        if (i) result += " | ";
+        result += canonical[i];
+    }
+    return result;
+}
+
+static inline bool type_name_eq(const std::string& a, const std::string& b) {
+    return canonical_type_name(a) == canonical_type_name(b);
 }
 
 // Сравнения — зеркало бинарных ==/!=/</>/<=/>=. op: 'e' ==, 'n' !=, '<', '>', 'L' <=, 'G' >=.
@@ -763,14 +841,15 @@ static inline Box index(Box v, Box idx) {
     if (!is_int_t(idx)) return Box::null();
     long long i = inum(idx);
     if (v.t == Box::T_STR) {
-        if (i < 0) return Box::null();
+        if (i < 0) rt_fatal("string index " + std::to_string(i) + " is out of range");
         bool found = false;
         char32_t cp = utf8_nth(v.s, i, found);
-        if (!found) return Box::null();
+        if (!found) rt_fatal("string index " + std::to_string(i) + " is out of range");
         return Box::chr(cp);
     }
     if (v.t == Box::T_ARR || v.t == Box::T_TUP) {
-        if (i < 0 || i >= (long long)v.items.size()) return Box::null();
+        if (i < 0 || i >= (long long)v.items.size())
+            rt_fatal("array index " + std::to_string(i) + " is out of range (size " + std::to_string(v.items.size()) + ")");
         return v.items[(size_t)i];
     }
     return Box::null();
@@ -850,6 +929,14 @@ struct Ctx {
         if (it != m.end()) return it->second;
         return parent ? parent->get(n) : m[n];
     }
+    // Assign into existing binding in chain, or define in current scope.
+    void set(const std::string& n, Box v) {
+        for (Ctx* c = this; c; c = c->parent.get()) {
+            auto it = c->m.find(n);
+            if (it != c->m.end()) { it->second = std::move(v); return; }
+        }
+        m[n] = std::move(v);
+    }
     // поиск БЕЗ вставки: get() при промахе создаёт T_NULL-запись, а резолв типа
     // тега дундера должен быть read-only (иначе каждый промах раздувает контекст).
     const Box* find(const std::string& n) const {
@@ -916,9 +1003,16 @@ static inline Box retpromote(Box v) { return Box::refcell(derefval(v)); }
 static inline bool dunder_try(Ctx& ctx, const std::string& ty, const std::string& d,
                               std::vector<Box> args, Box& out); // forward (определение ниже)
                               
+static inline FnPtr dunder_select_noself(Ctx& ctx, const std::vector<std::pair<std::vector<std::string>, FnPtr>>& v,
+                                         const std::vector<Box>& args);
 static inline Box call(Box f, Ctx& ctx, std::vector<Box> args) {
     while (f.t == Box::T_REF) { if (!f.sp) return Box::null(); f = *f.sp; }
     if (f.t == Box::T_FN && f.fp) return f.fp(ctx, std::move(args));
+    if (f.t == Box::T_FN_OV && f.fn_ov) {
+        FnPtr best = dunder_select_noself(ctx, *f.fn_ov, args);
+        if (best) return best(ctx, std::move(args));
+        return Box::null();
+    }
     if (f.t == Box::T_CLOSURE && f.cl) return (*f.cl)(ctx, std::move(args));
     // __call__: объект структуры вызывается как функция 
     if (f.t == Box::T_STRUCT && !f.tname.empty()) {
@@ -953,8 +1047,16 @@ static inline bool typcontains(const std::string& container, const std::string& 
 // не зашито — алиас любого пользовательского union'а работает так же, как Numeric.
 static inline bool tag_accepts(Ctx& ctx, const std::string& pt, const std::string& at) {
     const Box* ty = ctx.find(pt);
-    if (!ty || ty->t != Box::T_TYPE) return false;
-    return typcontains(ty->s, at);
+    if (ty && ty->t == Box::T_TYPE) return typcontains(ty->s, at);
+    // Встроенные union-псевдонимы доступны и без `std/Typing.lm`
+    // (зеркало TypeSystem.cpp: Numeric / Integer / Float).
+    if (pt == "Numeric")
+        return typcontains("i8 | i16 | i32 | i64 | f16 | f32 | f64", at);
+    if (pt == "Integer")
+        return typcontains("i8 | i16 | i32 | i64", at);
+    if (pt == "Float")
+        return typcontains("f16 | f32 | f64", at);
+    return false;
 }
 
 // выбор перегрузки по РАНТАЙМНЫМ типам аргументов; args[0] = self (тип = ключ таблицы).
@@ -982,6 +1084,27 @@ static inline FnPtr dunder_select(Ctx& ctx, const std::vector<DunderEntry>& v,
         }
         if (!ok) continue;
         if (score > bestScore) { bestScore = score; best = e.second; }
+    }
+    return best;
+}
+static inline FnPtr dunder_select_noself(Ctx& ctx, const std::vector<DunderEntry>& v,
+                                         const std::vector<Box>& args) {
+    FnPtr best = nullptr;
+    int bestScore = -1;
+    for (auto& e : v) {
+        const std::vector<std::string>& pts = e.first;
+        if (pts.size() != args.size()) continue;
+        int score = 0;
+        bool ok = true;
+        for (size_t i = 0; i < pts.size() && ok; ++i) {
+            std::string at = tyname(args[i]);
+            const std::string& pt = pts[i];
+            if (pt == "generic" || pt == "unknown" || pt == "any") score += 1;
+            else if (at == pt) score += 4;
+            else if (tag_accepts(ctx, pt, at)) score += 2;
+            else ok = false;
+        }
+        if (ok && score > bestScore) { bestScore = score; best = e.second; }
     }
     return best;
 }
@@ -1054,6 +1177,14 @@ static inline bool dunder_try(Ctx& ctx, const std::string& ty, const std::string
         std::string ty;
         if (owner.t == Box::T_TYPE || owner.t == Box::T_STRUCTTYPE) ty = owner.s;
         else ty = tyname(owner);
+        // Assigned static callable (X::op = fn) overrides registered static methods.
+        if (!ty.empty()) {
+            if (const Box* v = ctx.find(ty + "::" + name)) {
+                if (v->t == Box::T_FN || v->t == Box::T_FN_OV || v->t == Box::T_CLOSURE || v->t == Box::T_STRUCT) {
+                    return call(*v, ctx, std::move(args));
+                }
+            }
+        }
         auto it = g_static_methods.find(ty);
         if (it == g_static_methods.end()) return Box::null();
         auto m = it->second.find(name);
@@ -1072,6 +1203,28 @@ static inline bool dunder_try(Ctx& ctx, const std::string& ty, const std::string
             return Box::null();
         }
         return field(owner, name);
+    }
+    // `p::op(args)`, где p — namespace-ЗНАЧЕНИЕ (в т.ч. возвращённое из функции).
+    // Раньше кодоген всегда уходил в static_call(Box::typ("p"), ...), который
+    // находил только заранее объявленные g_ctx.define("p::op", ...). Здесь сначала
+    // смотрим в само значение через scope_field(), поэтому works и для values.
+    static inline Box scope_call(Ctx& ctx, const Box& owner, const std::string& name,
+                                 std::vector<Box> args) {
+        if (owner.t == Box::T_TYPE || owner.t == Box::T_STRUCTTYPE)
+            return static_call(ctx, owner, name, std::move(args));
+        Box f = scope_field(ctx, owner, name);
+        auto is_callable = [](const Box& b) -> bool {
+            return b.t == Box::T_FN || b.t == Box::T_FN_OV
+                || b.t == Box::T_CLOSURE || b.t == Box::T_STRUCT;
+        };
+        if (is_callable(f)) return call(f, ctx, std::move(args));
+        // Совместимость со старой схемой `g_ctx.define("<type>::<name>", ...)`.
+        std::string tn = tyname(owner);
+        if (!tn.empty()) {
+            if (const Box* v = ctx.find(tn + "::" + name))
+                if (is_callable(*v)) return call(*v, ctx, std::move(args));
+        }
+        return static_call(ctx, owner, name, std::move(args));
     }
     static inline Box auto_get(Ctx& ctx, Box v) {
     int guard = 0;
@@ -1162,6 +1315,8 @@ static inline Box szof_dispatch(Ctx& ctx, Box v) {
 }
 
 // имя типа по тегу Box — зеркало Type::toString для базовых/структур
+static inline std::string typename_of(const Box& t);
+static inline Box typunion(const Box& a, const Box& b);
 static inline std::string tyname(const Box& v) {
     switch (v.t) {
         case Box::T_NULL:   return "Null";
@@ -1176,11 +1331,18 @@ static inline std::string tyname(const Box& v) {
         case Box::T_CHAR:   return "char";
         case Box::T_STR:    return "str";
         case Box::T_ARR: {
-            if (v.items.empty()) return "{...}";
-            return "{" + tyname(v.items[0]) + ", " + std::to_string(v.items.size()) + "}";
+            if (v.items.empty()) return "Array[...]";
+            // Элементы могут иметь разные типы (Array[any]): typeof ищёт
+            // рантайм-тип ЗНАЧЕНИЯ, поэтому собираем юнион всех элементов.
+            std::string elem = tyname(v.items[0]);
+            for (size_t i = 1; i < v.items.size(); ++i) {
+                std::string next = tyname(v.items[i]);
+                elem = typename_of(typunion(Box::typ(elem), Box::typ(next)));
+            }
+            return "Array[" + elem + ", " + std::to_string(v.items.size()) + "]";
         }
         case Box::T_TUP: {
-            std::string s = "[";
+            std::string s = "Tuple[";
             for (size_t i = 0; i < v.items.size(); ++i) {
                 if (i) s += ", ";
                 s += tyname(v.items[i]);
@@ -1188,6 +1350,7 @@ static inline std::string tyname(const Box& v) {
             return s + "]";
         }
         case Box::T_FN:     return "fn";
+        case Box::T_FN_OV:  return "fn";
         case Box::T_CLOSURE: return "fn";
         case Box::T_TYPE:   return "Type";
         case Box::T_STRUCTTYPE: return "StructType";
@@ -1204,6 +1367,17 @@ static inline std::string tyname(const Box& v) {
     }
     return "Null";
 }
+// --- объявленный тип ref-аргумента (для typeis(refParam)) --------------------
+// Метаданные живут на самой ссылке: derefval потерял бы их. Как и mods, dtype
+// приносится вызовом и сохраняется при передаче ref-параметра дальше.
+static inline Box reftype(Box b, const std::string& t) { b.dtype = t; return b; }
+static inline Box decltype_of(const Box& b) {
+    if (!b.dtype.empty()) return Box::typ(b.dtype);
+    Box v = derefval(b);
+    if (v.t == Box::T_TYPE) return Box::typ(v.s);
+    return Box::typ(tyname(v));
+}
+
 // объявленный (статический) тип поля структуры для typeis(...): если при создании
 // инстанса сохранён (generic-поля), возвращаем его; иначе — рантайм-тип значения поля.
 static inline Box field_decltype(const Box& box, const std::string& name) {
@@ -1230,23 +1404,18 @@ static inline Box typunion(const Box& a, const Box& b) {
     }
     // �������� ������ ��� ������: ��������
     std::vector<std::string> parts;
-    auto split_union = [&](const std::string& s) {
-        size_t pos = 0;
-        while (pos < s.size()) {
-            size_t sep = s.find(" | ", pos);
-            if (sep == std::string::npos) { parts.push_back(s.substr(pos)); break; }
-            parts.push_back(s.substr(pos, sep - pos));
-            pos = sep + 3;
-        }
-    };
-    if (!na.empty()) split_union(na);
-    if (!nb.empty()) split_union(nb);
+    if (!na.empty())
+        for (const auto& p : split_union_top(na)) parts.push_back(p);
+    if (!nb.empty())
+        for (const auto& p : split_union_top(nb)) parts.push_back(p);
     // дедупликация (сохраняем порядок первого вхождения)
     std::vector<std::string> unique;
+    std::vector<std::string> unique_keys;
     for (auto& p : parts) {
+        std::string key = canonical_type_name(p);
         bool dup = false;
-        for (auto& u : unique) if (u == p) { dup = true; break; }
-        if (!dup) unique.push_back(p);
+        for (auto& u : unique_keys) if (u == key) { dup = true; break; }
+        if (!dup) { unique_keys.push_back(key); unique.push_back(p); }
     }
     if (unique.empty()) return Box::typ("Null");
     // If StructType appears together with Type/others, keep as union string; typeof checks by name
@@ -1264,15 +1433,7 @@ static inline Box typnullable(const Box& t) {
 }
 // разбор юниона "i32 | f32" -> ["i32","f32"]; простой тип -> [name]
 static inline std::vector<std::string> split_type(const std::string& s) {
-    std::vector<std::string> r;
-    size_t pos = 0;
-    while (pos < s.size()) {
-        size_t sep = s.find(" | ", pos);
-        if (sep == std::string::npos) { r.push_back(s.substr(pos)); break; }
-        r.push_back(s.substr(pos, sep - pos));
-        pos = sep + 3;
-    }
-    return r;
+    return split_union_top(s);
 }
 // << на типах: a << b — каждый элемент b содержится в a (b ⊆ a)
 // super << (i32 | i64) -> true
@@ -1280,8 +1441,11 @@ static inline bool typcontains(const std::string& container, const std::string& 
     auto cv = split_type(container);
     auto mv = split_type(member);
     for (auto& m : mv) {
+        std::string mk = canonical_type_name(m);
         bool found = false;
-        for (auto& c : cv) { if (c == m) { found = true; break; } }
+        for (auto& c : cv) {
+            if (canonical_type_name(c) == mk) { found = true; break; }
+        }
         if (!found) return false;
     }
     return true;
@@ -1321,8 +1485,13 @@ static inline Box typeof_dispatch(Ctx& ctx, Box v) {
         return Box::struct_type("StructType");
     }
     if (v.t == Box::T_TYPE) {
-        if (v.s == "StructType") return Box::struct_type("StructType");
+        // typeof(Type-значения) возвращает САМО хранимое тип-значение (как -r).
+        // Исключение: StructType печатается как "Type" (см. P2-14 repro).
+        if (v.s == "StructType") return Box::typ("Type");
         return Box::typ(v.s);
+    }
+    if (v.t == Box::T_FN || v.t == Box::T_FN_OV || v.t == Box::T_CLOSURE) {
+        return Box::typ(v.ftype.empty() ? tyname(v) : v.ftype);
     }
     if (v.t == Box::T_STRUCT) {
         Box out;
@@ -1416,8 +1585,9 @@ static inline Box assign_dispatch(Ctx& ctx, Box& v, Box val);
 // Запись a[i] = v c диспетчеризацией __set_index__ (write-back). Принимает
 // живую ячейку по ссылке: элементы массива/кортежа меняются в-месте, а не в копии.
 static inline Box setindex_dispatch(Ctx& ctx, Box& v, Box idx, Box val) {
-    Box* target = &v;
-    if (v.t == Box::T_PTR) { if (Box* c = ptr_cell(v)) target = c; }
+    Box* target = derefcell(v);
+    if (!target) target = &v;
+    if (target->t == Box::T_PTR) { if (Box* c = ptr_cell(*target)) target = c; }
     if (target->t == Box::T_STRUCT) {
         Box out;
         if (dunder_try(ctx, target->tname, "__set_index__", {*target, idx, val}, out)) return out;
@@ -1448,9 +1618,37 @@ static inline Box setindex_dispatch(Ctx& ctx, Box& v, Box idx, Box val) {
     }
     return *target;
 }
-// rvalue-база (a[i] = v, где a — временная копия): мутация теряется, но компилируется.
+// rvalue-base (a[i] = v, where base is a temporary): updates temp only, not observable.
 static inline Box setindex_dispatch(Ctx& ctx, Box&& v, Box idx, Box val) {
     return setindex_dispatch(ctx, v, idx, std::move(val));
+}
+
+// Index chain write-back: a[i][j]... = v. Resolves each intermediate index as lvalue.
+static inline Box setindex_chain(Ctx& ctx, Box& base, const std::vector<Box>& idxs, Box val) {
+    Box* cur = derefcell(base);
+    if (!cur) cur = &base;
+    if (cur->t == Box::T_PTR) { if (Box* c = ptr_cell(*cur)) cur = c; }
+    for (size_t k = 0; k + 1 < idxs.size(); ++k) {
+        if (!is_int_t(idxs[k])) return *cur;
+        long long i = inum(idxs[k]);
+        if (cur->t != Box::T_ARR && cur->t != Box::T_TUP) return *cur;
+        if (i < 0 || i >= (long long)cur->items.size())
+            rt_fatal("array index " + std::to_string(i) + " is out of range (size " + std::to_string(cur->items.size()) + ")");
+        Box& cell = cur->items[(size_t)i];
+        if (cell.t == Box::T_REF || cell.t == Box::T_REFI) {
+            Box* c = derefcell(cell);
+            if (!c) return *cur;
+            cur = c;
+        } else {
+            cur = &cell;
+        }
+        if (cur->t == Box::T_PTR) { if (Box* c = ptr_cell(*cur)) cur = c; }
+    }
+    if (idxs.empty()) return *cur;
+    return setindex_dispatch(ctx, *cur, idxs.back(), std::move(val));
+}
+static inline Box setindex_chain(Ctx& ctx, Box&& base, const std::vector<Box>& idxs, Box val) {
+    return setindex_chain(ctx, base, idxs, std::move(val));
 }
 
 // Запись `x = v` c диспетчеризацией __assign__. Если текущее значение ячейки —
@@ -1521,6 +1719,7 @@ static inline void putf_dispatch(Ctx& ctx, const Box& v, const std::string& name
     if (!m) return;
     auto it = m->find(name);
     if (it == m->end()) { (*m)[name] = std::move(val); return; }
+    if (it->second.t == Box::T_REF || it->second.t == Box::T_REFI) { setref(it->second, std::move(val)); return; }
     assign_dispatch(ctx, it->second, std::move(val));
 }
 

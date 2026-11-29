@@ -154,8 +154,10 @@ Value new_array(const Type& type, std::vector<Value> items) {
 // struct: поля — упорядоченная карта имя -> значение; тип — StructType
 // COW: данные в shared_ptr — копирование Value (а с ним RuntimeStruct)
 // O(1); мутация через mut() детачит общее владение.
+// ref-поля: хранят живой алиас (узел-цель + контекст объявления), не значение.
 struct RuntimeStruct {
     std::shared_ptr<std::map<String, Value>> data;
+    std::map<String, std::pair<Node*, Context*>> ref_fields;
     RuntimeStruct() : data(std::make_shared<std::map<String, Value>>()) {}
     explicit RuntimeStruct(std::map<String, Value> f) : data(std::make_shared<std::map<String, Value>>(std::move(f))) {}
 

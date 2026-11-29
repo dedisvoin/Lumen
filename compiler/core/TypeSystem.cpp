@@ -35,6 +35,9 @@ struct Type {
     // для STRUCT: mask — бит i говорит, что i-й параметр — тип (1) или значение (0)
     uint32_t arg_mask = 0;
 
+    // для STRUCT: у типа есть метод __call__ (объект структуры callable).
+    bool callable_struct = false;
+
     // flags for: auto, any
     bool is_auto = false;
     bool is_any = false;
@@ -47,8 +50,8 @@ struct Type {
     Type(TypeType type, int id) : type(type), id(id), size(-1) {}
     Type(TypeType type, String name, bool is_auto, bool is_any = false) : type(type), id(GET_UNIQUE_ID()), name(name), is_auto(is_auto), is_any(is_any), size(-1) {}
 
-    Type(Type&& _T) : type(_T.type), id(_T.id), name(_T.name), is_auto(_T.is_auto), is_any(_T.is_any), container_1(std::move(_T.container_1)), container_2(std::move(_T.container_2)), container_3(std::move(_T.container_3)), size(_T.size), int_args(std::move(_T.int_args)), arg_mask(_T.arg_mask) {}
-    Type(const Type& _T) : type(_T.type), id(_T.id), name(_T.name), is_auto(_T.is_auto), is_any(_T.is_any), container_1(_T.container_1), container_2(_T.container_2), container_3(_T.container_3), size(_T.size), int_args(_T.int_args), arg_mask(_T.arg_mask) {}
+    Type(Type&& _T) : type(_T.type), id(_T.id), name(_T.name), is_auto(_T.is_auto), is_any(_T.is_any), container_1(std::move(_T.container_1)), container_2(std::move(_T.container_2)), container_3(std::move(_T.container_3)), size(_T.size), int_args(std::move(_T.int_args)), arg_mask(_T.arg_mask), callable_struct(_T.callable_struct) {}
+    Type(const Type& _T) : type(_T.type), id(_T.id), name(_T.name), is_auto(_T.is_auto), is_any(_T.is_any), container_1(_T.container_1), container_2(_T.container_2), container_3(_T.container_3), size(_T.size), int_args(_T.int_args), arg_mask(_T.arg_mask), callable_struct(_T.callable_struct) {}
 
     Type& operator=(const Type&) = default;
     Type& operator=(Type&&)   = default;   // опционально
@@ -78,6 +81,14 @@ struct Type {
         return _U;
     }
 
+    // Голый `Func`: принимает любое значение, которое можно вызвать —
+    // конкретную функцию/замыкание или структуру с методом __call__.
+    static Type AnyCallable() {
+        return Type(TypeType::CALLABLE, "Func");
+    }
+
+    static bool isAnyCallableName(const String& s) { return s == "Func"; }
+
     // Структура: имя + generic-аргументы. mask: бит i = 1 => i-й параметр тип,
     // 0 => значение (берётся из int_args по порядку).
     static Type StructType(const String& name,
@@ -101,6 +112,9 @@ struct Type {
     inline bool isPointer() const   { return type == POINTER;   }
     inline bool isUnion() const     { return type == UNION;     }
     inline bool isCallable() const  { return type == CALLABLE;  }
+    inline bool isAnyCallable() const { return type == CALLABLE && isAnyCallableName(name); }
+    // Источник для `Func`: конкретная сигнатура, wildcard Func или struct с __call__.
+    inline bool isCallableObject() const { return isCallable() || callable_struct; }
     inline bool isArray() const     { return type == ARRAY;     }
     inline bool isTuple() const     { return type == TUPLE;     }
     inline bool isStruct() const    { return type == STRUCT;    }
@@ -123,13 +137,14 @@ struct Type {
                 return s;
             }
             case ARRAY: {
-                String s = "{" + container_1[0].toString();
+                // Имена типов совпадают с синтаксисом объявлений: Array[T, N].
+                // Динамический массив (size == -1) печатается как Array[T].
+                String s = "Array[" + container_1[0].toString();
                 if (size != -1) s += String(", ") + std::to_string(size);
-                else s += ", ...";
-                return s + "}";
+                return s + "]";
             }
             case TUPLE: {
-                String s = "[";
+                String s = "Tuple[";
                 for (size_t i = 0; i < container_1.size(); i++) {
                     s += container_1[i].toString();
                     if (i + 1 < container_1.size()) s += ", ";
@@ -137,6 +152,7 @@ struct Type {
                 return s + "]";
             }
             case CALLABLE: {
+                if (isAnyCallable()) return name;
                 String s = "(Function[";
                 for (size_t i = 0; i < container_2.size(); i++) {
                     s += container_2[i].toString();
@@ -212,10 +228,16 @@ struct Type {
     }
 
     inline bool operator==(const Type& _T) const {
-        if (isAny() || _T.isAny()) return true;
+        // P2-16: `==` — строгое структурное равенство. `any`/`auto` — подстановочные
+        // типы только для проверки совместимости (`operator>>`), а не для равенства:
+        // `any == i64` должно быть false. Раньше wildcard здесь давал ложные
+        // срабатывания в любом `x == Ty::Str` / `t == Ty::Null` и т.п.
+        if (isAny() || _T.isAny() || isAuto() || _T.isAuto())
+            return isAny() == _T.isAny() && isAuto() == _T.isAuto();
         if (type != _T.type) return false;
         switch (type) {
             case CALLABLE: {
+                if (name != _T.name) return false;
                 if (container_1.size() != _T.container_1.size()) return false;
                 if (container_3.empty() || _T.container_3.empty())
                     return container_3.empty() == _T.container_3.empty();
@@ -275,6 +297,18 @@ struct Type {
         if (isAny()) return false;
         if (_T.isAuto()) return true;   // целевой auto принимает всё (напр. Array[auto])
         if (*this == _T) return true;
+
+        // Голый `Func` — wildcard-цель: принимает конкретную сигнатуру, другое
+        // Func, структуру с __call__ и union, содержащий callable-член.
+        if (_T.isAnyCallable() && !isAnyCallable()) {
+            if (isCallableObject()) return true;
+            if (isUnion())
+                for (const auto& e : container_1)
+                    if (e >> _T) return true;
+            return false;
+        }
+        // Сам wildcard не является подтипом конкретной сигнатуры.
+        if (isAnyCallable() && _T.type == CALLABLE) return false;
 
         // StructType <: TypeStruct <: Type
         if (type == BASE && name == "StructType" && _T.type == BASE && _T.name == "TypeStruct") return true;
@@ -410,6 +444,7 @@ namespace Ty {
     Type Str =       Type(TypeType::BASE, "str");
     Type Type_ =     Type(TypeType::BASE, "Type");
     Type Namespace = Type(TypeType::BASE, "Namespace");
+    Type Func =      Type::AnyCallable();   // голый `Func`: любой callable
 
     Type Numeric = i8 | i16 | i32 | i64 | f16 | f32 | f64;
 

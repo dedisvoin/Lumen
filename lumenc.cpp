@@ -258,7 +258,7 @@ int main(int argc, char** argv) {
                 use_types ? &type_analyzer.resolved_calls
                           : (run_deep ? &deep_analizer.resolved_calls : nullptr);
             auto generator = CodeGenUnit(ast_generator.nodes, dbg, preproccesor.cpp_includes,
-                                        resolved);
+                                        resolved, &error_container);
             String cpp_path = compiler_args.OUT_FILE_NAME.empty()
                                 ? String("out.cpp")
                                 : stripExtension(compiler_args.OUT_FILE_NAME) + String(".cpp");
@@ -269,15 +269,24 @@ int main(int argc, char** argv) {
                           << Style(std::filesystem::absolute(cpp_path.to_utf8()).make_preferred().u8string(),
                                    TerminalStyle::BRIGHT_CYAN) << std::endl;
             }
+            size_t err_count_before_gen = error_container.errors.size();
             generator.generate(cpp_path);
-            if (dbg) {
-                size_t gen_lines = 0;
-                String cpp_data = openFile(cpp_path);
-                for (size_t i = 0; i < cpp_data.size(); i++) if (cpp_data[i] == '\n') gen_lines++;
-                std::cout << Style("         Generated ", TerminalStyle::DIM_WHITE)
-                          << Style(String(std::to_string(gen_lines)) + " lines", TerminalStyle::BRIGHT_GREEN) << std::endl;
+            for (size_t i = err_count_before_gen; i < error_container.errors.size(); ++i)
+                ::viewError(error_container.errors[i]);
+            size_t hard_after_gen = 0;
+            for (auto& e : error_container.errors) if (!e.is_warning) hard_after_gen++;
+            if (hard_after_gen > hard_errors) {
+                if (dbg) std::cout << Style("         C++ emit skipped due to codegen diagnostics", TerminalStyle::DIM_RED) << std::endl;
+            } else {
+                if (dbg) {
+                    size_t gen_lines = 0;
+                    String cpp_data = openFile(cpp_path);
+                    for (size_t i = 0; i < cpp_data.size(); i++) if (cpp_data[i] == '\n') gen_lines++;
+                    std::cout << Style("         Generated ", TerminalStyle::DIM_WHITE)
+                              << Style(String(std::to_string(gen_lines)) + " lines", TerminalStyle::BRIGHT_GREEN) << std::endl;
+                }
+                if (compiler_args.BUILD_EXE) built_exe = buildExe(compiler_args, cpp_path, error_container, dbg);
             }
-            if (compiler_args.BUILD_EXE) built_exe = buildExe(compiler_args, cpp_path, error_container, dbg);
         }
     }
 

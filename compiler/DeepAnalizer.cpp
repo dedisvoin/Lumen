@@ -532,6 +532,10 @@ struct ASTDeepAnalyzer {
             auto* v = static_cast<struct NodeVariable*>(n);
             if (context.has_variable(v->name)) {
                 ContextObject& co = context.get_variable(v->name);
+                // ref-параметр несёт объявленный тип аргумента вызова (bindCall)
+                // — typeis(param) обязан видеть его, а не `any` из сигнатуры.
+                if (co.has_ref_declared_type)
+                    return co.ref_declared_type;
                 if (co.ref_alias_node)
                     return staticTypeOfExpr(co.ref_alias_node,
                         co.ref_alias_ctx ? *co.ref_alias_ctx : context);
@@ -543,6 +547,8 @@ struct ASTDeepAnalyzer {
                     if (struct_type_value) return Type(TypeType::BASE, "StructType");
                     if (!tv.is_any && !tv.is_auto) return tv;
                 }
+                // P2-16: при строгом `==` `any` больше не «равен» Null, поэтому
+                // объявленный тип `any` корректно возвращается как тип переменной.
                 if (!(co.wait_type == Ty::Null) && !co.wait_type.is_auto)
                     return co.wait_type;
                 return co.value.T;
@@ -595,7 +601,9 @@ struct ASTDeepAnalyzer {
                 // ref-параметр: модификаторы принадлежат АРГУМЕНТУ в месте вызова,
                 // а не объявлению параметра (binding кладёт их в modifiers, а
                 // кодогенератор берёт их из mods переданного значения).
-                if (nm->modifier == "ref" && current_ref_params.count(v->name))
+                // Все модификаторы ref-параметра принадлежат аргументу в месте
+                // вызова (не только `ref`): mod(param, const) тоже динамический.
+                if (current_ref_params.count(v->name))
                     nm->dynamic = true;
             }
             return;
@@ -775,7 +783,7 @@ struct ASTDeepAnalyzer {
         {"i64", Ty::i64}, {"f16", Ty::f16}, {"f32", Ty::f32}, {"f64", Ty::f64},
         {"bool", Ty::Bool}, {"char", Ty::Char}, {"str", Ty::Str},
             {"any", Ty::Any}, {"auto", Ty::Auto}, {"Type", Ty::Type_}, {"TypeStruct", Ty::Type_}, {"StructType", Ty::Type_},
-        {"Namespace", Ty::Namespace}, {"Null", Ty::Null},
+        {"Namespace", Ty::Namespace}, {"Null", Ty::Null}, {"Func", Ty::Func},
         };
         for (auto& b : builtins) {
             ContextObject co(String(b.n), new_type(b.t), Ty::Type_);
@@ -970,6 +978,18 @@ struct ASTDeepAnalyzer {
                 error_container.addError(DEEP_ERRORS::STRUCT_NOT_FOUND(tok, tt.name));
                 return nullptr;
             }
+            // Assigned/overridden static method or static field stored in decl_context.
+            if (sit->second.decl_context.has_variable(member_name)) {
+                ContextObject& co = sit->second.decl_context.get_variable(member_name);
+                bool is_static_field =
+                    std::find(sit->second.static_fields.begin(),
+                              sit->second.static_fields.end(),
+                              member_name) != sit->second.static_fields.end();
+                bool is_method = sit->second.methods.find(member_name) != sit->second.methods.end();
+                if (is_static_field || is_method || co.value.T.isCallable()) {
+                    return &co;
+                }
+            }
             auto mit = sit->second.methods.find(member_name);
             if (mit == sit->second.methods.end()) {
                 bool is_static_field =
@@ -989,12 +1009,13 @@ struct ASTDeepAnalyzer {
                 error_container.addError(DEEP_ERRORS::METHOD_NOT_FOUND(tok, member_name, tt.name));
                 return nullptr;
             }
-            auto co_cell = std::make_unique<ContextObject>(
-                member_name, Value(mit->second.callableType(), mit->second), Ty::Null);
-            co_cell->addr = heap.allocate_high(co_cell.get());
-            auto* ptr = co_cell.get();
-            new_cells.push_back(std::move(co_cell));
-            return ptr;
+            // Expose method as writable variable in decl_context so X::op = fn works.
+            if (!sit->second.decl_context.has_variable(member_name)) {
+                Value mv(mit->second.callableType(), mit->second);
+                ContextObject co(member_name, mv, Ty::Null);
+                sit->second.decl_context.add_variable(member_name, co);
+            }
+            return &sit->second.decl_context.get_variable(member_name);
         }
         if (tt.isEnum()) {
             auto eit = enums.find(tt.name);
@@ -1100,6 +1121,18 @@ struct ASTDeepAnalyzer {
                         error_container.addError(DEEP_ERRORS::STRUCT_NOT_FOUND(sr->member_token, lt.name));
                         return nullptr;
                     }
+                                        // Assigned/overridden static method or static field stored in decl_context.
+                    if (sit->second.decl_context.has_variable(member_name)) {
+                        ContextObject& co = sit->second.decl_context.get_variable(member_name);
+                        bool is_static_field =
+                            std::find(sit->second.static_fields.begin(),
+                                      sit->second.static_fields.end(),
+                                      member_name) != sit->second.static_fields.end();
+                        bool is_method = sit->second.methods.find(member_name) != sit->second.methods.end();
+                        if (is_static_field || is_method || co.value.T.isCallable()) {
+                            return &co;
+                        }
+                    }
                     auto mit = sit->second.methods.find(member_name);
                     if (mit == sit->second.methods.end()) {
                         bool is_static_field =
@@ -1120,13 +1153,14 @@ struct ASTDeepAnalyzer {
                             sr->member_token, member_name, lt.name));
                         return nullptr;
                     }
-                    // значение-функция живёт в куче анализатора (весь запуск)
-                    auto co_cell = std::make_unique<ContextObject>(
-                        member_name, Value(mit->second.callableType(), mit->second), Ty::Null);
-                    co_cell->addr = heap.allocate_high(co_cell.get());
-                    auto* ptr = co_cell.get();
-                    new_cells.push_back(std::move(co_cell));
-                    return ptr;
+                    // Expose method as writable variable in decl_context so X::op = fn works.
+                    // Only initialize once; preserve later assignments.
+                    if (!sit->second.decl_context.has_variable(member_name)) {
+                        Value mv(mit->second.callableType(), mit->second);
+                        ContextObject co(member_name, mv, Ty::Null);
+                        sit->second.decl_context.add_variable(member_name, co);
+                    }
+                    return &sit->second.decl_context.get_variable(member_name);
                 }
                 // массив как type-значение: typeof(arr)::type / ::size
                 if (lt.isArray() && !lt.container_1.empty()) {
@@ -1231,6 +1265,7 @@ struct ASTDeepAnalyzer {
                 String nm = static_cast<struct NodeVariable*>(n)->name;
                 if (nm == "auto") return Ty::Auto;
                 if (nm == "any")  return Ty::Any;
+                if (nm == "Func") return Ty::Func;
                 if (!ctx.has_variable(nm)) return Ty::Any;
                 ContextObject& co = ctx.get_variable(nm);
                 if (co.value.T == Ty::Type_) return co.value.get<Type>();
@@ -1357,6 +1392,8 @@ struct ASTDeepAnalyzer {
             }
         }
         out = Type::StructType(sym.name, targs, vargs, mask);
+        // Объект структуры с __call__ совместим с wildcard-типом `Func`.
+        if (sym.methods.count(String(U"__call__"))) out.callable_struct = true;
         return true;
     }
 
@@ -1413,7 +1450,8 @@ struct ASTDeepAnalyzer {
                            const std::vector<Value>& bindings,
                            const std::vector<StructFieldInit>& inits,
                            Context& caller, const Token& tok,
-                           std::map<String, Value>& fields) {
+                           std::map<String, Value>& fields,
+                           std::map<String, std::pair<Node*, Context*>>* ref_fields = nullptr) {
         // контекст с привязками generic-имён: T -> reified Type, Size -> константа
         Context bind_ctx(ContextType::FunctionT);
         bind_ctx.parent = const_cast<Context*>(&sym.decl_context);
@@ -1445,6 +1483,18 @@ struct ASTDeepAnalyzer {
                 error_container.addError(DEEP_ERRORS::MISSING_REQUIRED_FIELD(
                     fd.token, fd.name, sym.name));
                 fv = new_null();
+            }
+            if (fd.mods.Ref) {
+                Node* src = (pit != provided.end()) ? pit->second->value : fd.default_node;
+                if (!src) {
+                    error_container.addError(DEEP_ERRORS::REF_NEEDS_INIT(fd.token, fd.name));
+                } else if (!isAddressablePath(src, (pit != provided.end()) ? caller : bind_ctx)) {
+                    error_container.addError(SEMANTIC_ERRORS::REF_BAD_TARGET(fd.token, fd.name));
+                } else if (ref_fields) {
+                    (*ref_fields)[fd.name] = {src, (pit != provided.end()) ? &caller : &bind_ctx};
+                }
+                fields.emplace(fd.name, new_null());
+                continue;
             }
             if (fd.type_node) {
                 Type ft = evalTypeExpr(fd.type_node, bind_ctx);
@@ -1534,9 +1584,13 @@ struct ASTDeepAnalyzer {
                 auto* aa = static_cast<struct NodeArrayAccess*>(target);
                 return isAssignablePath(aa->base, ctx);
             }
-            case NodeTypes::NodeFunctionCall:
-                // вызов, возвращающий ссылку ('-> ref T'): «адресат» — живая цель
-                return true;
+            case NodeTypes::NodeFunctionCall: {
+                auto rit = resolved_calls.find(target);
+                if (rit != resolved_calls.end() && rit->second
+                        && rit->second->type == NodeTypes::NodeFunctionDeclaration)
+                    return static_cast<struct NodeFunctionDeclaration*>(rit->second)->returns_ref;
+                return false;
+            }
             case NodeTypes::NodeBinaryScopeResolution:
                 return true;
             default:
@@ -1563,7 +1617,13 @@ struct ASTDeepAnalyzer {
             }
             case NodeTypes::NodeArrayAccess:
                 return isAddressablePath(static_cast<struct NodeArrayAccess*>(target)->base, ctx);
-            case NodeTypes::NodeFunctionCall:
+            case NodeTypes::NodeFunctionCall: {
+                auto rit = resolved_calls.find(target);
+                if (rit != resolved_calls.end() && rit->second
+                        && rit->second->type == NodeTypes::NodeFunctionDeclaration)
+                    return static_cast<struct NodeFunctionDeclaration*>(rit->second)->returns_ref;
+                return false;
+            }
             case NodeTypes::NodeBinaryScopeResolution:
                 return true;
             default:
@@ -1572,7 +1632,7 @@ struct ASTDeepAnalyzer {
     }
 
     // Корень пути — const-ячейка? (источник ссылки неизменяем).
-    bool pathRootIsConst(Node* target, Context& ctx) {
+    bool pathRootIsConst(Node* target, Context& ctx, bool include_final = false) {
         if (!target) return false;
         while (target->type == NodeTypes::NodeScope)
             target = static_cast<struct NodeScope*>(target)->node;
@@ -1580,12 +1640,15 @@ struct ASTDeepAnalyzer {
             case NodeTypes::NodeVariable: {
                 auto* vn = static_cast<struct NodeVariable*>(target);
                 if (!ctx.has_variable(vn->name)) return false;
-                return ctx.get_variable(vn->name).modifiers.Const;
+                const auto& m = ctx.get_variable(vn->name).modifiers;
+                return m.Const || (include_final && m.Final);
             }
             case NodeTypes::NodeMemberAccess:
-                return pathRootIsConst(static_cast<struct NodeMemberAccess*>(target)->l_node, ctx);
+                return pathRootIsConst(static_cast<struct NodeMemberAccess*>(target)->l_node,
+                                       ctx, include_final);
             case NodeTypes::NodeArrayAccess:
-                return pathRootIsConst(static_cast<struct NodeArrayAccess*>(target)->base, ctx);
+                return pathRootIsConst(static_cast<struct NodeArrayAccess*>(target)->base,
+                                       ctx, include_final);
             default:
                 return false;
         }
@@ -1926,6 +1989,13 @@ struct ASTDeepAnalyzer {
                             ma->member_token, f));
                         return false;
                     }
+                    {
+                        auto rit = p_rs->ref_fields.find(f);
+                        if (rit != p_rs->ref_fields.end() && rit->second.first) {
+                            return writePathValue(rit->second.first,
+                                rit->second.second ? *rit->second.second : ctx, v, tok);
+                        }
+                    }
                     if (tryAssignDunder(target, ctx, pit->second, v, tok)) return true;
                     Value p_assignV = v;
                     {
@@ -1978,6 +2048,19 @@ struct ASTDeepAnalyzer {
                     error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(
                         ma->member_token, f));
                     return false;
+                }
+                {
+                    auto rit = rs.ref_fields.find(f);
+                    if (rit != rs.ref_fields.end() && rit->second.first) {
+                        bool ok = writePathValue(rit->second.first,
+                            rit->second.second ? *rit->second.second : ctx, v, tok);
+                        if (!ok) return false;
+                        bool saved = assign_dunder_disabled;
+                        assign_dunder_disabled = true;
+                        bool ok2 = writePathValue(parentNode, ctx, parent, ma->member_token);
+                        assign_dunder_disabled = saved;
+                        return ok2;
+                    }
                 }
                 if (tryAssignDunder(target, ctx, it->second, v, tok)) return true;
                 Value assignV = v;
@@ -2856,6 +2939,7 @@ struct ASTDeepAnalyzer {
                         if (m->name == "final")   mods.Final   = true;
                         if (m->name == "private") mods.Private = true;
                         if (m->name == "public")  mods.Private = false;
+                        if (m->name == "ref")     mods.Ref     = true;
                         collectFields(m->node, mods);
                         return;
                     }
@@ -3090,10 +3174,7 @@ ContextObject::Modifiers saved_mods = active_mods;
                         error_container.addError(DEEP_ERRORS::REF_NEEDS_INIT(var_decl->name_token, var_decl->name));
                         break;
                     }
-                if (!isAssignablePath(var_decl->value_node, context)) {
-                    // const-корректность: ссылка на const-ячейку допустима, только
-                    // если сама ссылка объявлена `const` (`const ref let b = a;`).
-                    // Иначе запись через ref обошла бы неизменяемость источника.
+                if (!isAddressablePath(var_decl->value_node, context)) {
                     bool target_const = pathRootIsConst(var_decl->value_node, context);
                     bool addressable  = isAddressablePath(var_decl->value_node, context);
                     if (!(target_const && active_mods.Const && addressable)) {
@@ -3651,7 +3732,12 @@ Value b = execute(ma_n->l_node, context);
                         return new_null();
                     }
                     auto it = rs.view().find(field);
-                    if (it != rs.view().end()) return it->second;
+                    if (it != rs.view().end()) {
+                        auto rit = rs.ref_fields.find(field);
+                        if (rit != rs.ref_fields.end() && rit->second.first)
+                            return execute(rit->second.first, rit->second.second ? *rit->second.second : context);
+                        return it->second;
+                    }
                     error_container.addError(DEEP_ERRORS::NO_SUCH_FIELD(
                         ma_n->member_token, b.T.name, field));
                     return new_null();
@@ -3698,10 +3784,13 @@ Value b = execute(ma_n->l_node, context);
                                              context, bindings, inst))
                     return new_null();
                 std::map<String, Value> fields;
+                std::map<String, std::pair<Node*, Context*>> rfields;
                 if (!materializeStruct(sit->second, bindings, sl_n->inits,
-                                       context, sl_n->open_token, fields))
+                                       context, sl_n->open_token, fields, &rfields))
                     return new_null();
-                return new_struct(inst, std::move(fields));
+                Value sv = new_struct(inst, std::move(fields));
+                if (!rfields.empty()) sv.get_ref<RuntimeStruct>().ref_fields = std::move(rfields);
+                return sv;
             }
 
             case NodeTypes::NodeUnaryMinus: {
@@ -4728,11 +4817,21 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                         return r;
                     Type wt = member->wait_type;
                     bool constrained = member->modifiers.Strict && !(wt == Ty::Null) && !wt.is_auto && !wt.is_any;
-                    if (!arrayAnnotationOk(wt, r.T) || (constrained && !(wt << r.T))) {
-                        error_container.addError(DEEP_ERRORS::ASSIGNMENT_TYPE_MISMATCH(sr->member_token, member->identifier, wt.toString(), r.T.toString()));
-                        return r;
+                    bool is_callable_slot = member->value.T.isCallable() || r.T.isCallable();
+                    if (is_callable_slot) {
+                        // P1-8: static method/callable reassignment - no signature check on assignment.
+                        if (!dry_exec) {
+                            member->value = r;
+                            member->wait_type = Ty::Any;
+                            member->modifiers.Strict = false;
+                        }
+                    } else {
+                        if (!arrayAnnotationOk(wt, r.T) || (constrained && !(wt << r.T))) {
+                            error_container.addError(DEEP_ERRORS::ASSIGNMENT_TYPE_MISMATCH(sr->member_token, member->identifier, wt.toString(), r.T.toString()));
+                            return r;
+                        }
+                        if (!dry_exec) member->value = r;
                     }
-                    if (!dry_exec) member->value = r;
                 } else if (binary_node->l_node && binary_node->l_node->type == NodeTypes::NodeArrayAccess) {
                     auto* acc = static_cast<struct NodeArrayAccess*>(binary_node->l_node);
                     // ref-алиас как корень индексации: `r[i] = v` пишет в цель алиаса
@@ -4757,6 +4856,17 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                         auto* a2 = static_cast<struct NodeArrayAccess*>(base);
                         chain.insert(chain.begin(), a2->indices.begin(), a2->indices.end());
                         base = a2->base;
+                    }
+                    // base - функция с `-> ref ...`: `get()[i] = v` / `get().a[i] = v`
+                    // Делегируем writePathValue, он сам сделает write-back через ref-return.
+                    {
+                        Node* ub = base;
+                        while (ub && ub->type == NodeTypes::NodeScope)
+                            ub = static_cast<struct NodeScope*>(ub)->node;
+                        if (ub && ub->type == NodeTypes::NodeFunctionCall) {
+                            writePathValue(acc, context, r, acc->token);
+                            return r;
+                        }
                     }
                     ContextObject* store = nullptr;
                     {
@@ -5852,6 +5962,8 @@ Node* real_branch = taken ? if_node->then_body : if_node->else_body;
         Node* recv_member_node = nullptr;   // path `a.b.c.method()` для write-back по пути
         Node* recv_arg_node = nullptr;      // левая часть '.' — узел-ресивер (для ref self)
         Value recv_value = new_null();
+        Value func_field_value = new_null();   // P1-9: вызываемое значение Func-поля (держим Lifetime до конца вызова)
+        bool func_field_call = false;          // P1-9: s.op(args) — поле, а не метод (нет self/write-back)
         bool call_self_temp = false;   // __call__-ресивер — rvalue (цепочка f()(…)): self без write-back
         const StructSymbol* csym = nullptr;   // структура-владелец вызываемого метода
 
@@ -5924,7 +6036,13 @@ Node* real_branch = taken ? if_node->then_body : if_node->else_body;
                 bool has_static = false;
                 for (const Function& fn : fc->functions)
                     if (fn.is_static) { has_static = true; break; }
-                if (!has_static) {
+                bool orig_static = false;
+                auto mit_orig = csym->methods.find(callee_name);
+                if (mit_orig != csym->methods.end())
+                    for (const Function& fn : mit_orig->second.functions)
+                        if (fn.is_static) { orig_static = true; break; }
+                bool static_field = std::find(csym->static_fields.begin(), csym->static_fields.end(), callee_name) != csym->static_fields.end();
+                if (!has_static && !orig_static && !static_field) {
                     Token tt = (sr->r_node && sr->r_node->type == NodeTypes::NodeVariable)
                                    ? static_cast<struct NodeVariable*>(sr->r_node)->token
                                    : call->open_token;
@@ -5972,19 +6090,39 @@ recv_value = execute(ma->l_node, context);
             }
             auto mit = sit->second.methods.find(mname);
             if (mit == sit->second.methods.end()) {
-                error_container.addError(DEEP_ERRORS::METHOD_NOT_FOUND(
-                    ma->member_token, mname, recv_value.T.name));
-                return new_null();
+                // P1-9: `s.op(args)` может быть вызовом Func-поля. Это обычный
+                // вызов значения-функции: self не подставляется и write-back не
+                // нужен, поэтому struct_method_call/csym остаются сброшенными.
+                const RuntimeStruct& rs = recv_value.get<RuntimeStruct>();
+                auto fit = rs.view().find(mname);
+                if (fit == rs.view().end()) {
+                    error_container.addError(DEEP_ERRORS::METHOD_NOT_FOUND(
+                        ma->member_token, mname, recv_value.T.name));
+                    return new_null();
+                }
+                Value fv = fit->second;
+                auto rit = rs.ref_fields.find(mname);
+                if (rit != rs.ref_fields.end() && rit->second.first)
+                    fv = execute(rit->second.first, rit->second.second ? *rit->second.second : context);
+                if (!isCallableLike(fv.T)) {
+                    error_container.addError(DEEP_ERRORS::CALL_WITHOUT_FUNCTION(call->open_token, fv.T.toString()));
+                    return new_null();
+                }
+                func_field_value = fv;
+                fc = &func_field_value.get_ref<FunctionContainer>();
+                func_field_call = true;
+                call_static = false;
+            } else {
+                fc = &mit->second;
+                struct_method_call = true;
+                call_static = true;
+                csym = &sit->second;
+                if (!fc->functions.empty() && !fc->functions[0].arguments.empty())
+                    recv_self_name = fc->functions[0].arguments[0].name;
+                recv_owner = structOwnerFor(ma->l_node, context);
+                recv_arg_node = ma->l_node;
+                if (!recv_owner) recv_member_node = ma->l_node;
             }
-            fc = &mit->second;
-            struct_method_call = true;
-            call_static = true;
-            csym = &sit->second;
-            if (!fc->functions.empty() && !fc->functions[0].arguments.empty())
-                recv_self_name = fc->functions[0].arguments[0].name;
-            recv_owner = structOwnerFor(ma->l_node, context);
-            recv_arg_node = ma->l_node;
-            if (!recv_owner) recv_member_node = ma->l_node;
         } else {
             cv = execute(call->callee, context);
             if (isCallableLike(cv.T))
@@ -6115,7 +6253,7 @@ recv_value = execute(ma->l_node, context);
             bctx.parent = &context;
             addStaticAliases(csym, recv_value.T, bctx);
             resolve_caller = &bctx;
-            if (!resolve_function_call(error_container, *fc, callStart, call->close_token,
+        if (!resolve_function_call(error_container, *fc, callStart, call->close_token,
                                        args, arg_meta, generic_args, *resolve_caller, ev, rc,
                                        /*compute_return=*/csym == nullptr)) {
                 if (fc->functions.empty())
@@ -6123,6 +6261,7 @@ recv_value = execute(ma->l_node, context);
                 return new_null();
             }
         } else {
+            std::cerr << "\n";
             if (!resolve_function_call(error_container, *fc, callStart, call->close_token,
                                        args, arg_meta, generic_args, *resolve_caller, ev, rc,
                                        /*compute_return=*/csym == nullptr)) {
@@ -6134,7 +6273,9 @@ recv_value = execute(ma->l_node, context);
         Function& fn = *rc.function;
         // Решение резолва — на будущее для кодогена: он эмитит вызов именно этой
         // перегрузки вместо собственного подбора по строковым тегам (см. CodeGenUnit).
-        if (fn.decl) resolved_calls[call] = fn.decl;
+        // P1-9: для Func-поля резолвед-вызов не должен превращаться в запечённый
+        // метод в кодогенераторе — транспилятор должен вызвать значение поля.
+        if (fn.decl && !func_field_call) resolved_calls[call] = fn.decl;
 
         // Возвращаемый тип метода структуры реифицируем под конкретный вызов:
         // resolve_function_call знает только generic-имена функции, а имена
@@ -6307,23 +6448,49 @@ recv_value = execute(ma->l_node, context);
                                   ? recv_arg_node
                                   : ((pi < afp.size() && afp[pi] >= 0 && (size_t)afp[pi] < argNodes.size())
                                          ? argNodes[afp[pi]] : nullptr);
+                    while (a && a->type == NodeTypes::NodeScope)
+                        a = static_cast<struct NodeScope*>(a)->node;
+                    // Объявленный тип аргумента едет вместе с ref-параметром:
+                    // typeis(param) должен давать `i64 | i32`, а не `any`.
+                    if (a) {
+                        Type adt = staticTypeOfExpr(a, context);
+                        if (!adt.is_auto) {
+                            po.ref_declared_type = adt;
+                            po.has_ref_declared_type = true;
+                        }
+                    }
                     // ресивер метода: ref self адресует ЖИВУЮ ячейку владельца
                     if (struct_method_call && pi == 0) {
                         if (recv_owner) po.addr = recv_owner->addr;
                         continue;
                     }
-                    while (a && a->type == NodeTypes::NodeScope)
-                        a = static_cast<struct NodeScope*>(a)->node;
+                    // Модификаторы ОБЪЯВЛЕНИЯ аргумента едут вместе с
+                    // ref-параметром: `mod(param, const)` должен видеть
+                    // const-аргумент, `mod(param, private)` — приватное поле.
+                    auto merge_arg_mods = [&](const ContextObject::Modifiers& am) {
+                        if (struct_method_call) return;
+                        po.modifiers.Const   |= am.Const;
+                        po.modifiers.Final   |= am.Final;
+                        po.modifiers.Ref     |= am.Ref;
+                        po.modifiers.Strict  |= am.Strict;
+                        po.modifiers.Static  |= am.Static;
+                        po.modifiers.Private |= am.Private;
+                    };
                     if (a && a->type == NodeTypes::NodeVariable) {
                         String an = static_cast<struct NodeVariable*>(a)->name;
                         if (context.has_variable(an)) {
+                            const auto& am = context.get_variable(an).modifiers;
                             po.addr = context.get_variable(an).addr;
-                            // модификаторы ОБЪЯВЛЕНИЯ аргумента едут вместе с ref-параметром:
-                            // `mod(param, ref)` в теле отражает аргумент (`ref let b` -> true).
-                            // Только для обычных функций: у методов ref-аргументы кодогенератор
-                            // пока не переносит mods (держим паритет — там всегда false).
-                            if (!struct_method_call && context.get_variable(an).modifiers.Ref)
-                                po.modifiers.Ref = true;
+                            merge_arg_mods(am);
+                        }
+                    } else if (a && a->type == NodeTypes::NodeMemberAccess) {
+                        auto* ma = static_cast<struct NodeMemberAccess*>(a);
+                        String field = memberNameNode(ma->r_node);
+                        Value base = execute(ma->l_node, context);
+                        if (const StructSymbol* sym = structSymForType(base.T)) {
+                            for (const auto& fd : sym->fields) {
+                                if (fd.name == field) { merge_arg_mods(fd.mods); break; }
+                            }
                         }
                     }
                 }
@@ -6365,7 +6532,7 @@ recv_value = execute(ma->l_node, context);
             if (!argNode) {
                 error_container.addError(DEEP_ERRORS::REF_NEEDS_ARG(call->open_token, pa.name));
                 valid = false;
-            } else if (!isAssignablePath(argNode, context)) {
+            } else if (!isAddressablePath(argNode, context)) {
                 Token argTok = call->open_token;
                 switch (argNode->type) {
                     case NodeTypes::NodeVariable:
@@ -6460,7 +6627,11 @@ recv_value = execute(ma->l_node, context);
             Node* targ = rb.second;
             if (!call_ctx.has_variable_local(rb.first)) continue;
             Value mutated = call_ctx.get_variable_local(rb.first).value;
-            if (targ) writePathValue(targ, context, mutated, call->close_token);
+            // const-аргумент теперь можно передать как ref (чтобы mod() видел его
+            // модификаторы), но писать обратно в const-ячейку нельзя — даже
+            // запись того же значения считалась бы нарушением.
+            if (targ && !pathRootIsConst(targ, context, true))
+                writePathValue(targ, context, mutated, call->close_token);
         }
 
         // РЎС‚РµРє РІС‹Р·РѕРІР°: РµСЃР»Рё РїСЂРё РёСЃРїРѕР»РЅРµРЅРёРё С‚РµР»Р° РїРѕСЏРІРёР»РёСЃСЊ РѕС€РёР±РєРё вЂ” РїСЂРёРєР»РµРёРІР°РµРј

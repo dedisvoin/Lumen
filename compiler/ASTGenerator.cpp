@@ -212,12 +212,17 @@ struct ASTGenerator final {
     }
 
     Node* parseFunctionType() {
+        Token fn_token = walker.safeGet();
         walker.Next(); // съедаем Func
+
+        // Голый `Func` — встроенный wildcard-тип «любой вызываемый объект»:
+        // функция-значение, замыкание или структура с методом __call__.
+        // Детализированная форма Func[...](...) -> ... разбирается ниже.
+        if (!walker.CheckType(TokenTypes::BRACE_LEFT_RECT))
+            return new struct NodeVariable("Func", fn_token);
 
         // заголовок [ ... ] — генерик-аргументы типа (новый синтаксис) либо
         // тип-параметры (старый синтаксис Func[P, ...] -> R без '(')
-        if (!walker.CheckType(TokenTypes::BRACE_LEFT_RECT))
-            reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), "["));
         walker.Next();
 
         std::vector<Node*> head;

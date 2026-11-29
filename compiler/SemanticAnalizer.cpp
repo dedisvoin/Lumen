@@ -668,6 +668,7 @@ struct ASTAnalizer {
                     if (target->type != NodeTypes::NodeVariableDeclaration)
                         error_container.addError(SEMANTIC_ERRORS::MODIFIER_SEMANTICS(
                             mtok, mod, "ref is allowed only on let-declarations ('ref let name = <lvalue>;')"));
+                    // ref-???? ????????: ????????? (runtime/codegen ????????? ? ????????)
                     // ref РЅРµР»СЊР·СЏ РєРѕРјР±РёРЅРёСЂРѕРІР°С‚СЊ СЃРѕ static/private/final (РїР»Р°РЅ В§8)
                     for (size_t j = 0; j < mods.size(); ++j) {
                         if (j == i) continue;

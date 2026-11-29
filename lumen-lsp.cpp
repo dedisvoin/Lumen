@@ -225,16 +225,25 @@ static void analyzeAndPublish(const string& uri, const string& text) {
 
 
 
+    std::set<std::string> seenDiags;
+    auto diagKey = [](const BaseError& e) -> std::string {
+        return std::to_string(e.error_code) + "|" + std::to_string(e.line) + "|" +
+               std::to_string(e.column) + "|" + std::to_string(e.end_line) + "|" +
+               std::to_string(e.end_column) + "|" + e.message.to_utf8();
+    };
+
     JsonValue diags = JArray();
     for (const auto& err : ec.errors) {
-        if (err.filepath.to_utf8() != path) continue; // СљС•Р»СЊРєРѕ РўРµС…РЅРёС‡РµРЎРєРё РўРµРЎРўРЎРўРµРЎРўР‚Р•Р В»РЎРЉР С”Р С• РЎвЂљР ВµР С”РЎС“РЎвЂ°Р С‘Р в„– Р Т‘Р С•Р С”РЎС“Р СР ВµР Р…РЎвЂљ
-        diags.array.push_back(diagnosticFromError(err, uri));
-        // subError (Р Р…Р В°Р С—РЎР‚. "Declared here") Р С•РЎвЂљР С—РЎР‚Р В°Р Р†Р В»РЎРЏР ВµР С Р С•РЎвЂљР Т‘Р ВµР В»РЎРЉР Р…Р С•Р в„– Р Т‘Р С‘Р В°Р С–Р Р…Р С•РЎРѓРЎвЂљР С‘Р С”Р С•Р в„–,
-        // РЎвЂљ.Р С”. РЎР‚Р ВµР Т‘Р В°Р С”РЎвЂљР С•РЎР‚ Р Р…Р Вµ РЎР‚Р ВµР Р…Р Т‘Р ВµРЎР‚Р С‘РЎвЂљ relatedInformation, Р В° Р С—Р С•Р Т‘РЎвЂЎРЎвЂРЎР‚Р С”Р С‘Р Р†Р В°Р ВµРЎвЂљ РЎвЂљР С•Р В»РЎРЉР С”Р С• range Р С”Р В°Р В¶Р Т‘Р С•Р в„– Р Т‘Р С‘Р В°Р С–Р Р…Р С•РЎРѓРЎвЂљР С‘Р С”Р С‘.
-        // Р ТђР С•Р Т‘Р С‘Р С Р С—Р С• Р Р†РЎРѓР ВµР в„– РЎвЂ Р ВµР С—Р С•РЎвЂЎР С”Р Вµ: РЎРѓРЎвЂљР ВµР С” Р Р†РЎвЂ№Р В·Р С•Р Р†Р С•Р Р† = sub_error -> sub_error -> ...
+        if (err.filepath.to_utf8() != path) continue; // только текущий документ
+        std::string k = diagKey(err);
+        if (seenDiags.insert(k).second)
+            diags.array.push_back(diagnosticFromError(err, uri));
+        // subError (напр. "Declared here") — отдельная диагностика
         const BaseError* sub = err.sub_error.get();
         while (sub) {
-            diags.array.push_back(diagnosticFromError(*sub, uri));
+            std::string sk = diagKey(*sub);
+            if (seenDiags.insert(sk).second)
+                diags.array.push_back(diagnosticFromError(*sub, uri));
             sub = sub->sub_error.get();
         }
     }
@@ -1319,6 +1328,8 @@ static std::string exprText(Node* n) {
 // Vec[i64, 8] Р Р† РЎвЂљР С‘Р С—-Р С—Р С•Р В·Р С‘РЎвЂ Р С‘Р С‘ -> NodeArrayAccess, '-> T' РЎС“ РЎвЂћРЎС“Р Р…Р С”РЎвЂ Р С‘Р С‘ -> РЎРѓРЎРѓРЎвЂ№Р В»Р С”Р В° Р Р…Р В° РЎвЂљР С‘Р С—.
 static std::string nodeTypeText(Node* n) {
     if (!n) return "";
+    if (n->type == NodeTypes::NodeScope)
+        return nodeTypeText(static_cast<struct NodeScope*>(n)->node);
     switch (n->type) {
         case NodeTypes::NodeVariable:
             return static_cast<struct NodeVariable*>(n)->name.to_utf8();
@@ -1341,6 +1352,15 @@ static std::string nodeTypeText(Node* n) {
             auto* at = static_cast<struct NodeArrayType*>(n);
             std::string s = "Array[" + nodeTypeText(at->element_type);
             if (at->count) s += ", " + exprText(at->count);
+            return s + "]";
+        }
+        case NodeTypes::NodeTupleType: {
+            auto* tt = static_cast<struct NodeTupleType*>(n);
+            std::string s = "Tuple[";
+            for (size_t i = 0; i < tt->types.size(); ++i) {
+                if (i) s += ", ";
+                s += nodeTypeText(tt->types[i]);
+            }
             return s + "]";
         }
         default:

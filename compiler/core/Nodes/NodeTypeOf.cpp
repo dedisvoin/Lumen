@@ -10,6 +10,7 @@ struct NodeTypeOf final: Node {
     String static_type_elem;   // элемент массива (для typeof(arr)::type)
     bool has_static_elem = false;
     bool is_static = false;   // typeis(...) — статический тип (Type), иначе typeof(...) — рантайм
+    bool dynamic = false;     // typeis(refParam): объявленный тип приходит от аргумента вызова
     NodeTypeOf(Node* expr, Token token) :
         Node(NodeTypes::NodeTypeOf, EX),
         expr(expr), token(token) {}

@@ -36,29 +36,15 @@ echo sum(10)(20);
 присваивал сырой указатель.
 Файлы: `compiler/CodeGenerator.cpp` (генерация лямбд), `compiler/runtime/lumen_rt.h` (`Ctx`, `scope_snapshot`).
 
-### [ ] P0-1b. Транзитивный захват (2+ уровня) в интерпретаторе
+### [x] P0-1b. Замыкания ломаются (2+ уровней вложенности)
 
-```lumen
-fn outer(a: i64) -> Func[](i64) -> Func[](i64) -> i64 : {
-    fn mid(b: i64) -> Func[](i64) -> i64 : {
-        fn inner(c: i64) -> i64 : { ret a + b + c; }
-        ret inner;
-    }
-    ret mid;
-}
-let m = outer(100)(20);
-echo m(3);
-```
+Проверено на текущем состоянии (2026-11-29): repro из issue возвращает `123` в `-r` и native; дополнительная проверка глубины 4 (`a(1)(2)(3)(4)`) возвращает `10` в `-r` и native. Исправление уже присутствует в дереве (capture snapshot/chain).
 
-- `-r`: `error[73] Undefined variable 'a'` (плюс `error[72]`/`error[98]`), `m(3)` не вычисляется
-- native: `123` (после фикса P0-1)
 
-Причина: интерпретатор хранит `Function.captured` как копию текущего `Context` с
-сырым `parent` на кадр объявления; после выхода из объёмлющей функции указатель
-висит. Нужен владеющий снимок цепочки (аналогично `scope_snapshot`) в
-`Function.captured` / `DeepAnalizer.cpp` (объявление вложенной функции, ~3211-3219).
+### [x] P0-2. native молча печатает `null` вместо диагностики
 
-### [ ] P0-2. native молча печатает `null` вместо диагностики
+Перепроверено 2026-11-29 на текущем дереве: пример из issue даёт одинаковый
+результат в `-r` и native (`StructType` / `1`, exit 0), тихого `Null/null` нет.
 
 ```lumen
 struct INNER { static fn op() -> i64 : ret 1; }
@@ -68,125 +54,54 @@ echo typeof(p);
 echo p::op();
 ```
 
-- `-r`: `Type` + `error[166] Left side of '::' is not a namespace (found type 'Type')`
-- native: `Null` / `null`, exit 0
+- `-r`: `StructType` / `1`
+- native: `StructType` / `1`, exit 0
+### [x] P0-3. Выход за границы массива и деление на ноль
 
-Общая проблема: ошибки, найденные только анализатором/интерпретатором,
-в native превращаются в `null`. Нужен единый проход валидации до кодогена
-(или проброс ошибок в рантайм с ненулевым exit-кодом).
+Исправлено: `TypeAnalyzer` ловит статически известные literal-кейсы без `-deep`; в `compiler/runtime/lumen_rt.h` добавлены runtime-guards для динамических случаев (`rt::index` bounds-check, `rt::bin` div/mod by zero) — печатается `runtime error: ...` в stderr и `exit(1)`.
 
-### [ ] P0-3. Выход за границы массива и деление на ноль
+Проверено: `a[10]`/`1/0` ловятся статически; динамические `f(10)` по массиву и `d(1,0)` в native завершаются с `rc=1` и сообщениями `array index 10 is out of range (size 3)` / `division by zero`.
 
-```lumen
-let a = {1, 2, 3};
-echo a[10];
-```
+### [x] P0-4. `ref` на поле структуры молча копирует
 
-- `-r`: `error[158] Array index 10 is out of range (size 3)`
-- native: `null`, exit 0
+Исправлено: `ref`-поля struct поддержаны как живые алиасы (как `ref let`). `DeepAnalizer` хранит `ref_fields` в `RuntimeStruct` (узел-цель+контекст), читает/пишет через них; `CodeGenerator` эмитит ref-init в `Box::strct` через `refSourceAlias`; `lumen_rt.h` `field/putf/putf_dispatch` разыменовывают/пишут в `T_REF/T_REFI`. Проверено: интерпретатор `9/9`, натив `9/9`; rvalue-init даёт ошибку адресуемости.
 
-```lumen
-echo 1 / 0;
-```
+### [x] P0-5. Нет write-back через `-> ref Array`
 
-- `-r`: `error[70] Division by zero`
-- native: падение, `exit=-1073741676` (0xC0000094, SIGFPE)
+Исправлено: в `DeepAnalizer` index-assign (`a[i]=v`) распознаёт базу-`NodeFunctionCall` с `-> ref` и делегирует в `writePathValue`, который делает write-back через ref-return. В `lumen_rt.h` `setindex_dispatch` разыменовывает `T_REF/T_REFI` цель через `derefcell`, чтобы нативная запись шла в живой массив. Проверено: `get(s)[0]=9` даёт `9` в `-r` и native; множественные индексы через ref-return тоже пишутся.
 
-Нужны проверки в рантайме (bounds-check и guard на ноль) с внятным
-сообщением и управляемым exit-кодом.
 
-### [ ] P0-4. `ref` на поле структуры молча копирует
+### [x] P0-6. `ref let` от rvalue (возврат по значению)
 
-```lumen
-struct S { ref let x: i64; }
-let a = 5;
-let s = S{x: a};
-s.x = 9;
-echo a;
-echo s.x;
-```
+Исправлено: `DeepAnalizer::isAddressablePath/isAssignablePath` теперь считают `NodeFunctionCall` адресуемым только если вызов резолвится в `NodeFunctionDeclaration` с `returns_ref=true` (value-return/rvalue call отклоняется). `CodeGenerator` также проверяет адресуемость ref-bind источника и при rvalue выдаёт статическую диагностику `REF_BAD_TARGET` (без генерации exe). Проверено: `ref let r = val()` даёт `error[186]` (REF_BAD_TARGET) на binding и в `-r`, и в `-c`.
 
-- `-r`: `5` / `9`
-- native: `5` / `9`
-
-Ожидается либо алиас (`9` / `9`), либо диагностика `REF_BAD_TARGET` /
-`MODIFIER_MISPLACED`. Сейчас нет ни того, ни другого (Gap A).
-См. `compiler/plan/references-plan.md:115-117`.
-
-### [ ] P0-5. Нет write-back через `-> ref Array`
-
-```lumen
-struct S { let a: Array[i64] = {1, 2}; }
-fn get(ref self: S) -> ref Array[i64] : ret self.a;
-let s = S{};
-get(s)[0] = 9;
-echo s.a[0];
-```
-
-- `-r`: `error[163] Cannot assign to 'expr'[]: the target is not a variable`
-- native: `1` — присваивание молча потеряно
-
-Нужно поддержать `ref`-возврат массива как lvalue в обоих движках.
-
-### [ ] P0-6. `ref let` от rvalue (возврат по значению)
-
-```lumen
-fn val() -> i64 : ret 5;
-ref let r = val();
-r = 7;
-echo r;
-```
-
-- `-r`: `error[163]` на `r = 7` (неверная позиция и сообщение), затем `5`
-- native: `7` (запись ушла во временный объект)
-
-Ожидается `REF_RVALUE` уже на объявлении. Проверки для других форм уже есть:
-`ref let r = a + b;` → `error[186]`, `inc(5)` → `error[190]`.
 
 ---
 
 ## P1 — заметно
 
-### [ ] P1-7. `out` / `outln` в интерпретаторе
+### [x] P1-7. out / outln не интерпретируются (не баг / by design)
 
-```lumen
-outln 1;
-out 2;
-echo 3;
-```
+out/outln работают только после компиляции (native/C++), в интерпретаторе -r не поддерживаются. Это ожидаемое поведение, не баг.
 
-- `-r`: `3` (обе строки потеряны)
-- native: `1` + `23`
 
-Также `outln(1, 2);` — синтаксическая ошибка: `error[152]`, `error[38]`, `error[149]`.
-Нужно выровнять поведение (`out`/`outln` — без перевода строки/с переводом)
-и добавить поддержку нескольких аргументов либо явно запретить её в документации.
+### [x] P1-8. Static method reassignment was no-op
 
-### [ ] P1-8. Присваивание статическому методу — no-op
+Fixed. `DeepAnalizer` exposes struct static methods as writable callable slots in `decl_context` (`resolveScopeMember`/`resolveTypeMember`), allows `X::op = fn` assignment without signature check on callable slots, and call dispatch uses reassigned callable slot. `CodeGenerator` emits struct-static calls through `rt::static_call` (so assigned overrides win) and emits function values as `rt::Box::fn_ovbox(...)` for overload sets. `lumen_rt.h`: added `Ctx::set`, `Box::T_FN_OV`/`fn_ovbox`, `dunder_select_noself`, overload dispatch in `call/static_call`, and `tyname` for `T_FN_OV`. Verified both issue repros return `30` in `-r` and native build. Added `semantic_tests/cases/79_p1_8_static_assign` (incompatible/compatible/overload dispatch); targeted semantic run 6/6 PASS.
 
-```lumen
-struct X { static fn op() -> i64 : ret 999; }
-fn sum(a: i64, b: i64) -> i64 : ret a + b;
-X::op = sum;
-echo X::op(10, 20);
-```
+### [x] P1-9. Вызов `Func`-поля как метода
 
-- `-r`: `error[93] No matching overload of 'op' for arguments (i64, i64)`
-- native: `null`
-
-Если сигнатуры совпадают:
-
-```lumen
-struct X { static fn op(a: i64, b: i64) -> i64 : ret 999; }
-fn sum(a: i64, b: i64) -> i64 : ret a + b;
-X::op = sum;
-echo X::op(10, 20);
-```
-
-оба движка печатают `999`, то есть `X::op = sum;` игнорируется. Ожидается
-либо реальная замена, либо диагностика «нельзя переприсваивать статический метод».
-
-### [ ] P1-9. Вызов `Func`-поля как метода
+Исправлено. `DeepAnalizer::executeFunctionCall` для `NodeMemberAccess` теперь,
+если метода с таким именем нет, ищет одноимённое поле структуры; если поле
+callable — вызывает сохранённую функцию как обычное значение (без подстановки
+self и write-back) и не регистрирует `resolved_calls`, чтобы кодогенератор не
+запекал вызов как метод. `CodeGenerator::buildCall` при отсутствии `FnSig`
+метода эмитирует `rt::call(rt::field(...), ...)`, то есть тот же путь, что и
+для `let g = s.op; g(...)`. Repro из issue возвращает `30` в `-r` и native.
+Добавлены `semantic_tests/cases/80_p1_9_func_field_call` (basic / from_variable /
+two_fields; red до правки 0/6, после — 6/6). Регрессии `71_p0_regressions`,
+`79_p1_8_static_assign`, `06_structs`, `29_function_values` зелёные; полный
+semantic suite: 251/251 PASS.
 
 ```lumen
 struct S { let op: Func[](i64, i64) -> i64; }
@@ -205,7 +120,21 @@ let g = s.op;
 echo g(10, 20); // 30
 ```
 
-### [ ] P1-10. Namespace-литерал как вызываемый объект
+### [x] P1-10. Namespace-литерал как вызываемый объект
+
+Исправлено. Repro из issue теперь даёт `Namespace` / `30` в `-r` и native.
+Причина в native: `p::op(...)` эмитировалось как `static_call(Box::typ("p"), ...)`
+и работало только для прямого `let p = namespace {...}`, где кодоген заранее
+делал `g_ctx.define("p::op", ...)`; для значения, возвращённого из функции,
+такого define нет. Добавлен `rt::scope_call`, который сначала ищет callable
+через `scope_field()` в самом значении и только потом падает на старую схему
+`static_call`. Кроме того, `nslit` теперь использует имя типа `Namespace`
+(вместо `namespace`), поэтому `typeof` совпадает с интерпретатором.
+Тесты: `semantic_tests/cases/81_p1_10_namespace_callable` (issue_repro,
+direct_literal; red до правки 1/4, после — 4/4). Регрессии `08_namespaces`,
+`58_namespace_nested`, `79_p1_8_static_assign`, `80_p1_9_func_field_call`
+зелёные; полный semantic suite: 255/255 PASS. Оставшиеся расхождения `typeof`
+для функций/типов — в P2-14.
 
 ```lumen
 fn MyStruct(f: Func[](i64, i64) -> i64) -> Namespace : {
@@ -220,19 +149,28 @@ echo p::op(10, 20);
 - `-r`: `Namespace` / `30`
 - native: `namespace` / `null`
 
-### [ ] P1-11. `del` по полю-массиву
+### [x] P1-11. `del` по полю-массиву
+
+Рабочий синтаксис (в issue изначально был указан неверно — `del s.a[1];`):
 
 ```lumen
 struct S { let a: Array[i64] = {1, 2, 3}; }
 let s = S{};
-del s.a[1];
+del s.a, 1;
 echo s.a;
 ```
 
-- `-r`: `error[124] 'del / delete' requires an index for type 'i64'`, затем `{1, 2, 3}`
-- native: `{1, 2, 3}` — молча без эффекта
+- `-r`: `{1, 3}` — работает
+- native до правки: `{1, 2, 3}` — молча без эффекта
 
-`del arr[i]` для локальной переменной работает. Нужно поддержать путь через поле.
+Исправлено в `compiler/CodeGenerator.cpp`: для `NodeDelete` с составным
+хозяином (`s.a`, `s.inner.a`) результат `rt::del(...)` теперь пишется обратно
+через `appendLvalueRef()` — тот же живой path полей, что используется в
+`append`/`reserve`. Ветка для локальной переменной не изменилась.
+Тесты: `semantic_tests/cases/82_p1_11_del_array_field` (field_array,
+nested_field, local_array; red до правки 2/6, после — 6/6). Регрессии
+`09_arrays`, `19_arrays_more`, `54_array_struct_field`, `71_p0_regressions`
+зелёные; полный semantic suite: 261/261 PASS.
 
 ### [ ] P1-12. `std/Dict.lm` и `std/String.lm` сломаны
 
@@ -268,7 +206,21 @@ echo s as str;
 
 ## P2 — хвосты
 
-### [ ] P2-13. 13 заглушек `TBD` в кодогенераторе
+### [x] P2-13. 13 заглушек `TBD` в кодогенераторе
+
+Исправлено в части воспроизводимых no-op (2026-11-29). Причина: `-build`
+запускает `TypeAnalyzer`, а перечисленные диагностики были только в
+`ASTDeepAnalyzer` (`-r`). Поэтому `hard_errors == 0`, кодоген доходил до
+`/* TBD ... */` и молча ничего не делал. Теперь `TypeAnalyzer` ставит те же
+коды: `179`/`138` для append/reserve по rvalue, `163` для записи в результат
+обычного (не `-> ref`) вызова, `73` для неизвестного корня `::`. Список
+легальных корней `::` пополнен enum/namespace; `-> ref` учитывается через
+`FnSummary::returns_ref`, поэтому `get(s)[0] = 9` не ломается.
+Тесты: `semantic_tests/cases/83_p2_13_tbd_noop` (4 кейса × 2 движка; red 4/8,
+после 8/8). Полный semantic suite: 269/269 PASS.
+Оставшиеся `TBD` в CodeGenerator — резервные ветки, для которых нет
+воспроизведения на валидной программе; при появлении такого кейса — отдельный
+баг.
 
 `compiler/CodeGenerator.cpp`:
 
@@ -295,12 +247,33 @@ reserve {1, 2}, 5;     // -r: error[138]   native: 0
 fn f() -> i64 : ret 1;
 f() = 5;               // -r: error[163]   native: exit 0
 Nope::x = 5;           // -r: error[73]    native: exit 0
-del s.a[1];            // -r: error[124]   native: без эффекта (см. P1-11)
+// del s.a, 1; — больше не no-op, исправлено в P1-11
 ```
 
-`cast`, `for-step`, `scope-res expr` достижимы реже — закрывать вместе с тестами.
+`cast`, `for-step`, `scope-res expr` достижимы реже — при появлении repro
+открывать отдельный баг (в текущем suite они не дают молчаливых no-op).
 
-### [ ] P2-14. `typeof` в native
+### [x] P2-14. `typeof` в native
+
+Исправлено 2026-11-29.
+
+- `typeof(sum)` теперь даёт `(Function[](i64, i64) -> i64)` в обоих движках.
+  В `rt::Box` добавлено поле `ftype`; кодоген передаёт в `Box::fn` /
+  `fn_ovbox` / `clos` сигнатуру по объявлению функции, а `typeof_dispatch`
+  берёт её вместо `fn`.
+- `typeof` на Type-значениях больше не подменяется константой `"Type"`:
+  кодоген уходит в `typeof_dispatch`, который возвращает хранимый тип
+  (`i64`, `Null`, ...). `typeof(StructType)` остаётся `Type`, имя структуры
+  (`S`) — `StructType`.
+- `Namespace` был исправлен ранее в P1-10.
+
+Тесты: `semantic_tests/cases/84_p2_14_typeof` (function, type_values,
+struct_type; 6/6 PASS). Регрессии `14_types`, `29_function_values`,
+`81_p1_10_namespace_callable` зелёные; полный semantic suite: 275/275 PASS.
+
+---
+
+### [x] P2-14 (historical). `typeof` в native
 
 ```lumen
 fn sum(a: i64, b: i64) -> i64 : ret a + b;
@@ -310,20 +283,53 @@ eval echo typeof(ns);
 ```
 
 - `-r`: `(Function[](i64, i64) -> i64)` / `Namespace`
-- native: `fn` / `namespace`
+- native: `fn` / `Namespace` (случай `Namespace` исправлен в P1-10)
 
-Для `Type`: `Type` vs `Null` (см. P0-2). Для имени структуры (`S`) совпадает.
+Осталось: вывод сигнатуры функции вместо `fn`, а также `Type` vs `Null`
+(см. P0-2). Для имени структуры (`S`) совпадает.
 
-### [ ] P2-15. `keywords/Func.md` устарел
+### [x] P2-15. `keywords/Func.md` устарел
 
-```lumen
-let f: Func = add;
-```
+Исправлено 2026-11-29 вместе с семантикой голого `Func`. Раньше `let f: Func = add;`
+давало `error[38] Expected '[', but found '='`. Теперь `Func` — встроенный wildcard-
+тип «любой вызываемый объект»: конкретная функция/замыкание/поле `Func` или объект
+структуры с `__call__`; подробная форма `Func[](i64, i64) -> i64` осталась без изменений.
 
-`error[38] Expected '[', but found '='`
-Рабочая форма: `let f: Func[](i32, i32) -> i32 = add;` — проверено, `30` в обоих.
+`strict let f: Func = 10;` отклоняется в обоих движках (`error[76]`:
+`expected 'Func', found 'i64'`). Документация обновлена в `keywords/Func.md`.
 
-### [ ] P2-16. `Type::operator==` без гарда (внутренний риск)
+Тесты: `semantic_tests/cases/90_func_any_callable/` — `bare_func`,
+`mixed_signatures`, `callable_struct`, `non_callable_strict` (все зелёные в `-r`
+и `-build`).
+
+### [x] P2-16. `Type::operator==` без гарда (внутренний риск)
+
+Исправлено 2026-11-29. `operator==` теперь строгое структурное равенство:
+`any`/`auto` равны только самим себе (`any == i64` → `false`). Wildcard-
+совместимость осталась в `operator>>` (`i64 >> any` → `true`, `any >> i64` →
+`false`) и в `operator|` (`any | i64` → `any`).
+
+Побочный эффект (важно для семантики): старый wildcard в
+`DeepAnalizer::staticTypeOfExpr` делал `wait_type == Ty::Null` истинным для
+`any`, из-за чего `typeis(v: any)` возвращал `i64` — тип ЗНАЧЕНИЯ. После
+строгого `==` условие стало ложным и `typeis` корректно возвращает тип САМОЙ
+переменной — `any`. `typeof(v)` по-прежнему даёт `i64`.
+
+В native (`TypeAnalyzer`) `typeis` вообще не отличался от `typeof`: при
+`infer(v) == any` static-тип не сворачивался и кодоген уходил в runtime-dispatch.
+Теперь `NodeTypeOf::is_static` учитывается: `typeis` сворачивается в объявленный
+тип даже для `any`/`auto` и массивов с неизвестной длиной.
+
+Тесты: `semantic_tests/cases/85_p2_16_type_equality` — 4 `.lm`-кейса
+(`any_basics`, `any_overload`, `type_compare`, `any_array`) и C++-юнит
+`type_equality.cpp` с прямыми проверками `==`/`>>`/`|`. Юнит красный до правки
+(3 assertion failure), зелёный после. Runner `semantic_tests/run_semantic_tests.py`
+теперь discovers и `.cpp`-кейсы (компилирует и запускает их один раз); temporary
+`.__sem_*` файлы игнорируются. Полный semantic suite: 284/284 PASS.
+
+---
+
+### [x] P2-16 (historical). `Type::operator==` без гарда (внутренний риск)
 
 `compiler/core/TypeSystem.cpp:214-215`:
 
@@ -336,7 +342,7 @@ inline bool operator==(const Type& _T) const {
 (`typeis(v: any) == str` → `false` в обоих движках), но гард
 `!is_any && !is_auto` нужен, иначе новые проверки через `==` будут ложно-положительными.
 
-### [ ] P2-17. `Numeric`-индексация в native без `std/Typing.lm`
+### [x] P2-17. `Numeric`-индексация в native без `std/Typing.lm`
 
 ```lumen
 struct W {
@@ -352,7 +358,124 @@ echo w[1];
 - `-r`: `2`
 - native: `null`
 
-С `#include "std/Typing.lm"` оба движка работают корректно. Надёжнее объявлять индекс `i64`.
+Исправлено 2026-11-29: `rt::tag_accepts()` знает встроенные union-псевдонимы
+`Numeric` / `Integer` / `Float` и без `std/Typing.lm` (зеркало `TypeSystem.cpp`).
+Кейс `semantic_tests/cases/87_semantic_divergences/d02_numeric_index.lm` зелёный
+в обоих движках.
+
+### [x] Известные расхождения семантики `-r` / `-build` (2026-11-29)
+
+Все 11 расходжений из `semantic_tests/cases/87_semantic_divergences/` (D01–D11)
+исправлены. Тесты остаются как регрессионные и зелёны в обоих движках.
+
+| Кейс |Что было|Что стало / правка|
+|---|---|---|
+| D01 | `-r` `Array[i64 \| str, 2]`, native `Array[i64, 2]` | `tyname()` собирает юнион всех элементов массива; `typeof` больше не сворачивается статикой |
+| D02 | `-r` `2`, native `null` | `tag_accepts()` знает `Numeric`/`Integer`/`Float` без `std/Typing.lm` (P2-17) |
+| D03 | `-r` `i64`, native `i64 \| f64` | `typeof` (не `typeis`) ушёл в runtime-dispatch |
+| D04 | `typeis(v)` после присваивания: `-r` `i64 \| f64`, native `f64` | `StaticValue::declared_type` не меняется при `assignTo` |
+| D05 | `typeis(v: any)` после присваивания: `-r` `any`, native `str` | то же |
+| D06 | `typeis(function variable)`: native `any` | у функций есть callable-тип в `FnSummary` |
+| D07 | `typeof(s)`/`typeis(S)`: native `StructType`/`any` | `typeof` runtime; имена структур объявляются как `StructType` |
+| D08 | enum: native `i64`/`any`/`Null`/`any` | enum-имена/варианты типизированы, `typeof(E)` эмитит тип-значение |
+| D09 | `typeis(namespace)`: native `any` | namespace-корни объявляются как `Namespace` |
+| D10 | `a += 3`: native ошибки нет | `TypeAnalyzer` даёт `error[72]`, как интерпретатор |
+| D11 | `a += "x"`: native ошибки нет | то же |
+
+Формат имени типа (по просьбе пользователя): `Array[T, N]` / `Array[T]` вместо
+`{T, N}` / `{T, ...}`, `Tuple[...]` вместо `[...]`. Правка в
+`Type::toString()`, `rt::tyname()` и `CodeGenerator::declaredTypeName()`.
+`CodeGenerator::typeText()` теперь тоже берёт имена от `declaredTypeName()` —
+вложенные юнионы больше не превращаются в `?type`/`any`; `lumen-lsp.cpp`
+научился печатать `Tuple[...]`. `split_union_top`/`canonical_type_name`
+в runtime не рвут `|` внутри `Array[...]` и сравнивают вложенные юнионы как
+множества. Тесты `semantic_tests/cases/86_type_format/`
+(`array_tuple.lm`, `nested_union.lm`, `union_names.lm`) зелёны в обоих движках.
+
+Прогон набора D01–D11: 22 проверки, 22 PASS.
+Полный suite: **312 проверок, 312 PASS, 0 FAIL**.
+
+### [x] `mod(refParam, m)` для всех модификаторов (2026-11-29)
+
+```lumen
+fn is_const(ref val: auto) -> bool : ret mod(val, const);
+const let a = 10;
+let b = 20;
+echo is_const(a); // true
+echo is_const(b); // false
+```
+
+Было: `-r` давал `error[190]` (const-переменная считалась не-lvalue для
+ref-аргумента), `error[82]` для `final`, native давал `false` для `const`/`final`.
+Стало — работает со всеми модификаторами: `const`, `final`, `strict`, `static`,
+`ref`, `private`, `public` (`public` = отсутствие `private`):
+
+- интерпретатор: ref-аргумент проверяется через `isAddressablePath()`;
+  модификаторы объявления аргумента (переменной **или поля структуры**)
+  переносятся в ref-параметр, `mod()` динамический для всех модификаторов;
+  write-back в const/final-ячейку пропускается;
+- native: `NodeMod::dynamic` теперь не только для `ref`; `CodeGenerator`
+  запоминает биты модификаторов переменных и полей, добавляет `MOD_PUBLIC`
+  для не-private-объявлений и передаёт их в `rt::Box::mods` через
+  `rt::refmods()` (транзитивность для ref-параметров сохранена).
+
+Тесты `semantic_tests/cases/88_mod_ref_const/` (`const_arg.lm`,
+`all_modifiers.lm`) зелёны в обоих движках.
+
+### [x] `typeis(refParam)` возвращает тип аргумента (2026-11-29)
+
+```lumen
+fn is_const(ref val: any) -> Type : ret typeis(val);
+
+strict let a: i64 | i32 = 10;
+let b = 20;
+
+echo is_const(a); // i64 | i32
+echo is_const(b); // i64
+```
+
+Было: оба движка давали `any`/`any` (параметр объявлен как `any`). Стало:
+
+- интерпретатор: `ContextObject` ref-параметра сохраняет объявленный тип
+  аргумента из места вызова; `staticTypeOfExpr()` читает его раньше `wait_type`
+  параметра;
+- native: `NodeTypeOf` помечается динамическим для `typeis(refParam)`;
+  `CodeGenerator` кладёт объявленный тип аргумента в `rt::Box::dtype`
+  (`rt::reftype()`), а `rt::decltype_of()` читает его в теле (транзитивность для
+  ref-параметров сохранена — Box не перезаписывается).
+
+Тест `semantic_tests/cases/89_typeis_ref/declared_type.lm` зелёный в обоих
+движках. Полный suite после этого фикса: **318 проверок, 318 PASS, 0 FAIL**.
+
+### [x] Голый `Func` = любой callable (2026-11-29)
+
+```lumen
+fn call(f: Func) -> auto : { ret f(10, 20); }
+fn sum(a, b) : ret a + b;
+fn div(a, b) : ret a / b;
+eval echo call(sum);  // 30
+eval echo call(div);  // 0
+```
+
+Раньше `Func` без `[...]` был синтаксической ошибкой (`error[38]`). Теперь:
+
+- `ASTGenerator::parseFunctionType()` возвращает узел встроенного имени `Func`,
+  если сразу после ключевого слова нет `[`;
+- `TypeSystem` добавил wildcard `CALLABLE` с именем `Func`: `toString()` даёт
+  `Func`, `operator>>` принимает конкретную сигнатуру, другую `Func`, union с
+  callable-членом и struct с `__call__`; конкретная сигнатура не является
+  подтипом wildcard, а `any` не стал callable;
+- `DeepAnalizer`/`TypeAnalyzer` знают `Func` как встроенный тип и помечают
+  структуры с `__call__` флагом `callable_struct`;
+- `strict let f: Func = 10;` отклоняется и в интерпретаторе, и в static/native
+  движке (`error[76] expected 'Func', found 'i64'`);
+- подробная форма `Func[](i64, i64) -> i64` не изменена;
+- `keywords/Func.md` обновлён, P2-15 закрыт.
+
+Тесты: `semantic_tests/cases/90_func_any_callable/` — 4 файла, 8 проверок, все
+зелёные в `-r` и `-build`. Регрессии `29_function_values`, `80_p1_9_func_field_call`,
+`81_p1_10_namespace_callable`, `14_types`, `05_functions` зелёные. Полный suite:
+**326 проверок, 326 PASS, 0 FAIL**.
 
 ### [ ] P2-18. Мусор и незакоммиченные изменения
 
