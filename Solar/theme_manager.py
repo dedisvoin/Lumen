@@ -8,7 +8,7 @@ from typing import Dict, Optional, List, Any
 
 from PyQt6.QtCore import Qt, QPointF, QRectF
 from PyQt6.QtGui import (
-    QFont, QColor, QPixmap, QPainter, QPen,
+    QFont, QColor, QImage, QPixmap, QPainter, QPen,
 )
 from PyQt6.Qsci import (
     QsciScintilla, QsciLexer,
@@ -167,14 +167,13 @@ def _fold_icon(kind: str, fill: QColor, outline: QColor,
                dpr: float = 1.0) -> QPixmap:
     """Рисует иконку фолдинга для Scintilla-маркера.
 
-    Важно: Scintilla ожидает pixmap в пикселях маркера, поэтому возвращаем
-    pixmap точного размера (width x height) без devicePixelRatio-метаданных,
-    иначе при HiDPI/зуме маркер переполняет строку и наезжает на соседние.
-    Для качества рендерим с supersampling и уменьшаем.
+    Scintilla маркер-пиксмапы позиционирует по логическому размеру; DPR
+    метаданные и RGBAIMAGE-путь на QScintilla могут давать смещение/краш.
+    Рисуем в supersampling и downscale до точного логического размера.
     """
     w = max(1, int(width))
     h = max(1, int(height if height is not None else width))
-    ss = max(2, int(float(dpr) + 0.9999), 2)
+    ss = max(2, int(float(dpr) * 2 + 0.9999))
     bw, bh = w * ss, h * ss
 
     pm = QPixmap(bw, bh)
@@ -260,7 +259,7 @@ class ThemeManager:
     def apply_fold_icons(self, editor: QsciScintilla, fill: QColor,
                          outline: QColor, line_height: int = 12,
                          dpr: float = 1.0, width: int = FOLD_ICON_SIZE):
-        """Заменяет встроенные маркеры фолдинга на отрисованные HiDPI-иконки."""
+        """Заменяет встроенные маркеры фолдинга на отрисованные иконки."""
         width = max(1, int(width))
         height = max(1, int(line_height))
         for marker_id, kind in FOLD_MARKERS:

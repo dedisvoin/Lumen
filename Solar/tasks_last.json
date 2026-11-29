@@ -1,5 +1,5 @@
 {
   "name": "Emit ASM",
-  "commands": "clang @AT_FILE -S -o @AT_FILE_NAME.asm\nOPEN: @AT_FILE_NAME.asm\nSLEEP: 2\ndel @AT_FILE_NAME.asm",
+  "commands": "clang @AT_FILE -S -masm=intel -g0 -fno-asynchronous-unwind-tables -o @AT_FILE_NAME.asm\nOPEN: @AT_FILE_NAME.asm",
   "type": "C++/C"
 }
