@@ -551,6 +551,47 @@ struct TypeAnalyzer {
         error_container.addError(e);
     }
 
+    // Паритет с DeepAnalizer: `id[i64](x)` — это индексация функции, а не
+    // generic-вызов. Callee вызова TypeAnalyzer не прогоняет через infer,
+    // поэтому ошибку ставим здесь, на самом callee (дедупликация по узлу).
+    void diagnoseIndexedFunctionCall(Node* callee) {
+        if (!callee || callee->type != NodeTypes::NodeArrayAccess) return;
+        auto* aa = static_cast<struct NodeArrayAccess*>(callee);
+        Node* base = unwrapScope(aa->base);
+        while (base && base->type == NodeTypes::NodeModifier)
+            base = unwrapScope(static_cast<struct NodeModifier*>(base)->node);
+        if (!base || base->type != NodeTypes::NodeVariable) return;
+        const String& name = static_cast<struct NodeVariable*>(base)->name;
+        // Имена функций тоже объявлены в глобальной области (как callable).
+        // Отсекаем только не-callable локальные переменные.
+        if (const StaticValue* sv = lookup(name))
+            if (!sv->type.isCallable()) return;
+        auto it = fn_summaries.find(name);
+        if (it == fn_summaries.end() || it->second.empty()) return;
+
+        Type ft = it->second.front().callable;
+        if (auto* fd = static_cast<struct NodeFunctionDeclaration*>(it->second.front().decl)) {
+            std::set<String> gnames;
+            std::vector<Type> gs, ps;
+            for (const auto& g : fd->generics) {
+                gnames.insert(g.name);
+                gs.push_back(g.type ? typeFromTypeExpr(g.type) : Ty::Type_);
+            }
+            auto genericAware = [&](Node* tn) -> Type {
+                tn = unwrapMod(tn);
+                if (tn && tn->type == NodeTypes::NodeVariable) {
+                    const String& nm = static_cast<struct NodeVariable*>(tn)->name;
+                    if (gnames.count(nm)) return Type(TypeType::BASE, nm);
+                }
+                return tn ? typeFromTypeExpr(tn) : Ty::Any;
+            };
+            for (const auto& p : fd->params) ps.push_back(genericAware(p.type));
+            Type rt = genericAware(fd->return_type);
+            ft = Type::FunctionType(ps, isAnyType(rt) ? Ty::Any : rt, gs);
+        }
+        addDiag(callee, DEEP_ERRORS::CANNOT_INDEX(aa->token, ft.toString()));
+    }
+
     // Принимает ли перегрузка такое число аргументов (с учётом дефолтов).
     static bool candidateAcceptsArity(const FnSummary& f, size_t nargs, bool skipSelf) {
         size_t off = skipSelf ? 1 : 0;
@@ -775,6 +816,12 @@ struct TypeAnalyzer {
                         }
                     }
                 }
+                // Паритет с DeepAnalizer: индексация callable-значения —
+                // ошибка, а не молчаливое `any`. Строки, __get_index__ и
+                // динамические значения не трогаем.
+                if (bt.isCallable())
+                    addDiag(n, DEEP_ERRORS::CANNOT_INDEX(aa->token, bt.toString()));
+
                 if (bt.isArray() && !bt.container_1.empty()) { sv.type = bt.container_1[0]; return sv; }
                 if (bt.isTuple() && !bt.container_2.empty()) { sv.type = bt.container_2[0]; return sv; }
                 sv.type = Ty::Any; sv.dynamic = true;
@@ -1161,6 +1208,7 @@ struct TypeAnalyzer {
                     }
                 }
                 Node* callee = unwrapScope(call->callee);
+                diagnoseIndexedFunctionCall(callee);
                 const FnSummary* resolved = nullptr;
                 String dbg_name;
                 if (!has_named) {

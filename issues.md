@@ -477,12 +477,211 @@ eval echo call(div);  // 0
 `81_p1_10_namespace_callable`, `14_types`, `05_functions` зелёные. Полный suite:
 **326 проверок, 326 PASS, 0 FAIL**.
 
+### [ ] Комбинации фич: 1 красный кейс из `91_feature_combinations` (2026-11-29; №1–№3 исправлены)
+
+Добавлен набор `semantic_tests/cases/91_feature_combinations/` — 10 кейсов, каждый
+проверяет пересечение двух и более фич. Прогон (`--filter 91_feature_combinations -v`):
+20 проверок, 18 PASS, 2 FAIL (после исправления №1–№3). Ниже зафиксированы все
+падения и способы их устранения.
+
+| Кейс | -r | -build | Категория |
+|---|---|---|---|
+| ~~`closure_through_bare_func.lm`~~ | ~~FAIL~~ PASS | ~~FAIL~~ PASS | исправлено: ошибка в ожидании теста |
+| ~~`array_of_funcs_foreach.lm`~~ | ~~FAIL~~ PASS | PASS | исправлено: аннотации сигнатур в тесте |
+| ~~`func_field_with_callable_struct.lm`~~ | ~~FAIL~~ PASS | PASS | исправлено: fallback `__call__` в `DeepAnalizer` |
+| `generic_function_as_func.lm` | FAIL | FAIL | неподдерживаемая форма значения |
+| `del_callable_struct_array.lm` | PASS | PASS | — |
+| `func_ref_writeback.lm` | PASS | PASS | — |
+| `namespace_with_bare_func.lm` | PASS | PASS | — |
+| `recursive_func_as_func.lm` | PASS | PASS | — |
+| `strict_func_mod_typeis.lm` | PASS | PASS | — |
+| `func_field_callable_struct_parenthesized.lm` | PASS | PASS | регрессия на обход |
+
+#### 1. ~~`closure_through_bare_func.lm` — неверное ожидание в тесте~~ [x]
+
+Исправлено 2026-11-29: замена `echo call(add5);` на `echo add5(1);`, кейс зелёный
+в `-r` и `-build`.
+
+Оба движка: ожидалось `30 / 6`, получено `30 / 25`.
+`call(f)` всегда вызывает `f(20)`, поэтому для `let add5 = makeAdder(5)`
+результат `25`. Ошибка в тесте, не в языке.
+
+Как исправить: заменить последнюю строку
+`echo call(add5);` → `echo add5(1);`
+(или добавить `fn call1(f: Func) -> auto : ret f(1);` и звать `call1(add5)`).
+Ожидаемый вывод `30 / 6` оставить без изменений.
+
+#### 2. ~~`array_of_funcs_foreach.lm` — расхождение `-r` / `-build`~~ [x]
+
+Исправлено 2026-11-29 в тесте: функции аннотированы как
+`fn sum(a: i64, b: i64) -> i64` и `fn div(a: i64, b: i64) -> i64`; кейс зелёный
+в `-r` и `-build`, вывод `30 / 0` без изменений. Движковую совместимость
+`(Function[](auto, auto) -> any)` с конкретной сигнатурой пока не меняли —
+отдельная задача с риском ослабить проверку типов.
+
+Исходный кейс:
+```lumen
+fn call(f: Func) -> auto : { ret f(10, 20); }
+fn sum(a, b) : ret a + b;
+fn div(a, b) : ret a / b;
+let fs: Array[Func[](i64, i64) -> i64] = {sum, div};
+for (let f; of fs;) {
+    echo call(f);
+}
+```
+
+`-r`, строка 10:
+```
+error[83]: expected 'Array[(Function[](i64, i64) -> i64)]',
+           found 'Array[(Function[](auto, auto) -> any), 2]'
+```
+далее каскад: `error[73] Undefined variable 'fs'` (11), `error[161] Cannot index a value of type 'Null'` (11). `-build`: `30 / 0`.
+
+Суть: интерпретатор выводит тип неаннотированных `fn sum(a, b)` как
+`(Function[](auto, auto) -> any)` и не считает его совместимым с объявленной
+сигнатурой элемента массива; static/native движок сигнатуры разрешает.
+Проверка: `compiler/DeepAnalizer.cpp:3301–3305` (`arrayAnnotationOk`).
+
+Как исправить:
+- минимально (только тест): аннотировать функции —
+  `fn sum(a: i64, b: i64) -> i64 : ret a + b;` и так же `fn div(a: i64, b: i64) -> i64`;
+- глубже (компилятор): сделать `(Function[](auto, auto) -> any)` совместимым
+  с конкретной объявленной сигнатурой либо выводить сигнатуру элемента из
+  аннотации массива. Риск: ослабление проверки типов может скрыть реальные
+  несовместимости — делать отдельной задачей с отдельным подтверждением.
+
+#### 3. ~~`func_field_with_callable_struct.lm` — расхождение `-r` / `-build`~~ [x]
+
+Исправлено 2026-11-29 в `compiler/DeepAnalizer.cpp:6107–6114`: если значение
+`Func`-поля — callable-объект (`isCallableObject()`), он кладётся в `cv` и идёт
+в общий fallback `__call__` (`6132–6145`) вместо раннего `error[95]`; для обычных
+функций по-прежнему создаётся `FunctionContainer` и выставляется `func_field_call`.
+Кейс зелёный в `-r` и `-build`, регрессии `80_p1_9_func_field_call`,
+`81_p1_10_namespace_callable`, `71_p0_regressions` зелёные.
+
+Исходный кейс:
+```lumen
+struct Adder {
+    fn __call__(self, a, b) : ret a + b;
+}
+struct Holder { let op: Func; }
+fn call(f: Func) -> auto : { ret f(10, 20); }
+let h = Holder{op: Adder{}};
+echo h.op(10, 20);
+echo call(h.op);
+```
+
+`-r`, строка 13: `error[95] Call attempted on a value of type 'Adder', which is not a function`.
+Строка 14 при этом работает (`30`); `-build`: `30 / 30`.
+
+Обход (проверено 2026-11-29): `echo (h.op)(10, 20);` работает в `-r` и `-build`.
+Зелёная регрессия на эту форму — `func_field_callable_struct_parenthesized.lm`.
+
+Суть (уточнено): `h.op(10, 20)` строит `NodeFunctionCall` с callee
+`NodeMemberAccess`, а `(h.op)(10, 20)` — с callee `NodeScope(NodeMemberAccess)`
+(`ASTGenerator::parseScope`, `ASTGenerator.cpp:118–129`). В
+`DeepAnalizer::executeFunctionCall` ветка `NodeMemberAccess` (`6091+`) не находит
+метод `op`, переходит к `Func`-полю `P1-9` и проверяет его через
+`isCallableLike` (`compiler/DeepAnalizer.cpp:5996`). Для callable-структуры
+функция даёт `false`, после чего ветка **сразу** выдаёт `error[95]` и делает
+`return` (`6107–6110`), не доходя до общего fallback `__call__`. Скобки уводят
+вычисление callee в ветку `else` (`6126–6129`): `fc` остаётся нулевым и
+срабатывает fallback `__call__` (`6132–6145`). Через параметр `Func` объект
+тоже попадает именно в этот fallback — поэтому `call(h.op)` работает.
+
+Как исправить: в ветке `NodeMemberAccess` (`6107–6110`) не возвращать
+`error[95]`, если значение поля — callable-структура, а передать его в общий
+fallback: положить значение в `cv` (`cv = fv`), не выставлять `func_field_call`
+и продолжить к `6132`. После фикса `echo h.op(10, 20);` должен дать `30` в
+обоих движках.
+
+⚠️ Недостаточно просто расширить `isCallableLike` до `isCallableObject()`:
+в ветках `6011`, `6024` и `6128` за проверкой следует
+`get_ref<FunctionContainer>()`; структуры не являются FunctionContainer —
+такое расширение приведёт к неверному приведению. Нужно именно направить
+callable-структуру в fallback `__call__`.
+
+#### 4. `generic_function_as_func.lm` — специализация как значение
+
+Кейс:
+```lumen
+fn id[T](x: T) -> T : ret x;
+fn call(f: Func) -> auto : { ret f(7); }
+echo call(id[i64]);
+```
+
+`-r`, строка 8: `error[161] Cannot index a value of type '(Function[Type](T) -> T)'`,
+затем `error[93] No matching overload of 'call' for arguments (Null)`.
+`-build`: `null`. Ожидалось `7`.
+
+Суть: `id[i64]` в позиции значения разбирается как индексация, а не как
+специализация generic-функции; специализация распознаётся только в позиции
+вызова (`id:[i64](x)`).
+
+Как исправить:
+- минимально (только тест): обёртка
+  `fn wrap(x: i64) -> i64 : ret id:[i64](x);` и `echo call(wrap);`;
+- полностью (язык): распознавать `[T]` после имени generic-функции как
+  специализацию и в позиции значения (`ASTGenerator` / `DeepAnalizer`).
+  Это расширение синтаксиса — отдельная задача.
+
+Примечание (2026-11-29): добавлен явный маркер специализации `:[...]` **только
+для позиции вызова** — `id:[i64](x)` работает в `-r` и `-build`, описание в
+`keywords/fn.md`. Старая форма `id[i64](x)` удалена из парсера: теперь это
+индексация generic-функции с последующим вызовом. Value-позиция намеренно не
+поддерживается: `let f = id:[i64];` даёт `error[38] Expected '('`. Поэтому кейс
+`generic_function_as_func` остаётся красным.
+
+Регрессии — `semantic_tests/cases/92_generic_colon_marker/`: явный вызов,
+вложенный тип `Array[i64]`, индексация `a[i]`, диагностика маркера без вызова,
+отвержение старой формы. Структурные литералы `Box[i64]{...}` и типы
+`Array[i64]`/`Func[](...) -> ...` сохранены. Мигрированы 8 вызовов в stdlib:
+`std/Convert.lm:36,65,103` и `std/Math.lm:81,104,121,137,154`. В
+`std/Typing.lm` старая форма осталась только в комментариях-примерах —
+документацию stdlib в этой задаче не трогали.
+
+Расхождение диагностики устранено: `TypeAnalyzer` теперь проверяет callee
+вызова (`NodeFunctionCall`) и на индексации имени функции выдаёт тот же
+`error[161] Cannot index a value of type '(Function[Type](T) -> T)'`, что и
+`DeepAnalizer`. Негативный тест `old_form_rejected.lm` работает в `-r` и
+`-build`. Индексация callable-значения в `NodeArrayAccess` тоже диагностируется
+в `-build`; строки, `__get_index__` и динамические значения не затронуты.
+
+#### Зелёные комбинации (без действий)
+
+`del_callable_struct_array`, `func_ref_writeback`, `namespace_with_bare_func`,
+`recursive_func_as_func`, `strict_func_mod_typeis`,
+`func_field_callable_struct_parenthesized` — зелёные в `-r` и `-build`.
+
+Для воспроизведения: `python semantic_tests/run_semantic_tests.py --filter 91_feature_combinations -v`
+
+После исправления №1–№3 полный suite: **346 проверок, 344 PASS, 2 FAIL** —
+остался один задокументированный красный кейс `generic_function_as_func`
+(`-r` и `-build`). С добавлением набора `92_generic_colon_marker` и после
+выравнивания диагностики полный suite: **356 проверок, 354 PASS, 2 FAIL**.
+Остаются только два известных падения `generic_function_as_func` (`-r` и `-build`).
+
 ### [ ] P2-18. Мусор и незакоммиченные изменения
 
-- untracked: `foreach_test.cpp`, `foreach_test.exe` в корне.
-- изменён `editor/sessions/session.json` (шум сессии).
-- в `std/String.lm` висит whitespace-only диф (удалены пустые строки в конце).
-- `compiler/core/Nodes/NodeForEach.cpp` и `keywords/of.md` уже в git (не untracked).
+Срез на 2026-11-29. Старый список (`foreach_test.cpp`, `foreach_test.exe`,
+`editor/sessions/session.json`, whitespace-диф в `std/String.lm`) больше не
+актуален.
+
+Фактически:
+
+- изменён отслеживаемый файл `Solar/sessions/session.json` — шум сессии;
+- untracked в корне: `main.asm`, `main.lm` — локальные пробники;
+- `semantic_tests/` — **рабочая инфраструктура**, удалять целиком нельзя:
+  `run_semantic_tests.py`, кейсы `cases/**/*.lm`,
+  `cases/85_p2_16_type_equality/type_equality.cpp`,
+  `cases/87_semantic_divergences/README.md`;
+- кандидаты на уборку внутри `semantic_tests/`: временные генераторы/патчеры
+  `_fix2.py`, `_fix3.py`, `_gen.py`, `_gen_all.py`, `_gen_broad*.py`,
+  `_gen_more*.py`, `_patch_runner.py`;
+- мусор генерации: `semantic_tests/cases/**/.__sem_*.cpp` — runner их игнорирует,
+  но `.gitignore` их не покрывает, поэтому Git показывает их как untracked.
+
+`compiler/core/Nodes/NodeForEach.cpp` и `keywords/of.md` уже в git (не untracked).
 
 ---
 

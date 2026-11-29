@@ -6105,13 +6105,20 @@ recv_value = execute(ma->l_node, context);
                 if (rit != rs.ref_fields.end() && rit->second.first)
                     fv = execute(rit->second.first, rit->second.second ? *rit->second.second : context);
                 if (!isCallableLike(fv.T)) {
-                    error_container.addError(DEEP_ERRORS::CALL_WITHOUT_FUNCTION(call->open_token, fv.T.toString()));
-                    return new_null();
+                    if (fv.T.isCallableObject()) {
+                        // __call__-объект в Func-поле: это не FunctionContainer, поэтому
+                        // идём в общий fallback __call__ ниже, self = fv.
+                        cv = fv;
+                    } else {
+                        error_container.addError(DEEP_ERRORS::CALL_WITHOUT_FUNCTION(call->open_token, fv.T.toString()));
+                        return new_null();
+                    }
+                } else {
+                    func_field_value = fv;
+                    fc = &func_field_value.get_ref<FunctionContainer>();
+                    func_field_call = true;
+                    call_static = false;
                 }
-                func_field_value = fv;
-                fc = &func_field_value.get_ref<FunctionContainer>();
-                func_field_call = true;
-                call_static = false;
             } else {
                 fc = &mit->second;
                 struct_method_call = true;

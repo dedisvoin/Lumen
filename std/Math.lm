@@ -78,7 +78,7 @@ echo abs(0);     // 0
 - null — если аргумент отсутствует или не является числом.
 */
 extern fn abs(x: Numeric) -> CompileTime[Numeric]  : { 
-    CompileTime::from[typeof(x)]() 
+    CompileTime::from:[typeof(x)]()
 };
 
 /*
@@ -101,7 +101,7 @@ echo clamp(3.5, 0, 1);   // 1.0
 - null — если аргументов меньше трёх или любой из них не число.
 */
 extern fn clamp(x: Numeric, lo: Numeric, hi: Numeric) -> CompileTime[Numeric]  : { 
-    CompileTime::from[f64]() 
+    CompileTime::from:[f64]()
 };
 
 /*
@@ -117,8 +117,8 @@ echo sign(0);   // 0
 - i64: -1 (x < 0), 1 (x > 0), 0 (x == 0);
 - null — если аргумент отсутствует или не является числом.
 */
-extern fn sign(x: Numeric) -> CompileTime[i64]  : { 
-    CompileTime::from[typeof(x)]()  
+extern fn sign(x: Numeric) -> CompileTime[i64]  : {
+    CompileTime::from:[typeof(x)]()
 };
 
 /*
@@ -133,8 +133,8 @@ echo sqrt(2);     // 1.4142135623730951
 - f64 — корень из x (для отрицательных x — NaN);
 - null — если аргумент отсутствует или не является числом.
 */
-extern fn sqrt(x: Numeric) -> CompileTime[f64]  : { 
-    CompileTime::from[typeof(x)]()  
+extern fn sqrt(x: Numeric) -> CompileTime[f64]  : {
+    CompileTime::from:[typeof(x)]()
 };
 
 /*
@@ -151,7 +151,7 @@ echo pow(81, 0.25); // 3.0
 - null — если аргументов меньше двух или любой из них не число.
 */
 extern fn pow(base: Numeric, exp: Numeric) -> CompileTime[f64]  : { 
-    CompileTime::from[typeof(base)]() 
+    CompileTime::from:[typeof(base)]()
 };
 
 /*

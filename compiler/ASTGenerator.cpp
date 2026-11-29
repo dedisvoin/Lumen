@@ -432,6 +432,7 @@ struct ASTGenerator final {
         if (!node) return nullptr;
         std::vector<Node*> pending_generics;   // генерик-аргументы для следующего вызова
         Token genOpenTok, genCloseTok;          // токены [...] генерик-аргументов вызова
+        bool colon_generic = false;             // явный маркер `:[...]` перед вызовом
         while (true) {
             // Структурный литерал: `Point { … }` / `Vec[i64] { … }` /
             // `Geo::Point { … }` / `(литерал).member`. Не затрагивает if/while/
@@ -453,6 +454,15 @@ struct ASTGenerator final {
                 Token mtok = (right->type == NodeTypes::NodeVariable)
                     ? static_cast<struct NodeVariable*>(right)->token : Token();
                 node = new struct NodeBinaryScopeResolution(node, right, mtok);
+                continue;
+            }
+            // Явный маркер специализации: `f:[T](args)`. В отличие от `f[T](args)`,
+            // не требует догадываться о природе `[...]` по следующему токену —
+            // после `]` обязателен вызов `'('`. Value-позиция не поддерживается.
+            if (walker.Check(TokenTypes::OPERATOR, ":")
+                && walker.CheckType(TokenTypes::BRACE_LEFT_RECT, 1)) {
+                walker.Next(); // съедаем ':'
+                colon_generic = true;
                 continue;
             }
             if (walker.CheckType(TokenTypes::BRACE_LEFT)) {
@@ -543,17 +553,26 @@ struct ASTGenerator final {
                     walker.Next();
 
                 // Дизамбигуация:
-                //   expr[gen](args) -> генерик-вызов: аргументы кладём в
-                //                      pending_generics, вызов соберётся в '('
+                //   expr:[gen](args) -> явный генерик-вызов: аргументы кладём в
+                //                       pending_generics, вызов соберётся в '('
                 //   expr[gen] { … }  -> структурный литерал с генерик-аргументами
                 //   expr[i]          -> индексация (узел NodeArrayAccess)
+                // Старая форма `expr[gen](args)` больше не поддерживается:
+                // без маркера `:` `[...]` перед `(` — это индексация с вызовом.
                 // Под suppress_struct_literals (`-> T { тело }`) `[gen]` перед
                 // фигурной скобкой — generic-инстанциация типа (Pair[SecondT, FirstT]),
                 // а `{` — тело функции/лямбды, а не литерал: скобки не откладываем.
                 bool followed_by_call = walker.CheckType(TokenTypes::BRACE_LEFT);
                 bool followed_by_curly = walker.CheckType(TokenTypes::BRACE_LEFT_CURVE);
 
-                if (followed_by_call || (followed_by_curly && !suppress_struct_literals)) {
+                if (colon_generic) {
+                    if (!followed_by_call) {
+                        reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), "("));
+                        break;
+                    }
+                    pending_generics = idx;
+                    colon_generic = false;
+                } else if (followed_by_curly && !suppress_struct_literals) {
                     pending_generics = idx;
                 } else {
                     if (idx.empty()) {

@@ -33,7 +33,7 @@ let txt = to_int("abc");   // 0
   используйте `to_raf_int`, который возвращает `?i64` (null при неудаче).
 */
 fn to_int(s: str | char) -> CompileTime[i64]  : {
-    ret CompileTime::from[i64](to_raf_int(s) ?? 0);
+    ret CompileTime::from:[i64](to_raf_int(s) ?? 0);
 }
 
 
@@ -62,7 +62,7 @@ let e = to_float("3.14x");   // null — после числа остался м
   числом (в том числе при переполнении в бесконечность).
 */
 fn to_float(s: str | char) -> CompileTime[f64]  : {
-    ret CompileTime::from[f64](to_raf_float(s) ?? 0.0);
+    ret CompileTime::from:[f64](to_raf_float(s) ?? 0.0);
 }
 
 
@@ -100,7 +100,7 @@ let g = to_str(3.5?);          // "3.500000"
 - CompileTime[str] — строковое представление значения.
 */
 fn to_str(v: any) -> CompileTime[str]  : {
-    ret CompileTime::from[str](to_raf_str(v) ?? COMP_TIME_STR);
+    ret CompileTime::from:[str](to_raf_str(v) ?? COMP_TIME_STR);
 }
 
 
