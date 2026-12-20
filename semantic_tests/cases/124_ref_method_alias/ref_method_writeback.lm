@@ -1,0 +1,28 @@
+// @name: ref let bound to a ref-returning method writes back to the receiver
+// @run: both
+// @no_error
+// @out_lines:
+// | Katya
+// | Ivan
+// | Katya
+// | 21
+
+struct Person {
+    strict {
+        let name: str;
+        let age: i64;
+    }
+    fn ref_copy(ref self: Person) -> ref Person : ret self;
+}
+
+let p1 = Person{name: "Ivan", age: 20};
+let p2 = p1;
+ref let p3 = p1.ref_copy();
+
+p1.name = "Katya";
+p3.age = 21;
+
+eval echo p3.name;
+eval echo p2.name;
+eval echo p1.name;
+eval echo p1.age;

@@ -1,0 +1,7 @@
+// @name: final variable may change type on reassignment
+// @run: both
+// @out_lines:
+// | str
+final let a = 10;
+a = "str";
+echo a;

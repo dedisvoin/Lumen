@@ -1,0 +1,31 @@
+// @name: ref let from a ref-returning instance method (user repro)
+// @run: both
+// @no_error
+// @out_lines:
+// | Katya
+// | Ivan
+// | Katya
+
+struct Person {
+    strict {
+        let name: str;
+        let age: i64;
+    }
+    
+    fn copy(ref self: Person) -> Person : 
+        ret self;
+        
+
+    fn ref_copy(ref self: Person) -> ref Person : 
+        ret self;
+}
+
+let p1 = Person{name: "Ivan", age: 20};
+let p2 = p1;
+ref let p3 = p1.ref_copy();
+
+p1.name = "Katya";
+
+eval echo p3.name;
+eval echo p2.name;
+eval echo p1.name;

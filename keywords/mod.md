@@ -39,7 +39,7 @@ struct[T] Box {
 
 Результат — compile-time константа, поэтому годится в условиях:
 ```lumen
-if (mod(state, final)) { echo "нельзя менять"; }
+if (mod(state, final)) { echo "объявлено final"; }
 ```
 
 ## ref-параметры

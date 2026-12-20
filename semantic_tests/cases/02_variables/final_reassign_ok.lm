@@ -1,0 +1,7 @@
+// @name: final allows value reassignment
+// @run: both
+// @out_lines:
+// | 20
+final let a = 10;
+a = 20;
+echo a;

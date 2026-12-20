@@ -1,0 +1,9 @@
+// @name: final parameter may be reassigned inside a function
+// @run: both
+// @out_lines:
+// | 20
+fn bump(final x: i64) -> i64 : {
+    x = 20;
+    ret x;
+}
+echo bump(10);

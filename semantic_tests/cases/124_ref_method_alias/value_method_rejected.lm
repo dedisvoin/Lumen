@@ -1,0 +1,11 @@
+// @name: ref let from a value-returning instance method is rejected
+// @run: both
+// @error: ref-variable 'r' must reference an l-value
+
+struct Person {
+    let age: i64;
+    fn copy_value(self) -> Person : ret self;
+}
+
+let p = Person{age: 20};
+ref let r = p.copy_value();

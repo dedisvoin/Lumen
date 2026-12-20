@@ -1981,12 +1981,8 @@ struct ASTDeepAnalyzer {
                     return false;
                 }
                 ContextObject& co = ctx.get_variable(vn->name);
-                // const/final-линк: изменять сам алиас нельзя, даже если цель
+                // const-линк: изменять сам алиас нельзя, даже если цель
                 // изменяема (`const ref let b = a; b = 20;` — ошибка).
-                if (co.modifiers.Final) {
-                    error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(tok, co.identifier));
-                    return false;
-                }
                 if (co.modifiers.Const) {
                     error_container.addError(DEEP_ERRORS::CONST_REASSIGNED(tok, co.identifier));
                     return false;
@@ -2059,10 +2055,6 @@ struct ASTDeepAnalyzer {
                     return false;
                 }
                 ContextObject* co = heap.get(p.addr);
-                if (co->modifiers.Final) {
-                    error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(tok, co->identifier));
-                    return false;
-                }
                 if (co->modifiers.Const) {
                     error_container.addError(DEEP_ERRORS::CONST_REASSIGNED(tok, co->identifier));
                     return false;
@@ -2088,10 +2080,6 @@ struct ASTDeepAnalyzer {
             case NodeTypes::NodeBinaryScopeResolution: {
                 ContextObject* co = resolveScopeMember(target, ctx);
                 if (!co) return false;
-                if (co->modifiers.Final) {
-                    error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(tok, co->identifier));
-                    return false;
-                }
                 if (co->modifiers.Const) {
                     error_container.addError(DEEP_ERRORS::CONST_REASSIGNED(tok, co->identifier));
                     return false;
@@ -2154,10 +2142,6 @@ struct ASTDeepAnalyzer {
                         return false;
                     }
                     p_rs = &p_owner->value.get_ref<RuntimeStruct>();
-                    if (p_owner->modifiers.Final) {
-                        error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(tok, p_owner->identifier));
-                        return false;
-                    }
                     if (p_owner->modifiers.Const) {
                         error_container.addError(DEEP_ERRORS::CONST_REASSIGNED(tok, p_owner->identifier));
                         return false;
@@ -2178,11 +2162,6 @@ struct ASTDeepAnalyzer {
                     if (pfd && pfd->mods.Private && active_struct != psym) {
                         error_container.addError(DEEP_ERRORS::PRIVATE_FIELD(
                             ma->member_token, p_owner->value.T.name, f));
-                        return false;
-                    }
-                    if (pfd && pfd->mods.Final) {
-                        error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(
-                            ma->member_token, f));
                         return false;
                     }
                     {
@@ -2238,11 +2217,6 @@ struct ASTDeepAnalyzer {
                 if (fd && fd->mods.Private && active_struct != sym) {
                     error_container.addError(DEEP_ERRORS::PRIVATE_FIELD(
                         ma->member_token, parent.T.name, f));
-                    return false;
-                }
-                if (fd && fd->mods.Final) {
-                    error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(
-                        ma->member_token, f));
                     return false;
                 }
                 {
@@ -2504,7 +2478,7 @@ struct ASTDeepAnalyzer {
     }
 
     bool writeElementSlot(ElementSlot& slot, const Value& v, const Token& tok, Context& ctx) {
-        // Проверяем границы/живые алиасы и тип до const/final: неверный тип
+        // Проверяем границы/живые алиасы и тип до const: неверный тип
         // обязан сообщить именно Type mismatch (семантика `*p = value`).
         Value probe = new_null();
         if (!readElementSlot(slot, tok, ctx, probe)) return false;
@@ -2519,10 +2493,6 @@ struct ASTDeepAnalyzer {
                 && !slot.elem_type.is_auto && !(slot.elem_type << v.T)) {
             error_container.addError(DEEP_ERRORS::STRICT_TYPE_MISMATCH(
                 tok, slot.elem_type.toString(), v.T.toString()));
-            return false;
-        }
-        if (slot.is_final) {
-            error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(tok, slot_name));
             return false;
         }
         if (slot.is_const) {
@@ -2820,13 +2790,9 @@ struct ASTDeepAnalyzer {
                     return false;
                 }
                 ContextObject& var = ctx.get_variable(var_node->name);
-                // const/final-линк: нельзя менять сам алиас (см. writePathValue).
+                // const-линк: нельзя менять сам алиас (см. writePathValue).
                 if (var.modifiers.Const) {
                     error_container.addError(DEEP_ERRORS::CONST_REASSIGNED(var_node->token, var_node->name));
-                    return false;
-                }
-                if (var.modifiers.Final) {
-                    error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(var_node->token, var_node->name));
                     return false;
                 }
                 if (var.ref_alias_node)
@@ -2855,10 +2821,6 @@ struct ASTDeepAnalyzer {
                     return false;
                 }
                 ContextObject* co = heap.get(p.addr);
-                if (co->modifiers.Final) {
-                    error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(tok, co->identifier));
-                    return false;
-                }
                 if (co->modifiers.Const) {
                     error_container.addError(DEEP_ERRORS::CONST_REASSIGNED(tok, co->identifier));
                     return false;
@@ -2874,10 +2836,6 @@ struct ASTDeepAnalyzer {
             case NodeTypes::NodeBinaryScopeResolution: {
                 ContextObject* co = resolveScopeMember(target, ctx);
                 if (!co) return false;
-                if (co->modifiers.Final) {
-                    error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(tok, co->identifier));
-                    return false;
-                }
                 if (co->modifiers.Const) {
                     error_container.addError(DEEP_ERRORS::CONST_REASSIGNED(tok, co->identifier));
                     return false;
@@ -2911,10 +2869,6 @@ struct ASTDeepAnalyzer {
                             ma->member_token, p_owner ? p_owner->value.T.toString() : String(), f));
                         return false;
                     }
-                    if (p_owner->modifiers.Final) {
-                        error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(tok, p_owner->identifier));
-                        return false;
-                    }
                     if (p_owner->modifiers.Const) {
                         error_container.addError(DEEP_ERRORS::CONST_REASSIGNED(tok, p_owner->identifier));
                         return false;
@@ -2936,10 +2890,6 @@ struct ASTDeepAnalyzer {
                     if (pfd && pfd->mods.Private && active_struct != psym) {
                         error_container.addError(DEEP_ERRORS::PRIVATE_FIELD(
                             ma->member_token, p_owner->value.T.name, f));
-                        return false;
-                    }
-                    if (pfd && pfd->mods.Final) {
-                        error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(ma->member_token, f));
                         return false;
                     }
                     return doAppendValue(pit->second, v, tok, commit,
@@ -2965,10 +2915,6 @@ struct ASTDeepAnalyzer {
                 if (fd && fd->mods.Private && active_struct != sym) {
                     error_container.addError(DEEP_ERRORS::PRIVATE_FIELD(
                         ma->member_token, parent.T.name, f));
-                    return false;
-                }
-                if (fd && fd->mods.Final) {
-                    error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(ma->member_token, f));
                     return false;
                 }
                 if (!doAppendValue(it->second, v, tok, commit,
@@ -3084,8 +3030,8 @@ struct ASTDeepAnalyzer {
                     ma->member_token, p_owner ? p_owner->value.T.toString() : String(), f));
                 return false;
             }
-            if (p_owner->modifiers.Final || p_owner->modifiers.Const) {
-                error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(tok, p_owner->identifier));
+            if (p_owner->modifiers.Const) {
+                error_container.addError(DEEP_ERRORS::CONST_REASSIGNED(tok, p_owner->identifier));
                 return false;
             }
             RuntimeStruct& p_rs = p_owner->value.get_ref<RuntimeStruct>();
@@ -3098,10 +3044,6 @@ struct ASTDeepAnalyzer {
             }
             const StructSymbol* psym = structSymForType(p_owner->value.T);
             const StructFieldDef* pfd = psym ? psym->field_def(f) : nullptr;
-            if (pfd && pfd->mods.Final) {
-                error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(ma->member_token, f));
-                return false;
-            }
             return appendAt(pit->second, idxs, 0, tok, ctx, v, commit);
         }
         if (!parent.T.isStruct()) {
@@ -3119,10 +3061,6 @@ struct ASTDeepAnalyzer {
         }
         const StructSymbol* sym = structSymForType(parent.T);
         const StructFieldDef* fd = sym ? sym->field_def(f) : nullptr;
-        if (fd && fd->mods.Final) {
-            error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(ma->member_token, f));
-            return false;
-        }
         if (!appendAt(it->second, idxs, 0, tok, ctx, v, commit)) return false;
         if (commit) {
             bool saved = assign_dunder_disabled;
@@ -3156,10 +3094,6 @@ struct ASTDeepAnalyzer {
                     error_container.addError(DEEP_ERRORS::CONST_REASSIGNED(var_node->token, var_node->name));
                     return false;
                 }
-                if (var.modifiers.Final) {
-                    error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(var_node->token, var_node->name));
-                    return false;
-                }
                 if (var.ref_alias_node)
                     return appendDescendFrom(var.ref_alias_node, ctx, v, tok, commit, idxs);
                 return appendAt(var.value, idxs, 0, tok, ctx, v, commit);
@@ -3178,8 +3112,8 @@ struct ASTDeepAnalyzer {
                     return false;
                 }
                 ContextObject* co = heap.get(p.addr);
-                if (co->modifiers.Final || co->modifiers.Const) {
-                    error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(tok, co->identifier));
+                if (co->modifiers.Const) {
+                    error_container.addError(DEEP_ERRORS::CONST_REASSIGNED(tok, co->identifier));
                     return false;
                 }
                 return appendAt(co->value, idxs, 0, tok, ctx, v, commit);
@@ -3187,8 +3121,8 @@ struct ASTDeepAnalyzer {
             case NodeTypes::NodeBinaryScopeResolution: {
                 ContextObject* co = resolveScopeMember(base, ctx);
                 if (!co) return false;
-                if (co->modifiers.Final || co->modifiers.Const) {
-                    error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(tok, co->identifier));
+                if (co->modifiers.Const) {
+                    error_container.addError(DEEP_ERRORS::CONST_REASSIGNED(tok, co->identifier));
                     return false;
                 }
                 return appendAt(co->value, idxs, 0, tok, ctx, v, commit);
@@ -3219,8 +3153,8 @@ struct ASTDeepAnalyzer {
                             ma->member_token, p_owner ? p_owner->value.T.toString() : String(), f));
                         return false;
                     }
-                    if (p_owner->modifiers.Final || p_owner->modifiers.Const) {
-                        error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(tok, p_owner->identifier));
+                    if (p_owner->modifiers.Const) {
+                        error_container.addError(DEEP_ERRORS::CONST_REASSIGNED(tok, p_owner->identifier));
                         return false;
                     }
                     RuntimeStruct& p_rs = p_owner->value.get_ref<RuntimeStruct>();
@@ -3233,10 +3167,6 @@ struct ASTDeepAnalyzer {
                     }
                     const StructSymbol* psym = structSymForType(p_owner->value.T);
                     const StructFieldDef* pfd = psym ? psym->field_def(f) : nullptr;
-                    if (pfd && pfd->mods.Final) {
-                        error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(ma->member_token, f));
-                        return false;
-                    }
                     return appendAt(pit->second, idxs, 0, tok, ctx, v, commit);
                 }
                 if (!parent.T.isStruct()) {
@@ -3254,10 +3184,6 @@ struct ASTDeepAnalyzer {
                 }
                 const StructSymbol* sym = structSymForType(parent.T);
                 const StructFieldDef* fd = sym ? sym->field_def(f) : nullptr;
-                if (fd && fd->mods.Final) {
-                    error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(ma->member_token, f));
-                    return false;
-                }
                 if (!appendAt(it->second, idxs, 0, tok, ctx, v, commit)) return false;
                 if (commit) {
                     bool saved = assign_dunder_disabled;
@@ -5340,17 +5266,13 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                     // переменную, разрешившуюся выше кадра ветки — иначе эффект
                     // недостижимого кода протекает наружу (`res += ...` во внешнюю `res`).
                     const bool commit_ok = dryAllowsWrite(context, var_node->name);
-                    // const/final-алиас: менять сам алиас нельзя, даже если цель
+                    // const-алиас: менять сам алиас нельзя, даже если цель
                     // изменяема (`const ref let b = a; b = 20;` — ошибка).
-                    if (var.modifiers.Final) {
-                        error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(var_node->token, var_node->name));
-                        return r;
-                    }
                     if (var.modifiers.Const) {
                         error_container.addError(DEEP_ERRORS::CONST_REASSIGNED(var_node->token, var_node->name));
                         return r;
                     }
-                    // ref-алиас: `r = v` пишет в цель алиаса (проверки Final/Const/Strict
+                    // ref-алиас: `r = v` пишет в цель алиаса (проверки Const/Strict
                     // выполнит writePathValue по пути цели)
                     if (var.ref_alias_node) {
                         if (commit_ok)
@@ -5452,11 +5374,6 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                                 deref_node->token, owner->value.T.name, fs->second.second));
                             return r;
                         }
-                        if (owner->modifiers.Final) {
-                            error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(
-                                deref_node->token, owner->identifier));
-                            return r;
-                        }
                         if (owner->modifiers.Const) {
                             error_container.addError(DEEP_ERRORS::CONST_REASSIGNED(
                                 deref_node->token, owner->identifier));
@@ -5469,11 +5386,6 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                         }
                         const StructSymbol* cow_sym = structSymForType(owner->value.T);
                         const StructFieldDef* cf_d = cow_sym ? cow_sym->field_def(fs->second.second) : nullptr;
-                        if (cf_d && cf_d->mods.Final) {
-                            error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(
-                                deref_node->token, fs->second.second));
-                            return r;
-                        }
                         if (cf_d && cf_d->mods.Strict) {
                             Type ft = fieldTypeFor(*cow_sym, owner->value.T, fs->second.second);
                             if (!ft.is_auto && !ft.is_any && !(ft << r.T)) {
@@ -5496,10 +5408,6 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                         return r;
                     }
                     ContextObject* obj = heap.get(p.addr);
-                    if (obj->modifiers.Final) {
-                        error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(deref_node->token, obj->identifier));
-                        return r;
-                    }
                     if (obj->modifiers.Const) {
                         error_container.addError(DEEP_ERRORS::CONST_REASSIGNED(deref_node->token, obj->identifier));
                         return r;
@@ -5515,7 +5423,7 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                     obj->value = r;
                 } else if (binary_node->l_node && binary_node->l_node->type == NodeTypes::NodeMemberAccess) {
                     // Путевая запись: `p.field = x`, `p.field.sub = y`, `c[0].first.value = z`.
-                    // Внутри выставляются Final/Const/Private/Strict-проверки и write-back
+                    // Внутри выставляются Const/Private/Strict-проверки и write-back
                     // по всей цепочке MemberAccess/ArrayAccess.
                     writePathValue(binary_node->l_node, context, r,
                                    static_cast<struct NodeMemberAccess*>(binary_node->l_node)->member_token);
@@ -5524,10 +5432,6 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                     auto* sr = static_cast<struct NodeBinaryScopeResolution*>(binary_node->l_node);
                     ContextObject* member = resolveScopeMember(sr, context);
                     if (!member) return r;
-                    if (member->modifiers.Final) {
-                        error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(sr->member_token, member->identifier));
-                        return r;
-                    }
                     // ref-алиас, захваченный namespace-литералом: `n::a = v` —
                     // write-through в живую ячейку цели (как у `ref let`).
                     if (member->ref_alias_node) {
@@ -5671,11 +5575,6 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                                 ma_n->member_token, own->value.T.name, field));
                             return r;
                         }
-                        if (own->modifiers.Final) {
-                            error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(
-                                ma_n->member_token, own->identifier));
-                            return r;
-                        }
                         if (own->modifiers.Const) {
                             error_container.addError(DEEP_ERRORS::CONST_REASSIGNED(
                                 ma_n->member_token, own->identifier));
@@ -5693,11 +5592,6 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                                 ma_n->member_token, own->value.T.name, field));
                             return r;
                         }
-                        if (ifd && ifd->mods.Final) {
-                            error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(
-                                ma_n->member_token, field));
-                            return r;
-                        }
                         Value cur = fit->second;
                         // диспатч __assign__ на текущем значении элемента
                         {
@@ -5713,10 +5607,6 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                     }
                     if (!store) {
                         error_container.addError(DEEP_ERRORS::ASSIGN_TO_EXPRESSION(acc->token, "expr"));
-                        return r;
-                    }
-                    if (store->modifiers.Final) {
-                        error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(acc->token, store->identifier));
                         return r;
                     }
                     if (store->modifiers.Const) {
@@ -6694,10 +6584,6 @@ Node* real_branch = taken ? if_node->then_body : if_node->else_body;
             return ok;
         }
         if (!own) return false;
-        if (own->modifiers.Final) {
-            error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(tok, own->identifier));
-            return false;
-        }
         if (own->modifiers.Const) {
             error_container.addError(DEEP_ERRORS::CONST_REASSIGNED(tok, own->identifier));
             return false;

@@ -48,11 +48,11 @@ struct StaticValue {
     bool dynamic   = false;     // тип не выводится (Any/union) → runtime-dispatch
     bool is_type_value = false; // значение-тип (`Vector:[i64, 10]`), а не инстанс
 
-    // M5: объявленные модификаторы неизменяемости. Запись в такую переменную —
-    // CONST_REASSIGNED (91) / FINAL_REASSIGNED (82). НЕ путать с `is_const`
-    // (последний означает «значение известно на этапе компиляции»).
+    // M5: объявленные модификаторы. `const` запрещает запись (CONST_REASSIGNED, 91);
+    // `final` запрещает только повторное объявление. НЕ путать `immutable` с
+    // `is_const` (последний означает «значение известно на этапе компиляции»).
     bool immutable = false;     // `const`
-    bool final_decl = false;    // `final`
+    bool final_decl = false;    // `final` (только redeclaration)
 
     // M9: объявленные модификаторы (strict/final/static/ref/private/...).
     // Нужны для `mod(expr, modifier)` — кодоген берёт результат из узла NodeMod.
@@ -939,9 +939,7 @@ struct TypeAnalyzer {
         auto* v = static_cast<struct NodeVariable*>(l);
         const StaticValue* sv = lookup(v->name);
         if (!sv) return;
-        if (sv->final_decl)
-            addDiag(diag_owner, DEEP_ERRORS::FINAL_REASSIGNED(tok, v->name));
-        else if (sv->immutable)
+        if (sv->immutable)
             addDiag(diag_owner, DEEP_ERRORS::CONST_REASSIGNED(tok, v->name));
     }
 
@@ -1423,9 +1421,11 @@ struct TypeAnalyzer {
                         tname = var->name;
                         if (slot) {
                             Type wt = slot->type;
-                            bool constrained = slot->final_decl && !(wt == Ty::Null) && !wt.is_auto && !wt.is_any && !isAnyType(wt);
-                            // для обычных let без аннотации wait_type не фиксирован здесь; final/strict покрываем консервативно
-                            if (constrained || (::hasModFlag(slot->mods, "strict") && !isAnyType(wt) && !wt.is_auto)) {
+                            // `final` не закрепляет тип: значение можно заменить,
+                            // в том числе значением другого типа.
+                            bool strict_typed = ::hasModFlag(slot->mods, "strict")
+                                              && !isAnyType(wt) && !wt.is_auto;
+                            if (strict_typed) {
                                 target_t = wt;
                                 check = true;
                             }

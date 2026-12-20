@@ -1,0 +1,5 @@
+// @name: final still forbids redeclaration in the same scope
+// @run: -r
+// @error: Cannot redeclare variable
+final let a = 1;
+let a = 2;

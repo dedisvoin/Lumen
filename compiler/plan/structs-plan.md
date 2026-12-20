@@ -54,7 +54,7 @@ p.get(0); v._data; Vec[i64]::filled(4);      // .-авто-разыменова�
 - M3 (DeepAnalizer): реестр `structs` (StructSymbol: fields + методы FunctionContainer + decl_context); `buildStructInstance` (связывание targs/vargs/mask); `materializeStruct` (дефолты в bind-контексте, литералы в контексте вызывающего, adopt `{}`, strict); литeral/инстанс-тип/`let w: Vec[i64,-1] = ...`; member get (auto-deref)/assign; индекс-запись поля `self._data[i]`; методы с self-write-back; static через `::`; вложенные структуры. Автоприрост динамических массивов по `arr[len]==size` убран: запись по индексу за пределами существующих элементов — всегда `ARRAY_INDEX_OUT_OF_RANGE` (в т.ч. в `SetIndexRec`).
 - M4 (валидация) — сделано:
   - `PRIVATE_FIELD` (115): чтение/запись приватного поля вне тела структуры (трек через `active_struct`, выставляемый вокруг тела метода и статика, включая `::`-методы).
-  - `final`-поля: assign после создания → FINAL_REASSIGNED (и `final`-владелец целиком).
+  - `final`-поля: assign после создания разрешён (final запрещает только передекларацию); `const`-владелец целиком по-прежнему блокирует запись.
   - `CONST_FN_MUTATION` (116): запись в члены ресивера внутри `const fn` (`const_receiver` = self-объект вызывающей константной функции).
   - `CONST_FN_INVOKES_MUTATOR` (117): вызов не-const метода с ресивером == текущий const-ресивер.
   - strict-поля: reified-тип поля при member-assign через `fieldTypeFor` (bindings из инстанс-типа) → STRICT_TYPE_MISMATCH.
