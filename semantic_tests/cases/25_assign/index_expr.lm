@@ -1,0 +1,8 @@
+// @name: index expression assign
+// @run: both
+// @out_lines:
+// | 8
+let a: Array:[i64] = {1,2,3};
+let i = 1;
+a[i] = 8;
+echo a[1];

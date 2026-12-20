@@ -1,0 +1,19 @@
+// @name: pointer to struct field identity and deref
+// @run: both
+// @out_lines:
+// | false
+// | true
+// | 1
+// | 7
+
+struct S { let a: i64 = 0; }
+
+let s = S { a: 1 };
+let p1 = &s.a;
+let p2 = &s.a;
+echo p1 == p2;
+let p3 = p1;
+echo p1 == p3;
+echo *p1;
+*p3 = 7;
+echo s.a;

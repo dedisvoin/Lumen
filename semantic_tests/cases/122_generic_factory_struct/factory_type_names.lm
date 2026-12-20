@@ -1,0 +1,17 @@
+// @name: generic factory struct type names
+// @run: both
+// @out_lines:
+// | Test
+// | Test
+// | StructType
+// | StructType
+fn get_struct(T) -> StructType : {
+    struct Test { let val: T; }
+    ret Test;
+}
+let test_i = get_struct(i64);
+let test_f = get_struct(f64);
+echo test_i;
+echo test_f;
+echo typeof(test_i);
+echo typeof(test_f);

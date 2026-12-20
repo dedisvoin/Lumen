@@ -1,0 +1,25 @@
+// @name: generic struct static __call__ returns typed value in both engines
+// @run: both
+// @no_error
+// @out_lines:
+// | 5
+// | null
+struct[Ok_T] Ok {
+    strict let res: ?Ok_T;
+
+    static fn __call__[T](obj: T) -> Ok:[T] : {
+        ret Ok:[T]{res: obj};
+    }
+
+    static fn __call__[T]() -> Ok:[T] : {
+        ret Ok:[T]{res: null};
+    }
+}
+
+fn div(a: i64, b: i64) -> Ok:[i64] : {
+    if (b == 0) ret Ok:[i64]();
+    ret Ok(a / b);
+}
+
+echo div(10, 2).res;
+echo div(10, 0).res;

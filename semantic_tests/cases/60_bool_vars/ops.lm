@@ -1,0 +1,9 @@
+// @name: bool vars ops
+// @run: both
+// @out_lines:
+// | true
+// | false
+let a = true;
+let b = false;
+echo a || b;
+echo a && b;

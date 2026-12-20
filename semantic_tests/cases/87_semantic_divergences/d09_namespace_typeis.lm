@@ -1,0 +1,10 @@
+// @name: D09 known divergence: typeis(namespace) is Namespace
+// @run: both
+// @out_lines:
+// | Namespace
+// | Namespace
+// | 3
+namespace N { let x = 3; }
+echo typeof(N);
+echo typeis(N);
+echo N::x;

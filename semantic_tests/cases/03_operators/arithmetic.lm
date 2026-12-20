@@ -1,0 +1,13 @@
+// @name: arithmetic operators
+// @run: both
+// @out_lines:
+// | 7
+// | 3
+// | 10
+// | 2
+// | 1
+echo 5 + 2;
+echo 5 - 2;
+echo 5 * 2;
+echo 5 / 2;
+echo 5 % 2;

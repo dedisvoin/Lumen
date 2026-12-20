@@ -1,0 +1,17 @@
+// @name: ++/-- on namespace and static struct fields keeps working
+// @run: both
+// @out_lines:
+// | 11
+// | 4
+namespace N {
+    let v = 10;
+}
+
+struct S {
+    static let c = 3;
+}
+
+N::v++;
+echo N::v;
+S::c++;
+echo S::c;

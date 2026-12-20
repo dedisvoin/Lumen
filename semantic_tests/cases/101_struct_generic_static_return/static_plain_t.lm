@@ -1,0 +1,20 @@
+// @name: static method sees struct generic in plain and nullable return
+// @run: both
+// @out_lines:
+// | 7
+// | 7
+// | null
+
+struct[T] Box {
+    strict let x: T;
+    static fn id(x: T) -> T : { ret x; }
+    static fn maybe(flag: bool, x: T) -> ?T : {
+        if (flag) ret x;
+        ret null;
+    }
+}
+
+let B = Box:[i64];
+echo B::id(7);
+echo B::maybe(true, 7);
+echo B::maybe(false, 7);

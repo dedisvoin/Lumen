@@ -1,0 +1,4 @@
+// @name: str not truthy in if
+// @run: both
+// @error: 168
+if ("x") { echo 1; }

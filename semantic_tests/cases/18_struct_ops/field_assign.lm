@@ -1,0 +1,10 @@
+// @name: struct field assignment
+// @run: both
+// @out_lines:
+// | 2
+// | 9
+struct P { let x: i64 = 0; }
+let p = P{x: 2};
+echo p.x;
+p.x = 9;
+echo p.x;

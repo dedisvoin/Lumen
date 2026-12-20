@@ -1,0 +1,4 @@
+// @name: P2-13 reserve on rvalue must be diagnosed in both engines
+// @run: both
+// @error: Target of 'reserve' must be an array lvalue, found 'expr'
+reserve {1, 2}, 5;

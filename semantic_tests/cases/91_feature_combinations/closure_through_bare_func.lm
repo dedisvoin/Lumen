@@ -1,0 +1,14 @@
+// @name: bare Func accepts a closure that captures its environment
+// @run: both
+// @no_error
+// @out_lines:
+// | 30
+// | 6
+fn makeAdder(a: i64) -> Func[](i64) -> i64 : {
+    fn inner(b: i64) -> i64 : { ret a + b; }
+    ret inner;
+}
+fn call(f: Func) -> auto : { ret f(20); }
+echo call(makeAdder(10));
+let add5 = makeAdder(5);
+echo add5(1);

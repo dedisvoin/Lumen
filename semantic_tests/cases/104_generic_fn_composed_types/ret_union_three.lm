@@ -1,0 +1,19 @@
+// @name: generic fn return union of three generic params
+// @run: both
+// @out_lines:
+// | 1
+// | two
+// | 3
+
+fn pick[A, B, C](which: i64, a: A, b: B, c: C) -> A | B | C : {
+    if (which == 0) ret a;
+    if (which == 1) ret b;
+    ret c;
+}
+
+let a: i64 | str | i64 = pick:[i64, str, i64](0, 1, "two", 3);
+let b: i64 | str | i64 = pick:[i64, str, i64](1, 1, "two", 3);
+let c: i64 | str | i64 = pick:[i64, str, i64](2, 1, "two", 3);
+eval echo a;
+eval echo b;
+eval echo c;

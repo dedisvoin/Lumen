@@ -1,0 +1,4 @@
+// @name: str cannot cast to bool
+// @run: both
+// @error: 165
+echo ("x" as bool);

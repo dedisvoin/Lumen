@@ -1,0 +1,32 @@
+// @name: 21 create_new overload: StructType vs callable struct object
+// @run: both
+// @out_lines:
+// | Ivan1
+// | Ivan2
+
+let CallableObject = Func;
+
+struct Test {
+    let name;
+    static fn __call__(name: str) -> Test : {
+        ret Test{name};
+    }
+
+    fn __call__(self) -> Test : {
+        ret self;
+    }
+}
+
+fn create_new(struct_: StructType) : {
+    ret struct_("Ivan1");
+}
+
+fn create_new(obj_: CallableObject) : {
+    ret obj_();
+}
+
+let n = create_new(Test);
+eval echo n.name;
+
+let n2 = create_new(Test{name: "Ivan2"});
+eval echo n2.name;

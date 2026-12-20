@@ -1,0 +1,11 @@
+// @name: typed tuple constructor creates strict tuple
+// @run: both
+// @out_lines:
+// | Ivan
+// | true
+// | Tuple[str, bool]
+
+let p = Tuple:[str, bool]{"Ivan", true};
+echo p[0];
+echo p[1];
+eval echo typeof(p);

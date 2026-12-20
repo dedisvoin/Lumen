@@ -1,0 +1,47 @@
+// @name: Number generic struct static type aliases in returns and overloads
+// @run: -r
+// @no_error
+// @out_lines:
+// | 30
+// | object(Number)
+
+struct[T] Number {
+    strict let _n: T;
+    strict let _float: bool;
+
+    static let Integer: Type = Number:[i8] | Number:[i16] |
+              Number:[i32] | Number:[i64];
+
+    static let Float: Type = Number:[f16] | Number:[f32] |
+                            Number:[f64];
+
+    static fn __call__(arg: i8 | i16 | i32 | i64) -> Number::Integer : {
+        ret Number:[typeof(arg)]{_n: arg, _float: false};
+    }
+
+    static fn __call__(arg: f16 | f32 | f64) -> Number::Float : {
+        ret Number:[typeof(arg)]{_n: arg, _float: true};
+    }
+
+    fn __add__(ref self: Integer | Float, ref other: Integer | Float) -> Integer | Float : {
+        let r = self._n + other._n;
+        ret Number(r);
+    }
+
+    fn __as__(ref self: Integer | Float, type: Type) -> Integer | Float : {
+        if (!(type >> (Integer | Float))) assert false, "Unsupport type";
+
+        if (type == Integer) ret Number(self._n as i64);
+        if (type == Float) ret Number(self._n as f64);
+    }
+}
+
+let a = Number(10);
+let b = Number(20.5);
+
+let c = a + b;
+
+let c = c as Number::Integer;
+
+eval echo c._n;
+eval echo c;

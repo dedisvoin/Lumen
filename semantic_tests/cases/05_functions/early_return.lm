@@ -1,0 +1,12 @@
+// @name: early return
+// @run: both
+// @out_lines:
+// | 1
+// | 2
+fn check(x: i64) -> i64 : {
+    if (x < 0) { ret -1; }
+    if (x == 0) { ret 0; }
+    ret 1;
+}
+echo check(5);
+echo check(0) + 2;

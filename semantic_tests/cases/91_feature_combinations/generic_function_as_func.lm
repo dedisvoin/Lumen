@@ -1,0 +1,8 @@
+// @name: specialized generic function passed through bare Func
+// @run: both
+// @no_error
+// @out_lines:
+// | 7
+fn id[T](x: T) -> T : ret x;
+fn call(f: Func) -> auto : { ret f(7); }
+echo call(id:[i64]);

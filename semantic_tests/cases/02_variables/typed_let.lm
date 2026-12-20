@@ -1,0 +1,12 @@
+// @name: typed let
+// @run: both
+// @out_lines:
+// | 5
+// | 2.500000
+// | c
+let x: i64 = 5;
+let y: f64 = 2.5;
+let c: char = 'c';
+echo x;
+echo y;
+echo c;

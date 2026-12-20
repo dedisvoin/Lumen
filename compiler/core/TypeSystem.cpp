@@ -38,6 +38,12 @@ struct Type {
     // для STRUCT: у типа есть метод __call__ (объект структуры callable).
     bool callable_struct = false;
 
+    // для STRUCT: generic-аргументы — служебные (неявно выведенные из
+    // объемлющего generic-кадра). В тексте типа они не печатаются: локальная
+    // структура `Test` внутри `fn f(T)` остаётся `Test`, хотя внутри несёт
+    // конкретный тип поля (`Test[f64]`). На равенство типов флаг не влияет.
+    bool hide_struct_args = false;
+
     // flags for: auto, any
     bool is_auto = false;
     bool is_any = false;
@@ -50,8 +56,8 @@ struct Type {
     Type(TypeType type, int id) : type(type), id(id), size(-1) {}
     Type(TypeType type, String name, bool is_auto, bool is_any = false) : type(type), id(GET_UNIQUE_ID()), name(name), is_auto(is_auto), is_any(is_any), size(-1) {}
 
-    Type(Type&& _T) : type(_T.type), id(_T.id), name(_T.name), is_auto(_T.is_auto), is_any(_T.is_any), container_1(std::move(_T.container_1)), container_2(std::move(_T.container_2)), container_3(std::move(_T.container_3)), size(_T.size), int_args(std::move(_T.int_args)), arg_mask(_T.arg_mask), callable_struct(_T.callable_struct) {}
-    Type(const Type& _T) : type(_T.type), id(_T.id), name(_T.name), is_auto(_T.is_auto), is_any(_T.is_any), container_1(_T.container_1), container_2(_T.container_2), container_3(_T.container_3), size(_T.size), int_args(_T.int_args), arg_mask(_T.arg_mask), callable_struct(_T.callable_struct) {}
+    Type(Type&& _T) : type(_T.type), id(_T.id), name(_T.name), is_auto(_T.is_auto), is_any(_T.is_any), container_1(std::move(_T.container_1)), container_2(std::move(_T.container_2)), container_3(std::move(_T.container_3)), size(_T.size), int_args(std::move(_T.int_args)), arg_mask(_T.arg_mask), callable_struct(_T.callable_struct), hide_struct_args(_T.hide_struct_args) {}
+    Type(const Type& _T) : type(_T.type), id(_T.id), name(_T.name), is_auto(_T.is_auto), is_any(_T.is_any), container_1(_T.container_1), container_2(_T.container_2), container_3(_T.container_3), size(_T.size), int_args(_T.int_args), arg_mask(_T.arg_mask), callable_struct(_T.callable_struct), hide_struct_args(_T.hide_struct_args) {}
 
     Type& operator=(const Type&) = default;
     Type& operator=(Type&&)   = default;   // опционально
@@ -168,7 +174,7 @@ struct Type {
             }
             case STRUCT: {
                 size_t total = container_1.size() + int_args.size();
-                if (total == 0) return name;
+                if (total == 0 || hide_struct_args) return name;
                 String s = name + "[";
                 size_t ti = 0, vi = 0;
                 for (size_t i = 0; i < total; i++) {
@@ -341,6 +347,23 @@ struct Type {
                 if (_T.type == POINTER && !container_1.empty() && !_T.container_1.empty())
                     return container_1[0] >> _T.container_1[0];
                 if (_T.type == UNION) {
+                    // *(A|B) is compatible with (*A|*B): pointer-to-union can be used
+                    // where a union of pointers is expected (tuple unknown-index addr).
+                    if (!container_1.empty() && container_1[0].isUnion()) {
+                        bool all_ptr = !_T.container_1.empty();
+                        for (const auto& e : _T.container_1)
+                            if (!e.isPointer() || e.container_1.empty()) { all_ptr = false; break; }
+                        if (all_ptr) {
+                            bool ok = true;
+                            for (const auto& pm : container_1[0].container_1) {
+                                bool found = false;
+                                for (const auto& e : _T.container_1)
+                                    if (pm >> e.container_1[0]) { found = true; break; }
+                                if (!found) { ok = false; break; }
+                            }
+                            if (ok) return true;
+                        }
+                    }
                     for (const auto& e : _T.container_1)
                         if (*this >> e) return true;
                 }

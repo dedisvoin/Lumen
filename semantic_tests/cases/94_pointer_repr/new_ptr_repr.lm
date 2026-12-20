@@ -1,0 +1,13 @@
+// @name: new pointer identity and deref
+// @run: both
+// @out_lines:
+// | 7
+// | true
+// | 8
+
+let n = new 7;
+echo *n;
+let c = n;
+echo n == c;
+*n = 8;
+echo *c;

@@ -1,0 +1,13 @@
+// @name: ref param captured by namespace can be written after return
+// @run: both
+// @out_lines:
+// | 100
+// | 100
+fn f(ref a) -> Namespace : {
+    ret namespace {};
+}
+let a = 10;
+let n = f(a);
+n::a = 100;
+echo a;
+echo n::a;

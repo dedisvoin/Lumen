@@ -1,0 +1,17 @@
+// @name: static method own generic + struct generic in signature
+// @run: both
+// @out_lines:
+// | 1
+// | hi
+
+struct[T] Box {
+    strict let v: T;
+    static fn convert[U](v: T, _u: U) -> Box:[T] : {
+        ret Box:[T]{v: v};
+    }
+}
+
+let b = Box:[i64]::convert:[str](1, "hi");
+echo b.v;
+let c = Box:[str]::convert:[i64]("hi", 1);
+echo c.v;

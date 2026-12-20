@@ -1,0 +1,11 @@
+// @name: typed tuple pointer write accepts compatible value
+// @run: both
+// @out_lines:
+// | Petr
+// | true
+
+let p = Tuple:[str, bool]{"Ivan", true};
+let a = &p[0];
+*a = "Petr";
+echo p[0];
+echo p[1];

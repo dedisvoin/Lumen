@@ -1,0 +1,8 @@
+// @name: typeof
+// @run: both
+// @out_lines:
+// | i64
+// | str
+let x = 1;
+echo typeof(x);
+echo typeof("hi");

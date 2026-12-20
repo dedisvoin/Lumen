@@ -1,0 +1,9 @@
+// @name: integer literal
+// @run: both
+// @out_lines:
+// | 42
+// | -7
+// | 0
+echo 42;
+echo -7;
+echo 0;

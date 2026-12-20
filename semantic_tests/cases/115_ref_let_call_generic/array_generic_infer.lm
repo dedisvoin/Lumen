@@ -1,0 +1,7 @@
+// @name: T inferred from Array:[T] parameter
+// @run: both
+// @out_lines:
+// | 1
+fn first[T](x: Array:[T]) -> T : ret x[0];
+let a = {1, 2, 3};
+echo first(a);

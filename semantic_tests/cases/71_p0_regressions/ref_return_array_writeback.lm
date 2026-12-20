@@ -1,0 +1,9 @@
+// @name: P0-5 ref return array writeback
+// @run: both
+// @out_lines:
+// | 9
+struct S { let a: Array:[i64] = {1,2}; }
+fn get(ref self: S) -> ref Array:[i64] : ret self.a;
+let s = S{};
+get(s)[0] = 9;
+echo s.a[0];

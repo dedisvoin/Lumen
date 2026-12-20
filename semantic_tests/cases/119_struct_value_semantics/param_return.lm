@@ -1,0 +1,43 @@
+// @name: value params and returns copy structs, ref params alias
+// @run: both
+// @out_lines:
+// | 1
+// | 200
+// | 1
+// | 11
+// | 1
+// | 77
+// | 2
+// | 1
+struct S {
+    let i: i64 = 1;
+    fn bump(self) : { self.i = self.i + 1; }
+}
+
+fn touch(s: S) : { s.i = 100; }
+fn touch_ref(ref s: S) : { s.i = 200; }
+fn make(s: S) -> S : { s.i = s.i + 10; ret s; }
+fn pass(s: S) -> S : ret s;
+
+let a = S{};
+touch(a);
+echo a.i;
+touch_ref(a);
+echo a.i;
+
+let b = S{};
+let c = make(b);
+echo b.i;
+echo c.i;
+
+let d = pass(b);
+d.i = 77;
+echo b.i;
+echo d.i;
+
+fn local_mut(x: S) -> i64 : {
+    x.bump();
+    ret x.i;
+}
+echo local_mut(b);
+echo b.i;

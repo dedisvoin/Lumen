@@ -1,0 +1,8 @@
+// @name: assign struct field in array element
+// @run: both
+// @out_lines:
+// | 9
+struct P { let x: i64 = 0; }
+let a: Array:[P] = {P{x:1}, P{x:2}};
+a[0].x = 9;
+echo a[0].x;

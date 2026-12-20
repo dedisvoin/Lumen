@@ -1,0 +1,14 @@
+// @name: bare Func accepts a struct object with __call__
+// @run: both
+// @out_lines:
+// | 30
+fn call(f: Func) -> auto : {
+    ret f(10, 20);
+}
+
+struct Adder {
+    fn __call__(self, a, b) : ret a + b;
+}
+
+let add = Adder{};
+eval echo call(add);

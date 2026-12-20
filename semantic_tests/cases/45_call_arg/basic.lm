@@ -1,0 +1,7 @@
+// @name: function call as argument
+// @run: both
+// @out_lines:
+// | 6
+fn id(x: i64) -> i64 : ret x;
+fn add(a: i64, b: i64) -> i64 : ret a + b;
+echo add(id(1), id(5));

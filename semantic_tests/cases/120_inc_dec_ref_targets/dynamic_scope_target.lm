@@ -1,0 +1,23 @@
+// @name: ++/-- writes back into a dynamic namespace value
+// @run: both
+// @out_lines:
+// | 1
+// | 2
+// | 2
+// | 1
+// | 2
+// | 2
+// | 7
+fn mk() -> Namespace : {
+    ret namespace {
+        let x = 0;
+    };
+}
+
+let n = mk();
+
+n::x++; echo n::x;
+++n::x; echo n::x;
+let no = n::x--; echo no; echo n::x;
+let nw = ++n::x; echo nw; echo n::x;
+n::x += 5; echo n::x;

@@ -1,0 +1,6 @@
+// @name: null literal
+// @run: both
+// @out_lines:
+// | null
+let x: i64? = null;
+echo x;

@@ -1,0 +1,14 @@
+// @name: user repro ref let generic array element
+// @run: both
+// @out_lines:
+// | 2
+// | 42
+fn get_ref_to_element[T](ref array: Array:[T], index: i64) -> ref T : {
+    ref let e = array[index];
+    ret e;
+}
+let a = {1, 2, 3};
+ref let elem = get_ref_to_element(a, 1);
+echo elem;
+elem = 42;
+echo a[1];

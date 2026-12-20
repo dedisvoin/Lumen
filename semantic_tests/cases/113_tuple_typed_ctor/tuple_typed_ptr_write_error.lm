@@ -1,0 +1,8 @@
+// @name: pointer write into typed tuple element is type-checked immediately
+// @run: both
+// @error: Type mismatch
+
+let p = Tuple:[str, bool]{"Ivan", true};
+let a = &p[0];
+*a = 10;
+echo p[0];

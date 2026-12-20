@@ -1,0 +1,6 @@
+// @name: empty string
+// @run: both
+// @out_lines:
+// | 0
+let s = "";
+echo sizeof(s);

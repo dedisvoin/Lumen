@@ -1,0 +1,12 @@
+// @name: P1-10 namespace literal callable via :: (issue repro)
+// @run: both
+// @out_lines:
+// | Namespace
+// | 30
+fn MyStruct(f: Func[](i64, i64) -> i64) -> Namespace : {
+    ret namespace { let op = f; };
+}
+fn sum(a: i64, b: i64) -> i64 : ret a + b;
+let p = MyStruct(sum);
+eval echo typeof(p);
+echo p::op(10, 20);

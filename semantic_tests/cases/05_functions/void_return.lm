@@ -1,0 +1,8 @@
+// @name: void/no explicit return
+// @run: both
+// @out_lines:
+// | hi
+fn greet() : {
+    echo "hi";
+}
+greet();

@@ -1,0 +1,7 @@
+// @name: :[ marker with a nested generic type Array[i64]
+// @run: both
+// @no_error
+// @out_lines:
+// | 7
+fn first[T](a: Array:[T]) -> T : ret a[0];
+echo first:[i64]({7, 8});

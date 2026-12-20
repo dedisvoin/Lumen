@@ -1,0 +1,9 @@
+// @name: enum comparison
+// @run: both
+// @out_lines:
+// | true
+// | false
+enum Color { Red, Green, Blue }
+let c = Color::Green;
+echo c == Color::Green;
+echo c == Color::Red;

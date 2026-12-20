@@ -1,0 +1,6 @@
+// @name: :[...] on a non-generic function is rejected
+// @run: both
+// @error: error[162]
+fn one(x: i64) -> i64 : ret x;
+let f = one:[i64];
+echo f(7);

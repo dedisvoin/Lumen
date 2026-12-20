@@ -1,0 +1,9 @@
+// @name: bool and null equality
+// @run: both
+// @out_lines:
+// | true
+// | true
+// | true
+echo true == true;
+echo true != false;
+echo null == null;

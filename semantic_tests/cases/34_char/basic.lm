@@ -1,0 +1,6 @@
+// @name: char variable
+// @run: both
+// @out_lines:
+// | z
+let c: char = 'z';
+echo c;

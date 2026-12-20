@@ -1,0 +1,7 @@
+// @name: while false
+// @run: both
+// @out_lines:
+// | ok
+let cond = false;
+while (cond) { echo "bad"; }
+echo "ok";

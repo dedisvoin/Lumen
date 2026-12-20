@@ -1,0 +1,9 @@
+// @name: ref let from documented ref-returning call
+// @run: both
+// @out_lines:
+// | 99
+let g: i64 = 10;
+fn slot_get() -> ref i64 : { ret g; }
+ref let slot_alias = slot_get();
+slot_alias = 99;
+echo g;

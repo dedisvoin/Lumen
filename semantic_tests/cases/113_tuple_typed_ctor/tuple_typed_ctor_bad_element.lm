@@ -1,0 +1,6 @@
+// @name: typed tuple constructor rejects wrong element type immediately
+// @run: both
+// @error: Type mismatch
+
+let p = Tuple:[str, bool]{"Ivan", 10};
+echo p[0];

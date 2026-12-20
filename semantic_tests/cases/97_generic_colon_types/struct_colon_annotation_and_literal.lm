@@ -1,0 +1,11 @@
+// @name: generic struct annotation and literal both require the : marker
+// @run: both
+// @out_lines:
+// | 7
+
+struct[T] Box {
+    strict let v: T;
+}
+
+fn make() -> Box:[i64] : ret Box:[i64]{v: 7};
+echo make().v;

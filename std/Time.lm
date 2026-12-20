@@ -1,16 +1,16 @@
 #pragma once
-#include "std/Typing.lm"
+#include "std/Types.lm"
 #cppinclude "std/_Time.cpp"
 
 
-extern fn raf_time() -> CompileTime[f64]  : { CompileTime::from(0.0) };
-extern fn raf_clock() -> CompileTime[i64]  : { CompileTime::from(0) };
-extern fn raf_sleep(seconds: Numeric) -> CompileTime[bool]  : { CompileTime::from(false) };
+extern fn raf_time() -> CompileTime:[f64]  : { CompileTime::from(0.0) };
+extern fn raf_clock() -> CompileTime:[i64]  : { CompileTime::from(0) };
+extern fn raf_sleep(seconds: Numeric) -> CompileTime:[bool]  : { CompileTime::from(false) };
 
 
 
 final namespace Time {
-/*
+/*?
 Возвращает текущее время Unix (эпоха) в секундах.
 
 Отсчёт идёт от 1 января 1970 года 00:00:00 UTC. Дробная часть
@@ -24,10 +24,10 @@ echo t;   // например 1758502584.123456
 
 Возвращает:
 - f64 — количество секунд с начала эпохи Unix.
-*/
-    fn time() -> CompileTime[f64] : {ret raf_time();}
+ ?*/
+    fn time() -> CompileTime:[f64] : {ret raf_time();}
     
-/*
+/*?
 Возвращает монотонное время в микросекундах.
 
 Счётчик только растёт и не привязан к системной дате: показывает
@@ -43,11 +43,11 @@ echo dt;
 
 Возвращает:
 - i64 — число микросекунд с неопределённой, но стабильной точки отсчёта.
-*/
-    fn clock() -> CompileTime[i64] : {ret raf_clock();}
+ ?*/
+    fn clock() -> CompileTime:[i64] : {ret raf_clock();}
     
     
-/*
+/*?
 Приостанавливает выполнение программы на заданное число секунд.
 
 Принимает целые и дробные значения, в том числе смешанные типы.
@@ -66,7 +66,7 @@ sleep(0.1);    // дробные секунды допустимы
 Возвращает:
 - true — если ожидание выполнено;
 - false — если аргумент отсутствует, не является числом или отрицателен.
-*/
+ ?*/
     fn sleep(seconds: Numeric) : {ret raf_sleep(seconds);}
 }
 

@@ -1,0 +1,9 @@
+// @name: nullable basic
+// @run: both
+// @out_lines:
+// | null
+// | 5
+let x: i64? = null;
+echo x;
+x = 5;
+echo x;

@@ -1,0 +1,7 @@
+// @name: const array element address gives *const T, write is rejected
+// @run: -r
+// @error: const
+
+const let a = Array:[i64, 3]{1, 2, 3};
+let p = &a[0];
+*p = 999;

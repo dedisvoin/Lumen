@@ -1,0 +1,17 @@
+// @name: static method returns Array of struct generic
+// @run: both
+// @out_lines:
+// | 3
+// | 4
+
+struct[T] Vec {
+    strict let x: T;
+    strict let y: T;
+    static fn pair(x: T, y: T) -> Array:[T, 2] : {
+        ret Array:[T, 2]{x, y};
+    }
+}
+
+let a = Vec:[i64]::pair(3, 4);
+echo a[0];
+echo a[1];

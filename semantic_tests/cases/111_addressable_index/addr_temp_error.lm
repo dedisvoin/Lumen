@@ -1,0 +1,6 @@
+// @name: address of temporary array element is rejected
+// @run: -r
+// @error: 85
+
+fn tmp_arr() -> Array:[i64, 3] : { ret Array:[i64, 3]{10, 20, 30}; }
+let p = &tmp_arr()[0];

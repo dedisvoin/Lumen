@@ -1,0 +1,11 @@
+// @name: P1-8 static method reassigned with overloaded callable dispatch
+// @run: both
+// @out_lines:
+// | 10
+// | 20
+struct X { static fn op(a: i64) -> i64 : ret 1; static fn op(a: i64, b: i64) -> i64 : ret 2; }
+fn f(a: i64) -> i64 : ret 10;
+fn f(a: i64, b: i64) -> i64 : ret 20;
+X::op = f;
+echo X::op(1);
+echo X::op(1, 2);

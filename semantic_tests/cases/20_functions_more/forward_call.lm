@@ -1,0 +1,7 @@
+// @name: function call
+// @run: both
+// @out_lines:
+// | 42
+fn mainv() -> i64 : ret answer();
+fn answer() -> i64 : ret 42;
+echo mainv();

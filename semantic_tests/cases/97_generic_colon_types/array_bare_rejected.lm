@@ -1,0 +1,5 @@
+// @name: bare Array[...] in a type annotation is indexing, not a type
+// @run: both
+// @error: error[192]
+
+let a: Array[i64, 3] = {1, 2, 3};

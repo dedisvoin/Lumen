@@ -75,6 +75,61 @@ echo p::op();
 
 Исправлено: `DeepAnalizer::isAddressablePath/isAssignablePath` теперь считают `NodeFunctionCall` адресуемым только если вызов резолвится в `NodeFunctionDeclaration` с `returns_ref=true` (value-return/rvalue call отклоняется). `CodeGenerator` также проверяет адресуемость ref-bind источника и при rvalue выдаёт статическую диагностику `REF_BAD_TARGET` (без генерации exe). Проверено: `ref let r = val()` даёт `error[186]` (REF_BAD_TARGET) на binding и в `-r`, и в `-c`.
 
+### [x] P0-7. Native нарушает value-семантику структур
+
+Срез 2026-12-12. `compiler/plan/structs-plan.md` (M1) и `LANG.md` фиксируют
+копирование структуры при присваивании и передаче аргумента; инвариант
+`let q = p; q.x = …` не должен менять `p`. В native структуры делят один `Box`,
+поэтому присваивание, аргумент, возврат и извлечение элемента массива ведут
+себя как ссылки.
+
+```lumen
+struct S {
+    let i: i64 = 1;
+    fn bump(self) : { self.i = self.i + 1; }
+}
+let a = S{};
+let b = a;
+b.bump();
+echo a.i;        // -r: 1        native: 2
+echo b.i;        // -r: 2        native: 2
+fn pass(s: S) -> S : { ret s; }
+let c = S{};
+let d = pass(c);
+d.i = 7;
+echo c.i;        // -r: 1        native: 7
+echo d.i;        // -r: 7        native: 7
+let arr = {S{}, S{}};
+let e = arr[0];
+e.i = 9;
+echo arr[0].i;   // -r: 1        native: 9
+echo e.i;        // -r: 9        native: 9
+```
+
+Цепочка `a → b → c`: `-r` — `1,1,5,1,5`, native — `5,5,5,8,8`
+(`c.i = 5` меняет `a` и `b`, `a.i = 8` меняет `b` и `c`). Это молчаливая
+порча данных, а не только расхождение вывода.
+
+Затронуто: `let q = p`, передача параметра, возврат из функции, элемент
+массива/кортежа, цепочки присваиваний. Требуется копирование структурного
+значения на всех этих путях; отдельно проверить `ref`-поля и `self`, чтобы не
+сломать P0-4.
+
+Исправлено (2026-12-12): в `lumen_rt.h` добавлены `value_copy` (рекурсивный клон
+`T_STRUCT`/`T_ARR`/`T_TUP`, ссылки/указатели/функции остаются алиасами) и
+`value_of` (разворот верхней ссылки + копия). Границы значения: `let` (включая
+`for`-init/step и ns-переменные), value-параметры (кроме non-ref `self`),
+явный/неявный `return`, `assign_dispatch`, `setindex_dispatch`, `putf_dispatch`,
+`append_dispatch`, `arr_plus_assign`, `setref`/`setref_call`,
+`scope_put_or_set`, foreach-биндинг по значению. `ref`-поля, `ref let`,
+`ref self` и указатели сохраняют живую алиасинг-семантику. Тесты:
+`semantic_tests/cases/119_struct_value_semantics/` (4 файла: `let_copy_chain`,
+`param_return`, `containers_fields`, `refs_preserved`), 8/8 PASS в `-r` и
+`-build`; полный прогон `[590/590]` PASS; LSP-тесты 15/15; 20-сценарный
+`-r`/`-build` probe и ref-переприсваивания совпадают; overhead на скалярных
+путях в пределах шума (inline-цикл на 5M итераций: 1.95s против 1.93s у
+предыдущей сборки).
+
 
 ---
 
@@ -201,6 +256,163 @@ echo s as str;
 - native: `null` / `abc`
 
 Нужно `self._str._size` вместо `self._size`.
+
+### [x] P1-13. `++/--` не пишут назад через вызов `-> ref`
+
+```lumen
+let slot = 5;
+fn get() -> ref i64 : { ret slot; }
+--get();  echo slot;                      // -r: 4      native: 5
+get()--;  echo slot;                      // -r: 3      native: 5
+let old = get()--; echo old; echo slot;   // -r: 3,2    native: 4,5
+```
+
+`get() = 10` и `get() += 5` через тот же вызов пишут корректно; ломается только
+`++/--` (включая значение постфикса). Причина: в `emitIncDecWriteback`
+(`compiler/CodeGenerator.cpp`) нет ветки `setref_call`, которая есть у обычного
+присваивания.
+
+Исправлено (2026-12-12): `emitIncDecStore` для `NodeFunctionCall` пишет через
+`rt::setref_call(buildCall(...), v)` — тот же путь, что у `get() = v`. Чтение в
+`emitIncDecWriteback` идёт через `rt::derefval(...)`, поэтому постфикс возвращает
+значение ДО записи, а префикс — новое. Тест:
+`semantic_tests/cases/120_inc_dec_ref_targets/ref_call_target.lm`.
+
+### [x] P1-14. `++/--` не пишут в динамический `ns::x`
+
+```lumen
+fn mk() -> Namespace : { ret namespace { let x = 0; }; }
+let n = mk();
+n::x++;   echo n::x;   // -r: 1   native: 0
+n::x += 5; echo n::x;  // -r: 6   native: 5
+```
+
+Литеральный namespace (`namespace N { let v = 10; } N::v++`) и статические поля
+структуры (`S::c++`) работают в обоих режимах; дыра только в динамическом
+namespace, полученном из функции или захваченного `ref`. Write-back `ns::x = …`
+и `ns::x += …` работают, теряется только `++/--`.
+
+Исправлено (2026-12-12): в `emitIncDecStore` добавлена ветка
+`NodeBinaryScopeResolution`. Известный на этапе компиляции ключ (`nsVars` /
+`isStructStatic`) пишется через `rt::setref_dispatch(ctx, ctx.get(key), v)`,
+динамическое namespace-значение — через `rt::scope_put_or_set(...)`, как обычное
+`ns::x = …`. Тест:
+`semantic_tests/cases/120_inc_dec_ref_targets/dynamic_scope_target.lm`.
+Проверено: новый набор 4/4 (`-r` и `-build`), `118_inc_dec_writeback` 8/8,
+полный suite 594/594, LSP 12/12, `-r`/`-build` probe совпадают.
+
+### [x] P1-15. Native не ловит разыменование null
+
+```lumen
+let p = ptr(0, i64);
+*p = 5;
+echo "after";
+echo *p;
+```
+
+- `-r`: `error[164]` на `*p = 5` и на `echo *p`, печатает `after`.
+- native: `after`, затем `5` — запись в нулевой адрес и чтение «успешны».
+
+Без записи (`let p = ptr(0, i64); echo *p; echo "after";`): `-r` — `error[164]`
+и `after`, native — `0` и `after`. Нужен runtime-guard, аналогичный проверкам
+границ массива.
+
+Исправлено (2026-12-13): в `compiler/runtime/lumen_rt.h` литерал `ptr(addr, T)`
+помечается флагом `Box::lit`; `ptr_cell()` для него резолвит адрес по
+виртуальной арене `new` (как `VirtualHeap` в `-r`), а не по фиктивной
+`heap`-ячейке с дескриптором типа. Чтение `*p` в сгенерированном коде идёт через
+`rt::deref_checked()` (null или не-указатель → `runtime error: null pointer
+dereference`, exit 1; `*T` в позиции типа по-прежнему возвращает type-box),
+запись `*p = v` / `(*p)++` — через `setptr_dispatch()` с тем же guard'ом,
+`box_addr()` (`append *p`) больше не возвращает `nullptr`. Побочно `ptr(1, i64)`
+после `new 42` теперь читает `42`, как в `-r`, а не сам адрес.
+Тесты: `semantic_tests/cases/121_null_deref_guard` (read/write literal null —
+`both`, read/write typed null — `-build`, literal_ptr_to_arena).
+Проверено: новый набор 8/8, полный suite 602/602, LSP 12/12,
+`-r`/`-build` probe совпадают.
+
+### [ ] P1-16. Native не проверяет тип инициализатора `strict`
+
+```lumen
+strict let a: i32 = 10;   // -r error[76], a не определена; native печатает 10
+strict let b: i64 = 1.5;  // -r error[76]; native печатает 1.500000
+struct S { strict let x: i32 = 10; }
+let s = S{}; echo s.x;    // -r error[76]; native печатает 10
+```
+
+Переприсваивание `strict` проверяется в обоих движках
+(`strict let c: i64 = 1; c = "s";` → `error[83]`, native не собирает exe),
+так что дыра именно в инициализаторе переменной и поля структуры.
+**Требует исправления.**
+
+### [ ] P1-17. Native молча принимает запись в символ строки
+
+```lumen
+let s = "abc";
+s[0] = 'x';
+echo s;
+```
+
+- `-r`: `error[63]` «Strings are immutable: cannot assign to a character at an
+  index», печатает `abc`.
+- native: компилируется без ошибок и печатает `abc` (присваивание
+  проигнорировано).
+
+Диагностика `STRING_INDEX_IMMUTABLE` в native не выдаётся.
+**Требует исправления.**
+
+### [x] P1-18. Структура из generic-фабрики не специализируется по типу-аргументу
+
+```lumen
+fn get_struct(T) -> StructType : {
+    struct Test { let val: T; }
+    ret Test;
+}
+let test_i = get_struct(i64);
+let test_f = get_struct(f64);
+let obj1 = test_i{val: 10};
+let obj2 = test_f{val: 3};
+echo typeis(obj1.val);   // i64 — верно
+echo typeis(obj2.val);   // ожидалось f64; было i64
+```
+
+Локальная структура внутри generic-функции не становилась generic: в `-r`
+повторное исполнение декларации использовало `decl_context` первого вызова
+(`T=i64`), а native вообще не сохранял в типе структуры метаданные полей.
+
+Исправлено (2026-12-13). `-r`: локальная структура получает неявные
+type-параметры объемлющего кадра (`generic_implicit`), имя структуры
+регистрируется как `Test[i64]`/`Test[f64]`, литерал использует
+`bindingsFromReified`; в тексте тип остаётся `Test` (`Type::hide_struct_args`).
+Native: `Box::struct_type` принимает `fdecl`/дефолты/strict-биты, новый
+`rt::strct_typed` наследует их от тип-значения и проверяет strict в рантайме;
+`emitStructStatics` публикует метаданные локальных структур с учётом
+type-параметров объемлющей функции; литерал по значению-типу (`test_i{...}`)
+эмитится через `strct_typed`; анализатор подставляет generic-аргументы
+получателя в тип поля (`B[i64].val -> i64`), поэтому `typeis` не сворачивается
+в `T`.
+
+Тесты: `semantic_tests/cases/122_generic_factory_struct` (5 сценариев ×
+`-r`/`-build`, 10 проверок). Проверено: набор 10/10, полный suite 612/612,
+LSP 12/12, `git diff --check` по изменённым файлам чист.
+
+### [ ] P1-19. Native не специализирует локальную структуру, используемую в той же generic-функции
+
+```lumen
+fn f(T) -> i64 : {
+    struct S { let v: T; }
+    let x = S{v: 1};
+    echo typeis(x.v);
+    ret 0;
+}
+let a = f(i64);
+let b = f(f64);   // -r: f64; native: i64
+```
+
+Тот же корень, что P1-18, но литерал известен кодогенератору по имени `S`,
+поэтому идёт через `strct("S", ...)` и не наследует метаданные типа,
+опубликованные `emitStructStatics` для локальной структуры.
+**Требует исправления.**
 
 ---
 
@@ -477,19 +689,18 @@ eval echo call(div);  // 0
 `81_p1_10_namespace_callable`, `14_types`, `05_functions` зелёные. Полный suite:
 **326 проверок, 326 PASS, 0 FAIL**.
 
-### [ ] Комбинации фич: 1 красный кейс из `91_feature_combinations` (2026-11-29; №1–№3 исправлены)
+### [x] Комбинации фич: все кейсы зелёные (2026-11-29; №1–№4 исправлены)
 
 Добавлен набор `semantic_tests/cases/91_feature_combinations/` — 10 кейсов, каждый
 проверяет пересечение двух и более фич. Прогон (`--filter 91_feature_combinations -v`):
-20 проверок, 18 PASS, 2 FAIL (после исправления №1–№3). Ниже зафиксированы все
-падения и способы их устранения.
+20 проверок, 20 PASS, 0 FAIL. Ниже зафиксированы все падения и способы их устранения.
 
 | Кейс | -r | -build | Категория |
 |---|---|---|---|
 | ~~`closure_through_bare_func.lm`~~ | ~~FAIL~~ PASS | ~~FAIL~~ PASS | исправлено: ошибка в ожидании теста |
 | ~~`array_of_funcs_foreach.lm`~~ | ~~FAIL~~ PASS | PASS | исправлено: аннотации сигнатур в тесте |
 | ~~`func_field_with_callable_struct.lm`~~ | ~~FAIL~~ PASS | PASS | исправлено: fallback `__call__` в `DeepAnalizer` |
-| `generic_function_as_func.lm` | FAIL | FAIL | неподдерживаемая форма значения |
+| ~~`generic_function_as_func.lm`~~ | ~~FAIL~~ PASS | ~~FAIL~~ PASS | исправлено: value-позиция `id:[i64]` |
 | `del_callable_struct_array.lm` | PASS | PASS | — |
 | `func_ref_writeback.lm` | PASS | PASS | — |
 | `namespace_with_bare_func.lm` | PASS | PASS | — |
@@ -601,39 +812,39 @@ fallback: положить значение в `cv` (`cv = fv`), не выста
 такое расширение приведёт к неверному приведению. Нужно именно направить
 callable-структуру в fallback `__call__`.
 
-#### 4. `generic_function_as_func.lm` — специализация как значение
+#### 4. ~~`generic_function_as_func.lm` — специализация как значение~~ [x]
 
 Кейс:
 ```lumen
 fn id[T](x: T) -> T : ret x;
 fn call(f: Func) -> auto : { ret f(7); }
-echo call(id[i64]);
+echo call(id:[i64]);
 ```
 
-`-r`, строка 8: `error[161] Cannot index a value of type '(Function[Type](T) -> T)'`,
-затем `error[93] No matching overload of 'call' for arguments (Null)`.
-`-build`: `null`. Ожидалось `7`.
+Было: `-r` — `error[161] Cannot index a value of type '(Function[Type](T) -> T)'`
+и `error[93] No matching overload of 'call' for arguments (Null)`; `-build` —
+`null`. Ожидалось `7`.
 
-Суть: `id[i64]` в позиции значения разбирается как индексация, а не как
-специализация generic-функции; специализация распознаётся только в позиции
+Суть: `id:[i64]` без следующего `(` разбирался как индексация (старый негатив
+`error[38] Expected '('`), а специализация распознавалась только в позиции
 вызова (`id:[i64](x)`).
 
-Как исправить:
-- минимально (только тест): обёртка
-  `fn wrap(x: i64) -> i64 : ret id:[i64](x);` и `echo call(wrap);`;
-- полностью (язык): распознавать `[T]` после имени generic-функции как
-  специализацию и в позиции значения (`ASTGenerator` / `DeepAnalizer`).
-  Это расширение синтаксиса — отдельная задача.
+Исправление (язык, а не обёртка в тесте): добавлен узел `NodeGenericFnValue`
+для value-позиции `id:[i64]`. Парсер создаёт его, когда после `:[...]` нет `(`;
+на прямой вызов это не влияет. В `-r` `DeepAnalizer` возвращает callable с
+копией функции и зафиксированными generic-аргументами; в `-build` `CodeGenerator`
+синтезирует функцию-обёртку с конкретными типами и телом `ret id:[i64](x);`
+и регистрирует её в `lambdaMap` (runtime не менялся). `TypeAnalyzer` выводит
+тип `FunctionType` с подставленными аргументами. Оба движка дают `7`.
 
-Примечание (2026-11-29): добавлен явный маркер специализации `:[...]` **только
-для позиции вызова** — `id:[i64](x)` работает в `-r` и `-build`, описание в
-`keywords/fn.md`. Старая форма `id[i64](x)` удалена из парсера: теперь это
-индексация generic-функции с последующим вызовом. Value-позиция намеренно не
-поддерживается: `let f = id:[i64];` даёт `error[38] Expected '('`. Поэтому кейс
-`generic_function_as_func` остаётся красным.
+Примечание: явный маркер специализации `:[...]` работает и в вызове
+`id:[i64](x)`, и в value-позиции (`keywords/fn.md`). Старая форма `id[i64](x)`
+удалена из парсера: теперь это индексация generic-функции с последующим вызовом.
+Value-позиция ограничена конкретными generic-аргументами; `id:[T]` внутри другой
+generic-функции не поддерживается. Негативная регрессия — `old_form_rejected.lm`.
 
 Регрессии — `semantic_tests/cases/92_generic_colon_marker/`: явный вызов,
-вложенный тип `Array[i64]`, индексация `a[i]`, диагностика маркера без вызова,
+вложенный тип `Array[i64]`, индексация `a[i]`, value-позиция маркера без вызова,
 отвержение старой формы. Структурные литералы `Box[i64]{...}` и типы
 `Array[i64]`/`Func[](...) -> ...` сохранены. Мигрированы 8 вызовов в stdlib:
 `std/Convert.lm:36,65,103` и `std/Math.lm:81,104,121,137,154`. В
@@ -658,8 +869,235 @@ echo call(id[i64]);
 После исправления №1–№3 полный suite: **346 проверок, 344 PASS, 2 FAIL** —
 остался один задокументированный красный кейс `generic_function_as_func`
 (`-r` и `-build`). С добавлением набора `92_generic_colon_marker` и после
-выравнивания диагностики полный suite: **356 проверок, 354 PASS, 2 FAIL**.
-Остаются только два известных падения `generic_function_as_func` (`-r` и `-build`).
+выравнивания диагностики: **356 проверок, 354 PASS, 2 FAIL**. После исправления
+№4 (value-позиция `id:[i64]`) полный suite: **356 проверок, 356 PASS, 0 FAIL**
+в `-r` и `-build`.
+
+### [x] Ограничения value-позиции `:[...]`: задачи №5–№7 закрыты (2026-11-29)
+
+После исправления №4 на пробных файлах (вне репозитория) найдены три расхождения
+`-r`/`-build`. Все три исправлены: №5, №6 и третье расхождение (value-позиция
+внутри выражения `echo call(id:[i64]) + 1` — `-r`: `8`, `-build`: `null`).
+Формулировка в `keywords/fn.md` про `id:[T]` внутри generic-функции тоже уточнена.
+
+#### 7. Специализация внутри бинарных/унарных выражений [x]
+
+Было: `echo call(id:[i64], 7) + 1` давало `8` в `-r` и `null` в `-build`;
+аналогично `1 + call(...)`, `-call(...)`, `call(...) > 0` — `null`/`false`.
+
+Суть: в `CodeGenerator.cpp` обход `scanGenericFnValues()` (регистрация
+синтетических wrapper-функций для value-позиции `id:[i64]` в `lambdaMap`)
+не обходил дочерние узлы бинарных и унарных выражений. Такой узел не получал
+обёртку, и `emitExpr` подставлял `rt::Box::null()`. В `-r` отдельного обхода
+нет, поэтому результат был корректным.
+
+Исправление: добавлены шаблонные хелперы `pushBinaryChildren` /
+`pushUnaryChild` и ветви `case` для всех бинарных (`l_node`/`r_node`) и унарных
+(`node`) выражений, включая `&&`, `||`, `??`, сдвиги, сравнения и postfix/prefix
+инкременты. Синтаксис, AST, `-r`, `TypeAnalyzer` и runtime не менялись.
+
+Red-тест: `semantic_tests/cases/92_generic_colon_marker/nested_generic_value_in_expr.lm`
+(`@run: both`, ожидается `8`, `8`, `-7`, `true`). До правки: `-r` PASS,
+`-build` FAIL (`null`, `null`, `null`, `false`). После правки
+`--filter 92_generic_colon_marker -v`: **22/22 PASS**;
+`--filter 91_feature_combinations -v`: **20/20 PASS**; полный suite:
+**368 проверок, 368 PASS, 0 FAIL**. `python -m unittest
+semantic_tests.test_runner_progress -v`: 2/2 OK. `git diff --check`: только
+предупреждения LF→CRLF.
+
+#### 5. ~~`one:[i64]` у не-generic функции должно быть ошибкой~~ [x]
+
+Ожидаемое поведение (решение автора):
+
+```lumen
+fn one(x: i64) -> i64 : ret x;
+let f = one:[i64];  // вот тут должна появиться ошибка:
+                    // функция не generic
+eval echo f(7);
+```
+
+Было: `-r` даёт `7`, `-build` даёт `null`, ошибок нет. Причины:
+
+- `compiler/DeepAnalizer.cpp:3499` — если нет кандидата с совпадающим числом
+  generic-параметров, берётся первая функция контейнера;
+- `compiler/CodeGenerator.cpp:2729–2735` — кандидат не находится, обёртка не
+  создаётся и `emitExpr` подставляет `rt::Box::null()`.
+
+Исправление: добавлена диагностика `DEEP_ERRORS::NOT_GENERIC_FUNCTION` в
+`compiler/core/ErrorBase.cpp` (`error[162]`, «Function 'one' is not generic;
+':[...]' requires a generic function»). Проверка `generics.empty()` на выбранной
+функции добавлена в `DeepAnalizer` (ветка `NodeGenericFnValue`) и в
+`TypeAnalyzer` (через `addDiag(gv, ...)`, с дедупликацией по узлу). Оба движка
+выдают **одинаковую ошибку на токене `[` в строке `let f = one:[i64];`**;
+`CodeGenerator` больше не получает значение для специализации, и компиляция
+останавливается на диагностике. Прямой вызов `id:[i64](x)` и value-позиция
+настоящей generic-функции не затронуты.
+
+Тест: `semantic_tests/cases/92_generic_colon_marker/non_generic_value_rejected.lm`
+(`@error: error[162]`, `@run: both`). Прогон `--filter 92_generic_colon_marker -v`:
+**12/12 PASS**; red до правки — 10 PASS / 2 FAIL (в обоих движках не хватало
+`error[162]`). Полный suite: **358 проверок, 358 PASS, 0 FAIL**.
+
+#### 6. ~~Выбор перегрузки через `:<name, ...>`~~ [x]
+
+Ожидаемое поведение (решение автора):
+
+```lumen
+fn pair[T](x: T, y: T) -> T : ret x;
+fn pair[T](x: T) -> T : ret x;
+let f = pair:<x, y>[i64]; // <...> — имена аргументов для сопоставления
+                          // и нахождения нужной перегрузки
+echo f(7, 13);
+```
+
+Было: `-r` — `error[92] Undefined function 'pair'` и затем `error[95]`
+(вызов значения типа `Null`); `-build` — бинарник падал с `exit=-1073740791`
+(`0xC0000409`): `CodeGenerator.cpp` брал первого кандидата с совпадающим числом
+generic-параметров (двухпараметровую `pair`) и генерировал обёртку, читающую
+`args_[1]` при одном аргументе. В `-r` перегруженный контейнер не проходил
+проверку `isCallable()` (у перегрузок тип контейнера — union сигнатур).
+
+Селектор `<...>` работает **и в value-позиции, и в прямом вызове**:
+
+```lumen
+fn pair[T](x: T, y: T) -> T : ret x;
+fn pair[T](x: T) -> T : ret x;
+
+let f = pair:<x, y>[i64];
+echo f(7, 13);              // 7
+echo pair:<x>[str]("ivan"); // ivan — прямой вызов
+```
+
+Исправление: парсер `ASTGenerator.cpp` после `:` принимает `[` или `<`,
+собирает имена до `>` и сохраняет их в `NodeGenericFnValue::param_names` либо
+`NodeFunctionCall::param_names` (вместе с токеном `<` для диагностик); `-tree`
+показывает `:<x, y>`. Выбор перегрузки — точное совпадение имён формальных
+параметров в указанном порядке и числа generic-аргументов. Он применён в
+`DeepAnalizer` (value и прямой вызов: контейнер перегрузок сужается до выбранной
+функции перед обычным резолвом), в `TypeAnalyzer` (обе позиции) и в
+`CodeGenerator` (синтез обёртки и резолв внутри неё) — решения прямого вызова
+кодоген берёт из `resolved_calls`, поэтому отдельного выбора там нет.
+
+Новые диагностики в `compiler/core/ErrorBase.cpp`:
+
+- `error[174] GENERIC_OVERLOAD_NOT_FOUND` — нет перегрузки с запрошенными
+  именами; в сообщении доступные сигнатуры;
+- `error[184] AMBIGUOUS_GENERIC_OVERLOAD` — value-позиция `pair:[i64]` без
+  `<...>` при нескольких кандидатах; подсказка `pair:<x, y>[i64]`.
+
+Для прямого вызова без `<...>` сохранился прежний резолв по арности и типам.
+Проверка «не generic» (`error[162]`) не изменилась.
+
+Red-тесты (`semantic_tests/cases/92_generic_colon_marker/`):
+`overload_by_param_names.lm`, `direct_call_by_param_names.lm`,
+`unknown_param_name.lm`, `ambiguous_without_names.lm` — до правки 8 FAIL
+(синтаксис `:<...>` не распознавался; в `-build` была аварийная компиляция).
+После правки `--filter 92_generic_colon_marker -v`: **20/20 PASS**;
+`--filter 91_feature_combinations -v`: **20/20 PASS**; `--filter 13_generics -v`:
+**4/4 PASS**. Полный suite: **366 проверок, 366 PASS, 0 FAIL**.
+`python -m unittest semantic_tests.test_runner_progress -v`: 2/2 OK.
+`git diff --check`: только предупреждения LF→CRLF.
+
+### [x] A7/P2-19. Единое представление/семантика указателей (`-r` / `-build`)
+
+Проблема: literal/new указатели печатались одинаково (`0x...`), но указатели на живые ячейки расходились: `-r` печатал hex-адрес виртуальной ячейки (`&x` → `0x1000000000000002`), `-build` печатал `ptr`. Причина была в `compiler/runtime/lumen_rt.h`: `refptr()`/`fieldptr()` не назначали числовой `addr`, а `fmt(T_PTR)` имел fallback `"ptr"/"null-ptr"`; `==` для таких указателей сравнивал identity через `heap/refi`.
+
+Исправление (2026-11-29):
+- `compiler/runtime/lumen_rt.h`: добавлены виртуальные базы `VAR_PTR_BASE`/`FIELD_PTR_BASE`; `refptr(Box&)` назначает стабильный виртуальный addr для одной и той же ячейки (`unordered_map<const Box*, long long>`); `fieldptr(...)` назначает уникальный slot-addr `FIELD_PTR_BASE + seq`, сохраняя семантику “каждый `&obj.field` — новый указатель”.
+- `fmt(T_PTR)` печатает hex по `addr`; fallback `"ptr"` убран из нормального пути.
+- `T_PTR ==/!=` сравнивает `addr`, что сохраняет identity копий и различие независимых `&obj.field`.
+
+Контракт/покрытие: `semantic_tests/cases/94_pointer_repr/*` (`@run: both`) — literal roundtrip/typeof, `&x` identity+writeback, `&s.field` identity+writeback, `new` identity+deref; `semantic_tests/test_pointer_repr.py` проверяет, что `&x` и `&s.field` печатаются как `0x...` в `-r` и `-build`. Проверки: `python -B -m unittest semantic_tests.test_pointer_repr semantic_tests.test_runner_progress semantic_tests.test_cpp_readability -v` — 5/5 OK; `python semantic_tests/run_semantic_tests.py --filter 94_pointer_repr -j 2` — 8/8 PASS; точечные pointer/ref регрессии (`12_refs`, `21_pointers`, `22_refs_struct`, `26_struct_ref_param`, `57_ref_struct_param`, `88_mod_ref_const`, `89_typeis_ref`) — PASS.
+
+Ограничение: literal `ptr(addr,T)` может вручную совпасть с виртуальным addr live/new указателя; это существующая особенность адресной модели, не менялась в этом фиксe.
+
+### [x] 95_feature_showcase: итоговая зелёная пачка (2026-11-30)
+
+Добавлены 20 интеграционных кейсов `semantic_tests/cases/95_feature_showcase/`
+(`@run: both`). По просьбе автора удалён `11_sizeof_del_new_ptr.lm`: `del` пока не
+работает как удалятель по указателю. Осталось 19 файлов / 38 проверок.
+Красный срез после удаления: **30 PASS / 8 FAIL**; после правок ниже —
+**38 PASS / 0 FAIL** в `-r` и `-build`.
+
+| Кейс | Красный симптом | Что исправлено |
+| --- | --- | --- |
+| `03_bool_call_index_as_dunders.lm` | запись через `__set_index__` не сохранялась в `-r`; native терял мутацию `self` | `compiler/DeepAnalizer.cpp` — write-back дюндера в `-r`; `compiler/runtime/lumen_rt.h::setindex_dispatch` — write-back мутированного `self`; `compiler/CodeGenerator.cpp` — индексное присваивание предпочитает `appendLvalueRef` базы. Ожидание `truthy,10,10,20,30,7,9` без изменений |
+| `09_nullable_union_flow.lm` | ожидание не совпадало с семантикой `Null`; `-build` сворачивал `typeis` в статический `any` | автор уточнил ожидание и добавил `eval echo`; для выведенного `any` кодоген уходит в runtime-dispatch, а явная аннотация `any` по-прежнему сворачивается в `Box::typ("any")` (уточнено ниже) |
+| `14_short_circuit_and_truthiness.lm` | в ожидании был вывод от `assert(true)` | ожидание исправлено на `false,false,0,true,ok` (assert ничего не печатает) |
+| `16_union_param_return_and_typeis.lm` | `-r` перезаписывал runtime-тип union-параметра объявленным типом | `compiler/DeepAnalizer.cpp` убрал `po.value.T = wt`; тест аннотирован `let a/b: i64 \| str`. Повторный пробник 2026-11-30 без аннотации тоже даёт `str / true` в обоих движках |
+| `17_array_index_assign_loop_append_like.lm` | после исправления автором синтаксиса вывод стал `1,9,3,3,4`, а в ожидании не было строки `sizeof(a)` | добавлена строка `3` в `@out_lines`; 2/2 PASS |
+| `20_mixed_feature_integration.lm` | ожидание не содержало `0x1` от `echo p`; `-build`: `p as *i64 == p` → `false`, `-r` → `true` | добавлена строка `0x1`; `compiler/CodeGenerator.cpp`, кейс `NodeCast`: цель `NodeUnaryDereference` теперь эмитится как `rt::Box::typ("*(i64)")` через `declaredTypeName()` вместо `/* TBD cast target */ Box::null()`. Оба движка дают `11,1,0x1,8,8,true`; 2/2 PASS |
+
+Проверка: `python semantic_tests/run_semantic_tests.py --filter 95_feature_showcase -j 1 -v`
+→ `Total: 38  Passed: 38  Failed: 0  Skipped: 0`. `lumenc.exe` пересобран;
+commit/push не выполнялись, дерево остаётся uncommitted.
+
+### [x] Регрессии после фиксов `03`/`09` — полный suite зелёный (2026-11-30)
+
+Прогон `python semantic_tests/run_semantic_tests.py --verbose -j 16` сразу после
+правок `95_feature_showcase`: `Total: 436  Passed: 431  Failed: 5`. Все 5 падений
+воспроизводились и с `-j 1`, то есть не были гонкой параллельного раннера.
+
+| Кейсы | Красный симптом | Причина / исправление |
+| --- | --- | --- |
+| `12_refs\ref_return_writeback.lm`, `71_p0_regressions\ref_return_array_writeback.lm` | `-r` PASS, `-build`: `error: expected ';' after expression` на сгенерированной лямбде `([&]() -> rt::Box { ... return __bi; }())` | В фиксе `03` ветка index-assign через временную `Box` возвращалась как statement без завершающей `;`. В `compiler/CodeGenerator.cpp` к обеим temp-лямбдам (одиночный и вложенный индекс) добавлено `; // index writeback via temp`; комментарий после `;` не даёт `emitInitOrStep()` срезать разделитель в for-step |
+| `85_p2_16_type_equality\any_basics.lm`, `85_p2_16_type_equality\type_compare.lm`, `87_semantic_divergences\d05_any_typeis_after_assign.lm` | `-r` PASS, `-build`: `typeis(v: any)` давал `i64`/`f64`/`str` вместо `any` | Фикс `09` отключил свёртку `static_type == "any"` для всех `typeis`. Теперь различаются явная аннотация и выведенный тип: добавлены `StaticValue::explicit_declared_type` и `NodeTypeOf::declared_static_type`; `TypeAnalyzer` выставляет флаг только при `let v: any`, `CodeGenerator` сворачивает `any` только при флаге. Для `let a = maybe(false)` остаётся runtime-dispatch (`Null`) |
+
+Точечные проверки после правки: `[2/2]`, `[2/2]`, `[9/9]`, `[2/2]`, `[2/2]` PASS
+(включая `09_nullable_union_flow` и `85_p2_16_type_equality\type_equality.cpp`).
+Итоговый полный прогон: `python semantic_tests/run_semantic_tests.py --verbose -j 16`
+→ **436 проверок, 436 PASS, 0 FAIL, 0 SKIP**. `lumenc.exe` пересобран;
+commit/push не выполнялись.
+
+### [x] `&var`: адреса в `-build` были на 1 меньше, чем в `-r` (2026-11-30)
+
+Добавлен тест автора `semantic_tests/cases/94_pointer_repr/var_ptr_repr_start.lm`
+(`@run: both`): `let a = 10; let b = 100; eval echo &a; eval echo &b;`.
+
+Красный результат: `-r` PASS с `0x1000000000000001 / 0x1000000000000002`,
+`-build` FAIL с `0x1000000000000000 / 0x1000000000000001`.
+
+Причина: `compiler/runtime/lumen_rt.h::var_ptr_addr()` брал `long long addr = next++`,
+то есть первый адрес совпадал с `VAR_PTR_BASE`. В интерпретаторе
+`VirtualHeap::allocate_high()` (`compiler/runtime/Context.cpp`) делает `++_high`,
+и `fieldptr()` в том же рантайме тоже использует `++seq`. исправлено на `++next`
+с комментарием про канонический `BASE + 1`; `lumenc.exe` пересобран.
+
+Проверка: новый тест `[2/2]`, вся папка `94_pointer_repr` `[10/10]`,
+`95_feature_showcase` `[38/38]`, полный suite `--verbose -j 16`
+→ **438 проверок, 438 PASS, 0 FAIL, 0 SKIP**. commit/push не выполнялись.
+
+### [x] `create_new(Test)` / `create_new(Test{...})`: -build печатал null и падал (2026-11-30)
+
+Добавлен тест `semantic_tests/cases/95_feature_showcase/21_callable_overload_dispatch.lm`
+(`@run: both`) с кодом пользователя: две перегрузки `create_new` —
+`fn create_new(struct_: StructType)` и `fn create_new(obj_: CallableObject)`,
+где `let CallableObject = Func;`. Ожидание интерпретатора: `Ivan1`, `Ivan2`.
+
+Красный результат: `-r` PASS, `-build` FAIL:
+`exit code: expected 0, got 3221225477` (`0xC0000005`), stdout пуст.
+С небуферизованным stdout было видно `null` перед падением.
+
+Причины (две, независимые):
+
+1. `compiler/TypeAnalyzer.cpp` пропускал резолв прямых вызовов по имени,
+   потому что top-level функции уже зарегистрированы в глобальном скоупе
+   (`if (!lookup(cn->name))`). `resolved_calls` был пуст, и кодоген-fallback
+   (`exprTag`) давал `unknown` и для `Test`, и для `Test{name: ...}`; обе
+   перегрузки получали равный score, поэтому winner'ом становилась первая.
+   Добавлен `isGlobalOverloadName()`: перегруженные top-level функции
+   резолвятся, локальные callable-переменные с тем же именем — по-прежнему нет.
+   Дополнительно в `matchRank()` BASE-типы сравваются по имени: `StructType`
+   создаётся отдельными объектами с уникальными `id`, поэтому `operator==`
+   не находил точного совпадения и ошибочно отклонял нужную overload.
+2. В `compiler/runtime/lumen_rt.h::call()` не обрабатывался `T_STRUCTTYPE`.
+   Вызов `struct_("Ivan1")` через параметр типа `StructType` возвращал `null`.
+   Добавлен forward на `static_call()` и ветка `T_STRUCTTYPE -> __call__`,
+   соответствующая диспетчу интерпретатора в `DeepAnalizer.cpp`.
+
+`lumenc.exe` пересобран. Проверка: новый тест `[2/2]`, `95_feature_showcase`
+`[40/40]`, полный suite `--verbose -j 16` → **440 проверок, 440 PASS,
+0 FAIL, 0 SKIP**. commit/push не выполнялись.
 
 ### [ ] P2-18. Мусор и незакоммиченные изменения
 
@@ -683,6 +1121,825 @@ echo call(id[i64]);
 
 `compiler/core/Nodes/NodeForEach.cpp` и `keywords/of.md` уже в git (не untracked).
 
+### [x] P2-19. `Vector:[i64, 10]` для generic-структур
+
+Срез на 2026-11-30. Новый red-тест
+`semantic_tests/cases/96_generic_struct_marker/alias_type_values.lm` до фикса
+падал: `-r` давал `error[92] Undefined function 'Vector'`, а `-build` молча
+печатал `null`.
+
+Причина: маркер `:[...]` парсится в `NodeGenericFnValue`, и все три движка
+(resolve в `DeepAnalizer`, `TypeAnalyzer`, `CodeGenerator`) трактовали имя слева
+исключительно как generic-функцию. Для generic-структуры `Vector` зарегистрирован
+как тип, поэтому specialization function value не находилась.
+
+Исправление (аддитивно, без изменения function specialization):
+
+- `compiler/DeepAnalizer.cpp`: `NodeGenericFnValue` сначала проверяет
+  generic-структуру по имени и строит реифицированный Type через
+  `buildStructInstance()`; если структуры нет — старый путь функции;
+- `compiler/TypeAnalyzer.cpp`: `StructSym` хранит generic-параметры, для
+  `S:[...]` выводится `Type::StructType(...)`; арность/value-аргументы
+  диагностируются уже на static-проходе;
+- `compiler/CodeGenerator.cpp`: для struct-имени `S:[...]` эмитится
+  `rt::Box::struct_type("S[i64, 10]")` вместо `rt::Box::null()`; форма
+  `id:[i64]` по-прежнему даёт callable wrapper.
+
+Добавлены тесты `96_generic_struct_marker`: alias-значения с дефолтом
+`SIZE: i64 = -1`, regression generic-функции, отказ не-generic функции и
+проверка арности. Проверка: targeted `8/8`, `13_generics` `4/4`,
+`92_generic_colon_marker` `22/22`, `95_feature_showcase` `40/40`,
+unit-тесты `6/6`, полный suite `-j 16` → **448 проверок, 448 PASS,
+0 FAIL, 0 SKIP** в `-r` и `-build`. `git diff --check` — без ошибок.
+commit/push не выполнялись.
+
+### [x] P2-20. Запрет bare-формы generic-структуры в value-позиции
+
+Срез на 2026-11-30. Red-тест
+`semantic_tests/cases/96_generic_struct_marker/bare_form_rejected.lm` до фикса
+проходил и в `-r`, и в `-build`: `let bad = Vector[i64, 10];` молча создавал
+реифицированный тип, `error[192]` отсутствовал.
+
+Причина: `Vector[...]` парсится в `NodeArrayAccess`. В `DeepAnalizer` ветка
+`Type_ + isStruct` всё ещё вызывала `buildStructInstance()`, оставшись от
+старого синтаксиса; `TypeAnalyzer` такую форму не диагностировал, а `-build`
+мог выдать тихий `null`.
+
+Исправление:
+
+- `compiler/core/ErrorBase.cpp`: добавлен `GENERIC_STRUCT_MARKER_REQUIRED`
+  (`error[192]`), hint у `STRUCT_GENERIC_ARG_COUNT` (`error[106]`) переписан на
+  `Vec:[i64, 8]`;
+- `compiler/DeepAnalizer.cpp`: в `NodeArrayAccess` generic-структура без `:` в
+  value-позиции теперь даёт `error[192]`;
+- `compiler/runtime/Context.cpp`: добавлен `Context::TypeExprGuard` и флаг
+  `type_expr_eval`;
+- `compiler/runtime/Functions.cpp`, `compiler/DeepAnalizer.cpp`: guard
+  установлен на два path-а вычисления type-аннотаций (`evalTypeNode` fallback и
+  реификация return-типа при резолве вызова). Bare-форма в `-> Ok[T]` /
+  `-> Vec[i64]` сохраняется, структурные литералы `Ok[T]{...}` не затронуты;
+- `compiler/TypeAnalyzer.cpp`: статическая диагностика `error[192]` по
+  `struct_syms` для `S[...]`;
+- `LANG.md` §7.3: указано, что value-форма — только `Vec:[i64, 8]`, а bare
+  остаётся в type-аннотациях.
+
+В ходе проверки `95_feature_showcase` сначала упал на `-> Ok[T]`: не был
+покрыт прямой `ev(fn.return_type, ret_ctx)` при резолве static `__call__`.
+После добавления guard-а на этом вызове регрессия ушла.
+
+Проверка: targeted `96_generic_struct_marker` `10/10`, `13_generics` `4/4`,
+`92_generic_colon_marker` `22/22`, `95_feature_showcase` `40/40`, unit-тесты
+`6/6`, полный suite `-j 16` → **450 проверок, 450 PASS, 0 FAIL, 0 SKIP**
+в `-r` и `-build`, счётчик `[450/450]` сохранён. `lumenc.exe` пересобран,
+`git diff --check` — без ошибок. commit/push не выполнялись.
+
+### [x] P2-21. Полный запрет bare-generic синтаксиса: только `Name:[...]`
+
+Срез на 2026-11-30. Требование: `Array[...]` / `Tuple[...]` / `Ok[...]` и др.
+больше не являются generic-синтаксисом ни в аннотациях, ни в литералах; bare
+`[...]` — всегда индексация. Рабочий синтаксис — `Array:[i64, 3]`,
+`Tuple:[i64, str]`, `Ok:[i64]{...}`, `Vector:[i64, 10]`.
+
+Красные тесты до фикса:
+
+- `semantic_tests/cases/97_generic_colon_types/` (6 кейсов × 2 движка):
+  `0/12`, все новые кейсы падали;
+- `semantic_tests/cases/98_generic_literal_marker/` (2 кейса × 2 движка):
+  `2/4` — bare `Box[i64]{...}` молча принимался;
+
+Причины:
+
+- `ASTGenerator::parsePrimaryExpression()` для KEYWORD `Array` / `Tuple`
+  возвращал `NodeVariable`, поэтому `:[...]` не поглощался, а следующий `[`
+  разбирался как индексация;
+- `Context::TypeExprGuard` / `type_expr_eval` скрывали bare-индексацию при
+  вычислении type-аннотаций; после удаления guard-а проверка должна работать
+  через обычный `typeFromTypeExpr()` / `NodeArrayAccess`;
+- `NodeGenericFnValue` для `Box:[i64]{...}` не передавал аргументы в
+  `parseStructLiteralBody()`, а `TypeAnalyzer::NodeStructLiteral` не строил
+  реифицированный `Type::StructType` из `sl->generics`;
+- `TypeAnalyzer` читал размер/элемент кортежа из `container_2`, тогда как
+  `Type::TupleType` хранит типы в `container_1`;
+- `TypeAnalyzer::NodeArrayAccess` считал, что имя generic-структуры — это
+  `Type`, тогда как структуры объявлены как `StructType`; из-за этого `-build`
+  не ставил `error[192]` для `Vector[i64, 10]`;
+- bare `Name[T]{...}` для generic-структур по-прежнему принимался как
+  `NodeStructLiteral` с generics без маркера `:`;
+
+Исправление:
+
+- `compiler/ASTGenerator.cpp`: `parseArrayType(true)` / `parseTupleType(true)`
+  поглощают `:[...]`; `Array`/`Tuple` без маркера — `NodeVariable` +
+  `NodeArrayAccess`; `parsePostfixExpression()` передаёт `:[...]` в литерал
+  структуры;
+- `compiler/core/Nodes/NodeStructLiteral.cpp`: добавлены `colon_marked` и
+  `marker_token`;
+- `compiler/DeepAnalizer.cpp`, `compiler/TypeAnalyzer.cpp`: bare generic в
+  аннотации, value-позиции и литерале даёт `error[192]`; реификация generic-
+  структуры вынесена в `genericStructType()`; исправлены контейнеры кортежа;
+- `compiler/runtime/Context.cpp`, `compiler/runtime/Functions.cpp`: удалены
+  `TypeExprGuard` / `type_expr_eval`;
+- `compiler/core/ErrorBase.cpp`: текст `error[192]` обобщён на `Generic type`;
+- `compiler/CodeGenerator.cpp`: поддержка `NodeGenericFnValue` и
+  реифицированных имён structural type;
+- мигрированы все старые использования в `semantic_tests/cases` (39 файлов,
+  58 замен) и примеры в `LANG.md`; ожидаемые строки вывода (`// | Array[...]`)
+  оставлены — это форма печати типа, а не исходный синтаксис.
+
+Проверка: targeted `97` `12/12`, `98` `4/4`, `96` `10/10`, `13_generics`
+`4/4`, `92_generic_colon_marker` `22/22`, `95_feature_showcase` `40/40`,
+unit-тесты `6/6`; полный suite `-j 16` → **466 проверок, 466 PASS,
+0 FAIL, 0 SKIP** в `-r` и `-build`, счётчик `[n/m]` сохранён. `lumenc.exe`
+пересобран, `git diff --check` — без ошибок. commit/push не выполнялись.
+
+### [x] P2-22. Псевдоним generic-типа как конструктор structs в `-build`
+
+Срез на 2026-11-30. Пользовательский пример:
+
+```lumen
+struct[T, SIZE: i64 = -1] Vector {
+    strict let _array: Array:[T, SIZE];
+}
+let VectorI = Vector:[i64, 3];
+let v1 = VectorI{_array:{1, 2, 4}};
+```
+
+Красный тест `semantic_tests/cases/99_type_alias_struct_literal/alias_literal.lm`
+до фикса: `-r` PASS, `-build` FAIL — вместо `Vector[i64, 3]` в `typeof(v1)`
+печаталось `VectorI` (итог `1/2`).
+
+Причина: в `CodeGenerator` для `NodeStructLiteral` имя бралось из `type_expr`
+(переменная `VectorI`), а каноническое имя `Vector[i64, 3]`, выработанное при
+эмиссии `Vector:[i64, 3]`, нигде не сохранялось. В `-r` тот же путь уже
+разворачивался через `DeepAnalizer::evalTypeExpr()`.
+
+Исправление:
+
+- `compiler/CodeGenerator.cpp`: добавлена карта `typeAliasStructNames`;
+  `rememberTypeAlias()` запоминает каноническое имя для `let V = S:[...]`;
+  `resolveStructTypeAlias()` применяется и при эмиссии `rt::Box::strct(...)`,
+  и при заполнении `varTypeNames` для `let v = V{...}`.
+
+Вне скоупа (зафиксировано отдельно): прямой литерал `Vector:[i64, 3]{...}` и
+отсутствие `strict`-проверки длины массива в `-build`.
+
+Проверка: targeted `99` `2/2`, `96` `10/10`, `97` `12/12`, `98` `4/4`,
+`13_generics` `4/4`, `92_generic_colon_marker` `22/22`,
+`95_feature_showcase` `40/40`, unit-тесты `6/6`; полный suite `-j 16` →
+**468 проверок, 468 PASS, 0 FAIL, 0 SKIP** в `-r` и `-build`, счётчик
+`[n/m]` сохранён. `lumenc.exe` пересобран, commit/push не выполнялись.
+
+### [x] P2-23. Ложное `error[106]` в LSP для псевдонима generic-struct
+
+Срез на 2026-11-30. Пользовательский пример из P2-22 в `-r`/`-build` работает,
+но LSP подчёркивал `VectorI` в `VectorI{_array:{1, 2, 4}}` и выдавал:
+
+```text
+error[106]: Struct 'Vector' expects 2 generic argument(s), found 0
+```
+
+Красный тест: добавлен `semantic_tests/test_lsp_generic_alias.py`, который
+отправляет пример в `lumen-lsp.exe` через JSON-RPC `textDocument/didOpen` и
+ожидает пустой `textDocument/publishDiagnostics`. До фикса тест FAIL:
+`diagnostics == [{'code': 106, ...}]`; при `deepAnalysis.enable=false` ошибок
+не было, то есть дефект был именно в связке static-анализаторов.
+
+Причина: LSP запускает `DeepAnalyzer(symbols_only=true)`, затем `TypeAnalyzer`.
+`DeepAnalyzer` разворачивает `let VectorI = Vector:[i64, 3]` и записывает в
+`NodeStructLiteral::struct_name` имя `Vector`, но `sl->generics` у литерала
+`VectorI{...}` остаётся пустым. `TypeAnalyzer` видел `struct_name == "Vector"`
+и вызывал `genericStructType("Vector", {})`, откуда и бралась арность `0`.
+
+Исправление:
+
+- `compiler/TypeAnalyzer.cpp`: в `NodeStructLiteral`, если `sl->generics` пуст,
+  но есть `sl->type_expr`, берём уже реифицированный `Type` из
+  `infer(sl->type_expr)` и используем его, когда имя совпадает с `struct_name`.
+  Прямой литерал `S:[...]{...}` и bare-форма `S[...]{...}` идут по прежним
+  путям и не затронуты.
+
+Проверка: новый LSP-тест `1/1 OK`; unit-тесты
+`test_pointer_repr`, `test_runner_progress`, `test_cpp_readability`,
+`test_lsp_generic_alias` — `7/7 OK`; targeted `96` `10/10`, `97` `12/12`,
+`98` `4/4`, `99` `2/2`, `13_generics` `4/4`; полный suite `-j 16` →
+**468 проверок, 468 PASS, 0 FAIL, 0 SKIP** в `-r` и `-build`, счётчик
+`[468/468]` сохранён. `lumenc.exe` и `lumen-lsp.exe` пересобраны,
+`git diff --check` — без ошибок. commit/push не выполнялись.
+
+### [x] P2-24. Статический `__call__` не находился через generic-псевдоним в `-build`
+
+Срез на 2026-11-30. Пользовательский пример с `Ok`, `VecI` и `res?.x`:
+
+- `-r`: `2 / 1`;
+- нативный `-build`: `null / null`.
+
+Красные тесты добавлены в
+`semantic_tests/cases/100_generic_alias_static_call/`:
+
+- `alias_ctor.lm`: `let VecI = Vec:[i64]; let v = VecI(20, 20);` →
+  ожидается `20 / 20`;
+- `ok_chain.lm`: полный пример пользователя → ожидается `2 / 1`.
+
+До фикса: `-r` PASS, `-build` FAIL в обоих кейсах (`2 passed, 2 failed`;
+реальный вывод `null / null`).
+
+Причина: `let VecI = Vec:[i64]` эмитится как
+`rt::Box::struct_type("Vec[i64]")`, а статический `Vec::__call__` регистрируется
+в `g_static_methods` под базовым ключом `"Vec"`. `rt::static_call()` искал
+перегрузку только по точному имени `"Vec[i64]:: __call__"`, не находил её и
+возвращал `Box::null()`. Поэтому `v1`/`v2` становились `null`, деление давало
+`null`, `Ok(v)` оборачивало `null`, а `?.` честно печатал `null`. В
+интерпретаторе псевдоним разворачивался в `Vec`, поэтому результат был верным.
+
+Исправление:
+
+- `compiler/runtime/lumen_rt.h`: добавлен `base_type_name()` — часть имени до
+  первого `[` (`Vec[i64]` → `Vec`, `Ok[?Vec[i64]]` → `Ok`);
+- `static_call()` теперь проверяет как точное имя типа, так и базовое имя:
+  сначала для назначенного статического callable, затем для таблицы
+  зарегистрированных статических методов. Аргументы и сам `owner` при этом не
+  подменяются — меняется только ключ поиска перегрузки.
+
+Имя реифицированного типа не изменилось, поэтому P2-19/P2-20/P2-22 затронуты
+не были.
+
+Проверка: новый suite `100` `4/4`; targeted `96` `10/10`, `97` `12/12`,
+`98` `4/4`, `99` `2/2`, `13_generics` `4/4`, `92_generic_colon_marker` `22/22`,
+`95_feature_showcase` `40/40`; unit-тесты `7/7 OK`; полный suite `-j 16` →
+**472 проверки, 472 PASS, 0 FAIL, 0 SKIP** в `-r` и `-build`, счётчик
+`[472/472]` сохранён. `lumenc.exe` и `lumen-lsp.exe` пересобраны,
+`git diff --check` — без ошибок. commit/push не выполнялись.
+
+### [x] P2-25. Struct-generic `T` не виден в return type static-метода generic-структуры
+
+Срез на 2026-11-30. Пользовательский пример:
+
+```lumen
+struct[T] Vec {
+    strict let x: T;
+    strict let y: T;
+    static fn __call__(x: T, y: T) -> Vec:[T] : { ret Vec:[T]{x, y}; }
+}
+let VecI = Vec:[i64];
+let v = VecI(20, 20);
+eval echo v.x;
+```
+
+- `-r` / `-deep` / LSP: `error[73] Undefined variable 'T'` на `Vec:[T]`,
+  каскад `error[76]` по полям/вызову;
+- `-build`: компилировался и печатал `20`.
+
+Красные тесты добавлены в
+`semantic_tests/cases/101_struct_generic_static_return/`:
+
+- `static_call.lm`: `static fn __call__ -> Vec:[T]` через псевдоним `VecI`;
+- `static_scope_call.lm`: `Vec:[i64]::make(...) -> Vec:[T]`;
+- `static_plain_t.lm`: static-методы возвращают `T` и `?T`.
+
+До фикса: `-r` FAIL во всех трёх кейсах, `-build` PASS (`3 passed, 3 failed`).
+
+Причина: `DeepAnalizer` при декларации методов структуры реифицировал сигнатуры
+в `sym_fctx`, где были generic-имена метода, но **не** generic-имена самой
+структуры (`T` из `struct[T]`). Дополнительно `executeFunctionCall` привязывал
+struct-genericы только для instance-методов (`struct_method_call`) через
+`recv_value.T`; для static-вызовов `VecI(...)`, `Vec:[i64]::make(...)`,
+`Type.__call__` инстанс-типа в контексте резолва/return-type/body не было, поэтому
+`NodeGenericFnValue`/`declTypeNode` не находили `T`.
+
+Исправление:
+
+- `compiler/DeepAnalizer.cpp`, collectMethods: в `sym_fctx` добавляются generic-
+  имена структуры (`sym.generics`) как symbolic type/value bindings; после
+  реификации return type делается `validateReturnTypeNames(..., sym_fctx)`.
+- `executeFunctionCall`: введён `method_inst_type` (reified struct instance type)
+  для static struct method calls. Он заполняется для member-call по инстансу,
+  `Type(...)`/`Type.__call__`, и scope-resolution `Vec:[i64]::make`. Этот тип
+  используется для generic-defaults метода, resolve caller, reify return type и
+  call-context тела.
+- После ре-реификации return type метода в call-site `fn.reified_ret` обновляется,
+  если был `Any`, чтобы последующие проверки ret-типа видели конкретный `Vec[i64]`.
+
+Проверка: новый suite `101` `6/6`; targeted `96` `10/10`, `97` `12/12`,
+`98` `4/4`, `99` `2/2`, `100` `4/4`, `13_generics` `4/4`,
+`92_generic_colon_marker` `22/22`, `95_feature_showcase` `40/40`; unit-тесты
+`7/7 OK`; полный suite `-j 16` → **478 проверок, 478 PASS, 0 FAIL, 0 SKIP** в
+`-r` и `-build`, счётчик `[478/478]` сохранён. `lumenc.exe` и
+`lumen-lsp.new.exe`/`lumen-lsp.exe` пересобраны, `git diff --check` — без ошибок.
+commit/push не выполнялись.
+
+### [x] P2-26. Generic-имена функции не видны в составном return type (`Ok:[?A | B]`)
+
+Срез на 2026-11-30. Пользовательский пример:
+
+```lumen
+fn div[A, B](a: A, b: B) -> Ok:[?A | B] : { ... }
+```
+
+- `-r` / `-deep`: `error[73] Undefined variable 'A'/'B'` на return type,
+  побочный `error[159]` на `?A`;
+- `-build`: ошибку не репортил в мини-кейсе, но поведение было несогласованным.
+
+Красные тесты добавлены в
+`semantic_tests/cases/102_generic_fn_union_return/`:
+
+- `ok_union_generic.lm`: `fn div[A,B](...) -> Ok:[?A | B]`, возвращает `Ok(a)`,
+  проверяет `r.res` и аннотированный `Ok:[?i64 | str]`.
+- `array_union_generic.lm` (переформулирован после уточнения): generic-функция
+  возвращает `T | U`, результат используется как `i64 | str`.
+
+До фикса: `-r` FAIL (`2 passed, 2 failed`), `-build` PASS.
+
+Причина: `DeepAnalizer` при декларации обычной функции реифицировал сигнатуру в
+`func.context`, где generic-имена `A/B/T` не были привязаны. В методах структур
+аналогичная проблема уже решалась через `sym_fctx`; для top-level/local функций
+символического generic-контекста не было. Дополнительно `evalTypeNode` в
+`runtime/Functions.cpp` не умел реифицировать `NodeGenericFnValue` в type-позиции
+с видимостью generic bindings (`Ok:[?A|B]`).
+
+Исправление:
+
+- `compiler/DeepAnalizer.cpp`, `NodeFunctionDeclaration`: перед реификацией
+  сигнатуры создаётся `sym_fctx`, в него привязываются generic-имена функции как
+  symbolic `Type(BASE, name)`; params/ret/constraints и `validateReturnTypeNames`
+  выполняются в `sym_fctx`.
+- `compiler/runtime/Functions.cpp`, `evalTypeNode`: добавлена ветка
+  `NodeGenericFnValue` для type-позиции. Она оценивает маркер в контексте, где
+  видны `b`/`gvals` и symbolic generic-имена функции, поэтому `Ok:[?A|B]`
+  реифицируется корректно.
+
+Проверка: новый suite `102` `4/4`; targeted `101` `6/6`, `100` `4/4`,
+`13_generics` `4/4`, `92_generic_colon_marker` `22/22`; unit-тесты `7/7 OK`;
+полный suite `-j 16` → **482 проверки, 482 PASS, 0 FAIL, 0 SKIP** в `-r` и
+`-build`, счётчик `[482/482]` сохранён. `lumenc.exe` и `lumen-lsp.exe`
+пересобраны, `git diff --check` — без ошибок (только LF→CRLF warnings).
+commit/push не выполнялись.
+
+### [x] P2-27. `-r` не репортит error[192] для bare generic в return type, тогда как `-deep`/`-build` репортят
+
+Срез на 2026-12-01. Пользовательский пример:
+
+```lumen
+struct[T] Box { strict let v: T; }
+fn bad[T](x: T) -> Box[T] : { ret Box:[T]{v:x}; }
+```
+
+- `-r`: **нет диагностики** для `Box[T]` в return type — ошибка проглатывается;
+- `-deep` / `-build`: `error[192] Generic type 'Box' must be instantiated with ':' — write 'Box:[...]'`.
+
+Красные тесты добавлены в
+`semantic_tests/cases/109_generic_diagnostics/bare_generic_return_type.lm`
+(`@run: -r`, `@error: 192`).
+
+До фикса: `-r` FAIL (missing error[192]), `-deep`/`-build` PASS.
+
+Причина: `DeepAnalizer::validateReturnTypeNames` не обрабатывала
+`NodeArrayAccess` — при реификации сигнатуры функции bare `Box[T]` в return
+типе проходил без проверки. `TypeAnalyzer::typeFromTypeExpr` эту проверку
+делал (строки 326-338), поэтому `-deep`/`-build` ловили ошибку, а `-r` — нет.
+
+Исправление:
+
+- `compiler/DeepAnalizer.cpp`, `validateReturnTypeNames`: добавлена ветка
+  `NodeArrayAccess` — при базовом узле `NodeVariable` с именем generic-структуры
+  (или `Array`/`Tuple`) emitting `DEEP_ERRORS::GENERIC_STRUCT_MARKER_REQUIRED`
+  (error[192]). Зеркалит проверку в `TypeAnalyzer::typeFromTypeExpr`.
+
+Проверка: новый suite `109` `3/3`; targeted `101` `6/6`, `102` `4/4`,
+`103` `8/8`, `104` `8/8`, `105` `8/8`, `100` `4/4`, `13_generics` `4/4`,
+`92_generic_colon_marker` `22/22`; unit-тесты `7/7 OK`; полный suite
+`-j 16` → **509 проверок, 509 PASS, 0 FAIL, 0 SKIP** в `-r` и `-build`,
+счётчик `[509/509]` сохранён. `lumenc.exe` пересобран, `git diff --check`
+— без ошибок (только LF→CRLF warnings). commit/push не выполнялись.
+
+### [x] P2-28. Адресуемая индексация: `&arr[i]`, `&self.field[i]`, `ref let r = arr[i]`, `*ptr`
+
+Срез на 2026-12-01. Новая возможность: взять адрес элемента массива/кортежа,
+включая элемент поля структуры (`self._box[0]`), создать ref-псевдоним к
+элементу, разыменовать указатель на элемент.
+
+До фикса:
+- `&arr[i]` — `error[85] Cannot take the address ... not an lvalue` даже когда
+  `arr` — переменная (адресуемый l-value);
+- `&self.field[i]` — та же ошибка, так как база индексации — `NodeMemberAccess`,
+  а не `NodeVariable`;
+- `ref let r = arr[i]` — работала только для чтения, запись через `r` не
+  распространялась обратно в массив (в некоторых конфигурациях);
+- `ref let r = tmp_arr()[0]` / `&tmp_arr()[0]` — не диагностировались как
+  обращение к временному объекту.
+
+Красные тесты добавлены в `semantic_tests/cases/111_addressable_index/`:
+- `ref_let_array_element.lm` — `ref let r = a[1]; r = 42; echo a[1]` → запись через ref alias распространяется;
+- `ptr_array_element.lm` — `let p = &a[0]; *p; *p = 99; echo a[0]` → указатель на элемент, чтение и запись;
+- `ptr_const_error.lm` — `const let a; &a[0]` даёт `*const T`, запись через такой указатель — ошибка;
+- `ref_let_temp_error.lm` — `ref let r = tmp_arr()[0]` → `error[186]`;
+- `addr_temp_error.lm` — `&tmp_arr()[0]` → `error[85]`.
+
+Причина: `NodeUnaryAddressOf` в `DeepAnalizer` не обрабатывал `NodeArrayAccess`
+— падение в `ADDRESS_OF_INVALID` (error[85]). Для записи через `*ptr` на элемент
+массива не было слотов в трёх проходах присваивания (dry check, commit phase,
+NodeBinaryAssignment LHS). Критичный баг: слот хранил `ContextObject* root` и
+читал `root->value`, что для `ref self` параметра давало копию значения, а не
+живой оригинал — мутации через `*ptr` не достигали владельца.
+
+Исправление:
+- `compiler/DeepAnalizer.cpp`: структура `ArrayElemSlot` хранит
+  `uint64_t owner_addr` (кучевой адрес владельца — `ContextObject.addr`),
+  `std::vector<String> field_path` (путь по полям до массива), `size_t index`;
+- `NodeUnaryAddressOf`: новая ветка для `NodeArrayAccess` — ходит по цепочке
+  `NodeMemberAccess` до корневой `NodeVariable`, берёт `root->addr` как
+  `owner_addr`, регистрирует слот, возвращает `new_pointer(elem_type, slot)`;
+- `NodeUnaryDereference` (чтение): проверка `array_elem_slots` перед кучей —
+  читает элемент из `RuntimeArray` живого владельца (`heap.get(owner_addr)`);
+- `NodeUnaryDereference` (запись, два прохода): проверка `array_elem_slots` —
+  пишет элемент через `RuntimeArray::mut()` с copy-on-write, навигация по
+  полям через `Value*` (без копирования, чтобы не триггерить COW);
+- `NodeBinaryAssignment` LHS `NodeUnaryDereference`: та же проверка
+  `array_elem_slots` для записи через `*ptr = v`.
+
+Проверка: новый suite `111` `7/7` (14 проверок с `-r` и `-build`);
+targeted `109` `3/3`, `101` `6/6`, `102` `4/4`, `103` `8/8`, `104` `8/8`,
+`105` `8/8`, `100` `4/4`, `13_generics` `4/4`, `92_generic_colon_marker`
+`22/22`; unit-тесты `7/7 OK`; полный suite `-j 16` → **516 проверок,
+516 PASS, 0 FAIL, 0 SKIP** в `-r` и `-build`, счётчик `[516/516]` сохранён.
+`lumenc.exe` пересобран, `git diff --check` — без ошибок (только LF→CRLF
+warnings). commit/push не выполнялись.
+
+### [x] P2-29. `typeof` generic-структуры в `-build`: `Pair[str, bool]` вместо `Pair[any, any]`
+
+Срез на 2026-12-02. Пользовательский repro:
+
+```lumen
+#include "std/Pair.lm"
+
+let p = Pair("Ivan", true);
+eval echo typeof(p);
+```
+
+- `-r` печатал `Pair[str, bool]`;
+- `-build` падал при запуске (exit `3221225477`) с пустым stdout, а на более
+  простых инстансах печатал `Pair[any, any]`.
+
+Красные тесты добавлены в `semantic_tests/cases/112_generic_struct_typeof/`:
+- `std_pair_typeof.lm` — точный пользовательский случай с `std/Pair.lm`;
+- `local_generic_typeof.lm` — две локальные инстанциации generic-структуры
+  с разными аргументами.
+
+Оба теста помечены `// @run: both`. До фикса `--filter 112 --mode both`:
+2 PASS (`-r`), 2 FAIL (`-build`, пустой stdout / падение).
+
+Причины:
+- `TypeAnalyzer` не сохранял symbolic generic-имена при реификации сигнатур:
+  `typeFromTypeExpr` сворачивал `T`/`A`/`B` в `any`, поэтому возвращаемый тип
+  `Pair:[A, B]` терял фактические аргументы;
+- generic-параметры структуры не прокидывались в `fillSummary` и тела методов,
+  из-за чего `static fn __call__[A, B](...) -> Pair:[A, B]` резолвился как
+  `Pair[any, any]`;
+- у `NodeGenericFnValue` не было ветки реификации `S:[T]` в позиции
+  возвращаемого типа/значения;
+- `NodeFunctionCall` связывал generic-параметры только по аргументам и только
+  при `!argv.empty()`: zero-arg вызов `Ok:[i64]()` оставлял `T` несвязанным;
+- `fold_struct_typeof` начал сворачивать и значения-типы (`let V = S:[i64, 10]`),
+  из-за чего `typeof(V)` переставал быть `StructType`;
+- symbolic-типы с одинаковым именем создавались как разные `Type` с разными
+  `id`, а `Type::operator==` для `BASE` сравнивает `id` — возврат `T` не
+  совпадал с аргументом `T` в проверке `ret`.
+
+Исправление:
+- `compiler/TypeAnalyzer.cpp`:
+  - `typeFromTypeExpr(Node*, const std::set<String>* symbolic)` сохраняет
+    generic-имена как symbolic BASE-типы;
+  - `symbolicBaseType` кэширует такие типы по имени — одинаковые `T` теперь
+    имеют одинаковый `id`;
+  - `genericStructType(..., symbolic)` реифицирует `Name:[...]` с учётом
+    symbolic-аргументов; `fillSummary(..., enclosing_generics)` прокидывает
+    generic-имена структуры в сигнатуры методов;
+  - добавлены ветки `NodeGenericFnValue`, резолв `static __call__` для
+    `S:[T](...)`, подстановка `substituteGenerics` в возвращаемый тип;
+  - `cur_ret` для функций и методов структур вычисляется с учётом
+    `cur_generics` (generic-имена функции + объемлющей структуры);
+  - `NodeFunctionCall` сначала связывает явные generic-аргументы вызова
+    (`f:[T](...)`, `Ok:[i64]()`), затем — оставшиеся по именам generic-параметров
+    в типах аргументов; работает и при нуле аргументов;
+  - `StaticValue::is_type_value` отличает значение-тип (`Vector:[i64, 10]`) от
+    инстанса: `typeof` инстанса сворачивается в реифицированный тип, а
+    `typeof(VectorI)` остаётся `StructType`.
+- Регрессии, найденные полным прогоном и исправленные в этом же срезе:
+  `104/ret_nested_generic_struct.lm` (`Ok:[Box:[T]]`), `91` и `95`
+  (`Ok:[i64]()`), `96/alias_type_values.lm` (`typeof(VectorI)`).
+
+Проверка: `112` `4/4`, `101` `6/6`, `102` `4/4`, `104` `8/8`, `91_feature`
+`22/22`, `95_feature` `40/40`, `96_generic` `10/10`; unit-тесты `7/7 OK`;
+полный suite `-j 16` → **520 проверок, 520 PASS, 0 FAIL, 0 SKIP** в `-r` и
+`-build`, счётчик `[520/520]` сохранён. Ручной repro с `std/Pair.lm`:
+`-r` и `-build` оба печатают `Pair[str, bool]`. `lumenc.exe` пересобран.
+`git diff --check` по изменённым файлам чист; единственные замечания —
+trailing whitespace в `std/Pair.lm` (пользовательские изменения, не трогали).
+commit/push не выполнялись, `--clean-cpp` не запускался.
+
+### [x] P2-30. `Tuple:[A, B]{...}` и немедленная проверка записи через указатель на элемент кортежа
+
+Срез на 2026-12-06. Пользовательский repro: generic-структура `Pair:[A, B]`
+с полем `_box: Tuple:[A, B]`, метод `ptr_to` возвращает `&self._box[index]`,
+и запись `*a = 10` при `Pair:[str, bool]` должна падать **на самом
+присваивании**, а не позже в `ret self._box[0]`.
+
+Добавлены red-тесты `semantic_tests/cases/113_tuple_typed_ctor/` (все
+`// @run: both`):
+
+- `tuple_typed_ctor_basic.lm` — `Tuple:[str, bool]{"Ivan", true}`, доступ по
+  индексам;
+- `tuple_typed_ctor_bad_element.lm` — несовместимый элемент конструктора;
+- `tuple_typed_ptr_write_error.lm` — `let a = &p[0]; *a = 10` для
+  `Tuple:[str, bool]` → `Type mismatch` сразу;
+- `tuple_typed_ptr_write_ok.lm` — `*a = "Petr"` для того же слота;
+- `generic_pair_ptr_write_error.lm` — тот же сценарий через generic-метод
+  `ptr_to` с динамическим индексом.
+
+До фикса: `-r` не репортил `*a = 10` для generic-случая (значение
+заменялось на `i64`, ошибка всплывала как `error[98]` на `ret self._box[0]`),
+`-build` не репортил ни generic-случай, ни union-указатель. `tuple_typed_ctor`
+не существовал как выражение: `Tuple:[...]` без тела оставался type-значением.
+
+Причины:
+- `DeepAnalizer` при записи в слот `&self.field[i]` брал **объявленный**
+  тип поля (`Tuple:[A, B]`, symbolic `A`/`B`) вместо фактического типа
+  значения в куче, поэтому `wt` оставался generic и проверка
+  `wt << r.T` не срабатывала;
+- `TypeAnalyzer` в `-build` не резолвил статический вызов generic-структуры
+  `Pair:[str, bool]::make(...)` (возврат оставался `any`), не разбирал
+  `*T` в type-выражении и не проверял `*a = v`, когда `a` имеет тип
+  union указателей (`*A | *B`): ветка присваивания смотрела только
+  `isPointer()`;
+- runtime-тип `&tuple[dynamic_index]` — `*(A|B)`, а объявленный return —
+  `*A | *B`; без правила совместимости `ptr_to` не проходил проверку ret.
+
+Исправление:
+- `compiler/core/Nodes/NodeTupleType.cpp` + `compiler/ASTGenerator.cpp`:
+  `NodeTupleType` получил поля тела конструктора (`items/has_body/
+  open_token/close_token`), `parseTupleType` разбирает `Tuple:[...]{...}`.
+- `compiler/TypeAnalyzer.cpp`: `Tuple:[...]{...}` выводит tuple-значение с
+  поэлементной проверкой; `typeFromTypeExpr` понимает `*T`; статический
+  вызов `Struct:[...]::method(...)` резолвится по `struct_syms` с привязкой
+  generic-аргументов; при `*a = v` для union указателей цель записи —
+  union разыменованных типов; сохранены guards `mentionsGeneric`, чтобы
+  symbolic `A`/`B` внутри generic-тела не давали ложных ошибок.
+- `compiler/DeepAnalizer.cpp`: при записи в tuple/array слот путь по полям
+  берёт фактический `Value::T` (`arr_val->T` / `tv->T`), а не symbolic
+  объявление; добавлены/уточнены проверки deref-присваивания в
+  `NodeBinaryAssignment` и `writePathValue`; commit-путь использует
+  `RuntimeStruct::mut()` для получения неконстантного `Value*`.
+- `compiler/core/TypeSystem.cpp`: добавлено правило совместимости
+  `*(A|B)` → `(*A|*B)` для возврата `&tuple[dynamic_index]`.
+- `compiler/CodeGenerator.cpp`: типизированный tuple-конструктор
+  эмитится и в `-build`.
+
+Проверка: `113_tuple_typed_ctor` — `10/10` в `-r` и `-build`; targeted
+`111_addressable_index` `7/7`, `21_pointers` `2/2`, `94_pointer_repr`
+`10/10`, `95_feature_showcase` `40/40`, `96_generic_struct_marker` `10/10`,
+`104_generic_fn_composed_types` `8/8`, `112_generic_struct_typeof` `4/4`;
+unit-тесты `7/7 OK`; полный suite `-j 16` → **530 проверок, 530 PASS,
+0 FAIL, 0 SKIP** в `-r` и `-build`, счётчик `[n/m]` сохранён.
+`lumenc.exe` пересобран. `std/Pair.lm` не изменялся; commit/push не
+выполнялись, `--clean-cpp` не запускался. Вне скоупа остаются прямой
+литерал `Vector:[i64, 10]{...}`, `strict`-проверка длины массива в
+`-build` и borrow-checker/lifetime-энфорсмент.
+
+### [x] P2-31. LSP: ложный `error[164]` при разыменовании указателя из неполной кучи (`symbols_only`)
+
+Симптом: в `main.lm` LSP показывал
+
+```text
+code=164  main.lm:17  Cannot dereference a null pointer
+```
+
+на `echo *(p+1);`, хотя `lumenc.exe -r -f main.lm` и `-build` выполнялись
+без ошибок и печатали `0x1`, `0x2`, `0`, `0`.
+
+Причина:
+- LSP включает `da.symbols_only = true` (`lumen-lsp.cpp`), чтобы не
+  прокручивать тела циклов вне `eval`; такие циклы помечаются пропущенными
+  в `DeepAnalizer`.
+- `let p = alloc(4)` — верхний уровень, поэтому цикл внутри `alloc`
+  пропускался и ячейки `0x2..` в виртуальной куче не создавались; сам
+  `eval { ... }` исполнялся.
+- Проверки `addr == 0 || !heap.contains(addr)` (15 мест) трактовали любой
+  ненулевой адрес, отсутствующий в частичной куче, как `null`, и давали
+  ложный `error[164]`.
+
+Исправление (`compiler/DeepAnalizer.cpp`):
+- добавлен флаг `partial_execution`, который ставится при пропуске цикла в
+  режиме `symbols_only`;
+- добавлен классификатор `classifyAddress()`: `Null` (адрес `0`), `Known`
+  (есть в куче), `Unknown` (ненулевой адрес при неполном исполнении);
+- все 15 проверок `!heap.contains(...)` переведены на классификатор:
+  `Unknown` не даёт диагностику, чтение отдаёт `null`, запись — no-op,
+  `heap.get()` для отсутствующего адреса не вызывается; `Null` и `Known`
+  работают как раньше. Вне `symbols_only` и при полном heap поведение
+  идентично прежнему.
+
+Тесты:
+- новый `semantic_tests/test_lsp_partial_heap_deref.py`:
+  - указатель из цикла + `*p`/`*(p+1)` в `eval` → диагностик нет;
+  - настоящий `*i64 = null` → диагностика остаётся;
+  - `*(p+5)` без пропущенных циклов → `error[164]` остаётся.
+
+Проверка: LSP-проба `main.lm` больше не публикует диагностик; unit-тесты
+`10/10 OK`; полный suite `-j 16` → **530 проверок, 530 PASS, 0 FAIL,
+0 SKIP** в `-r` и `-build`, счётчик `[n/m]` сохранён. `lumenc.exe` и
+`lumen-lsp.exe` пересобраны. Commit/push не выполнялись, `--clean-cpp` не
+запускался; `std/` не изменялся.
+
+### [x] P2-32. `-p`: остановка конвейера после препроцессора
+
+`-p` (`SAVE_PREPROCESSED_FILE`) уже писал `pp.lm` через
+`stringFromTokens(result)`, но продолжал AST/semantic/deep-анализ и мог
+печатать их диагностики.
+
+Изменение (`lumenc.cpp`):
+- сразу после записи `pp.lm` при `-d` печатается сводка стадий Lexer и
+  Preprocessor, затем `error_container.viewError()` и `return 0`;
+- AST, семантический и глубокий анализ при `-p` не запускаются;
+- `-p` совместим с `-t`: оба дампа (`tokens.txt`, `tokens_p.txt`) пишутся
+  до выхода.
+
+Help (`compiler/utils/ArgParser.cpp`): `-p` теперь описан как
+`Emit preprocessed source to pp.lm and stop`.
+
+Проверка: `lumenc.exe -f outlib.lm -p -d` печатает только стадии Lexer и
+Preprocessor, создаёт `pp.lm` и завершается с кодом 0; обычный запуск
+(`-types -d`) по-прежнему проходит все стадии. `lumenc.exe` пересобран
+(clang++), commit/push не выполнялись.
+
+### [ ] P2-33. Native не воспроизводит runtime-диагностики типов и операторов
+
+Во всех примерах `-r` выдаёт `ExecutableError` и продолжает выполнение, native
+молча возвращает значение:
+
+| выражение | `-r` | native |
+|---|---|---|
+| `"n: " + 5`, `"x" + 42` | `error[72]` | `n: ` / `x` (число отброшено) |
+| `42 + "x"` | `error[72]` | `null` |
+| `true + 1`, `null + 1` | `error[72]` | `null` |
+| `sizeof(5)`, `sizeof(true)`, `sizeof(1.5)`, `sizeof(S{})` | `error[172]` | `null` |
+| `S{} == S{}` | `error[81]` | `false` |
+| `{1,2} == {1,2}`, `!{1,2} == !{1,2}` | `error[81]` | `false` |
+| `a["0"]` (массив) | `error[157]` | `null` |
+| `null as i64` | `error[165]` | `0` |
+
+Проверка `as` в native непоследовательна: `null as bool` даёт ошибку компиляции
+`error[165]`, а `null as i64` — нет. Нужно привести native к диагностикам `-r`
+(или явно задокументировать ослабление). **Требует исправления.**
+
+### [ ] P2-34. `assert` в native аварийно завершает процесс
+
+```lumen
+echo "before";
+assert 1 == 2, "boom";
+echo "after";
+```
+
+- `-r`: `error[127]` с пометкой `[warning]`, печатает `before`/`after`, код
+  возврата 0.
+- native: `before`, `assertion failed (boom)`, аварийное завершение
+  (`rc=-1073740791`).
+
+Нужно определить единую семантику: предупреждение с продолжением или abort с
+кодом возврата. **Требует исправления.**
+
+### [ ] P2-35. `char++`: native без `error[181]`, оба движка портят значение
+
+```lumen
+let c = 'a';
+c++;
+echo typeof(c);  // -r: Null        native: Null
+echo c;          // -r: null        native: null
+echo c as i64;   // -r: error[165]  native: 0
+```
+
+`-r` дополнительно выдаёт `error[181]` «Implicit arithmetic on 'char' is not
+allowed», native молчит. При этом оба движка обнуляют `c` в `Null` вместо
+сохранения `char`; документированное поведение — ошибка без изменения значения.
+**Требует исправления в обоих движках.**
+
+### [ ] P2-36. Вызов сохранённой лямбды: `-r` не поддерживает, native работает
+
+```lumen
+let d = lambda(v: i64) -> i64 : { v * 2 };
+echo typeof(d);  // -r: Null; native: (Function[](i64) -> i64)
+echo d(21);      // -r: error[95] Call attempted on a value of type 'Null'; native: 42
+```
+
+`keywords/lambda.md` прямо утверждает, что вызов сохранённой лямбды в рантайме
+не поддерживается. Нужно либо дореализовать `-r`, либо обновить документацию
+под native. **Требует исправления/решения.**
+
+### [x] P2-37. strict-ошибка поля generic-структуры указывает на объявление, а не на литерал
+
+```lumen
+fn get_struct(T) -> StructType : {
+    struct Test { strict let val: T; }
+    ret Test;
+}
+let test_f = get_struct(f64);
+let obj = test_f{val: 3};   // ошибка должна указывать сюда
+```
+
+`-r` относил `Type mismatch in 'strict' declaration` к токену `val` в объявлении
+поля (строка `strict let val: T`), хотя `T` там ещё не конкретизирован; native
+печатал runtime-ошибку вообще без позиции.
+
+Исправлено (2026-12-13). `DeepAnalizer::materializeStruct` использует токен
+инициализатора поля (`StructFieldInit::token`), если поле задано в литерале, и
+токен объявления только для дефолтов. `rt::strct_typed` принимает
+`file`/`line`/`col`; `CodeGenerator` передаёт позицию `{`-токена литерала
+(1-based строка), native-сообщение получает `(at file:line:col)`.
+
+Тесты: `122_generic_factory_struct/factory_strict_mismatch_site.lm` (позиция
+`:14:` и отсутствие вины объявления, `both`), `factory_strict_ok.lm`
+(strict-поля принимают точные типы, `both`). Проверено: набор 14/14, полный
+suite 616/616 (дважды подряд), LSP 12/12, probe сниппета: `-r` → `:14:18`,
+native → `:14:17`.
+
+### [x] P2-38. `-c`/`-build` не запускают кодогенерацию при value-зависимой ошибке анализа
+
+```lumen
+fn get_struct(T) -> StructType : {
+    struct Test { strict let val: T; }
+    ret Test;
+}
+let test_i = get_struct(i64);
+let test_f = get_struct(f64);
+let obj1 = test_i{val: 10};
+let obj2 = test_f{val: 3};   // strict-ошибка
+```
+
+Обычная сборка запускала только `TypeAnalyzer`, который видит у `test_f` лишь
+`StructType` и не разворачивает generic-фабрику. `strict`-несовпадение
+обнаруживалось только интерпретатором (`-r`/`-deep`) и в LSP, а `-c`/`-build`
+молча создавали `.cpp`/`.exe` с runtime-ошибкой.
+
+Исправлено (2026-12-13). После type-анализа, только для `-c`/`-build` и только
+при отсутствии hard-ошибок, `lumenc.cpp` строит одноразовый AST из уже
+препроцессированных токенов и прогоняет `ASTDeepAnalyzer` с
+`symbols_only = true` — тот же режим, что у LSP. Hard-диагностики прохода
+переносятся в общий `ErrorContainer`; предупреждения и `error[130]`
+(исчерпан бюджет `eval`) игнорируются. Существующий guard `hard_errors == 0`
+после этого не запускает кодогенерацию. Одноразовый AST не меняет узлы
+основного дерева, поэтому вывод `CodeGenerator` не изменился.
+
+Ограничение: `symbols_only` не исполняет тела циклов, поэтому проверка остаётся
+best-effort — ошибки, достижимые только внутри цикла, по-прежнему ловятся в
+рантайме. `-r`, `-deep`, `-noanalize`, предупреждения и exit-коды не менялись.
+
+Тесты: новый `semantic_tests/test_compile_abort_on_analysis_error.py` (сниппет
+выше: `-build`/`-c` печатают ошибку на строке литерала и не создают
+`.exe`/`.cpp`; валидный вариант собирается и печатает
+`10/i64/3.500000/f64`); `122_generic_factory_struct/factory_strict_mismatch_site.lm`
+и `factory_strict_mismatch_build.lm` теперь требуют отсутствия `runtime error:`
+и `Finished`; `121_null_deref_guard/read_typed_null.lm` и `write_typed_null.lm`
+переведены с ожидания runtime-сообщения на compile-time диагностику
+(`cannot be applied to type 'Null'`), runtime-guard остаётся покрыт
+`*_literal_null.lm`. Проверено: новый pytest 3/3, набор 121 — 8/8, набор 122 —
+14/14, полный suite 616/616, LSP 12/12; probe сниппета: `-build`/`-c` →
+`:14:18`, `.exe`/`.cpp` не созданы, `-r` печатает те же `10/i64/3/f64`.
+
+---
+
+## P3 — документация и общие дыры
+
+### [ ] P3-1. `keywords/for.md`: примеры C-стиля `for` без завершающей `;`
+
+`keywords/for.md:15`:
+
+```lumen
+for (strict let i: auto = 0; i < 10; i = i + 1) {
+```
+
+Парсер требует `;` после шага: `error[38] Expected ')', but found ...`. Рабочий
+вариант — `for (...; i = i + 1;) {`; то же для примеров с `i += 1`.
+**Требует исправления документации.**
+
+### [ ] P3-2. `keywords/lambda.md` устарел и содержит опечатку
+
+- утверждение «вызов сохранённой лямбды в рантайме пока не поддерживается» не
+  соответствует native (см. P2-36);
+- в примере `let f: Func = twiceork;` — опечатка вместо `twice`.
+
+**Требует исправления документации.**
+
+### [ ] P3-3. Общая дыра: обычная аннотация `let x: T` не проверяется
+
+```lumen
+let x: i64 = "s";
+echo x;
+```
+
+И `-r`, и native печатают `s` без диагностики; `typeof(x)` остаётся `str`.
+При этом `let x: i32 = 10` документированно сужает литерал. Нужно либо запретить
+несовместимый тип, либо явно задокументировать, что обычная аннотация —
+подсказка, а точную проверку даёт только `strict`. **Требует
+исправления/решения.**
+
 ---
 
 ## Полезные ссылки
@@ -694,3 +1951,10 @@ echo call(id[i64]);
 - `compiler/plan/transpilation-cpp.md` — §14 `out`, §19 `NodeLambda`.
 - `compiler/core/TypeSystem.cpp:214` — `Type::operator==`.
 - `std/Dict.lm`, `std/String.lm`, `std/Pair.lm`, `keywords/Func.md`.
+
+### [x] P2-39. Единый синтаксис doc-комментариев и документация переменных
+- **Описание:** Док-комментарии унифицированы до канонических форм /*? ... ?*/ (многострочный) и //? ... (однострочный/серия). Старые формы //! и обычный /* ... */ больше не считаются документацией (строгий режим, подтверждён пользователем). Переменные (let, глобальные/локальные) и поля структур теперь поддерживают doc-комментарии по тем же правилам, что и функции/структуры/enum.
+- **Компонент:** Compiler / AST / DeepAnalizer / LSP / Solar Editor
+- **Статус:** Исправлено
+- **Решение:** ASTGenerator::docCommentAbove() переписан: принимает только //? и /*? ... ?*/, снимает маркеры, требует смежности (без пустой строки) и игнорирует хвостовые комментарии после кода. NodeVariableDeclaration получил doc_comment, парсер заполняет его от токена let; ContextObject и StructFieldDef/анализатор пробрасывают doc для переменных и полей. LSP добавляет doc в hover для глобальных/локальных переменных и полей структур (docCommentAboveToken + ppendDocBlock), completion docs подтягиваются через hover/resolve. Solar: //? и /*? ... ?*/ подсвечиваются как QuestionComment и в lumen_lang.py, и в fallback semantic_lexer.py; //! и обычный /* */ остались обычными комментариями. Doc-блоки в std/*.lm/std/Stream/*.lm переведены на канонический /*? ... ?*/.
+- **Тест:** semantic_tests/test_lsp_variable_doc_hover.py, semantic_tests/test_solar_doc_comment_styles.py; полный прогон semantic_tests/run_semantic_tests.py -j 16 (616/616), pytest semantic_tests -k lsp -q (20 passed).

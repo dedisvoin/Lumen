@@ -1,0 +1,11 @@
+// @name: pointer to array element via & and deref
+// @run: both
+// @out_lines:
+// | 1
+// | 99
+
+let a = Array:[i64, 3]{1, 2, 3};
+let pptr = &a[0];
+echo *pptr;
+*pptr = 99;
+echo a[0];

@@ -367,13 +367,7 @@ class EditorPane(QWidget):
 
     def add_codesnap_tab(self, data, activate: bool = True):
         from Solar.codesnap.tab import CodeSnapTab
-        title = "CodeSnap"
-        if getattr(data, 'file_path', None):
-            name = str(data.file_path).split('\\')[-1].split('/')[-1]
-            if hasattr(data, 'line_from') and hasattr(data, 'line_to') and data.line_to >= data.line_from:
-                title = f"CodeSnap • {name} (стр. {data.line_from + 1}–{data.line_to + 1})"
-            else:
-                title = f"CodeSnap • {name}"
+        title = "codesnap"
         theme = getattr(self, 'current_theme', None)
         widget = CodeSnapTab(self, data, self.theme_manager, theme)
         try:
@@ -382,6 +376,39 @@ class EditorPane(QWidget):
         except Exception:
             pass
         return self._add_tab_widget(widget, title, {"type": "codesnap", "title": title}, activate=activate)
+
+    def show_codesnap_for_data(self, data, activate: bool = False):
+        # Create or update the CodeSnap tab for current selection.
+        idx = self._find_codesnap_tab()
+        title = "codesnap"
+        if idx is None:
+            return self.add_codesnap_tab(data, activate=activate)
+        w = self._unpack(self.tabs.widget(idx))
+        try:
+            if hasattr(w, 'set_data'):
+                w.set_data(data)
+            else:
+                w.data = data
+                if hasattr(w, 'preview'):
+                    w.preview.data = data
+                    w.preview.update()
+            if hasattr(w, 'apply_theme') and getattr(self, 'current_theme', None):
+                w.apply_theme(self.current_theme)
+        except Exception:
+            pass
+        try:
+            self.tabs.setTabText(idx, title)
+            td = self._tab_data(self.tabs, idx)
+            td['type'] = 'codesnap'
+            td['title'] = title
+        except Exception:
+            pass
+        if activate:
+            try:
+                self.tabs.setCurrentIndex(idx)
+            except Exception:
+                pass
+        return w
 
     def _set_diag_show_warnings(self, checked: bool):
         """Сохраняет состояние тогла варнингов между открытиями вкладки."""

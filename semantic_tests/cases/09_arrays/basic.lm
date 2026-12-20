@@ -1,0 +1,10 @@
+// @name: array basic
+// @run: both
+// @out_lines:
+// | 10
+// | 20
+// | 3
+let a: Array:[i64] = {10, 20, 30};
+echo a[0];
+echo a[1];
+echo sizeof(a);

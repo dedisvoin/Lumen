@@ -1,0 +1,11 @@
+// @name: comparisons on vars
+// @run: both
+// @out_lines:
+// | true
+// | false
+// | true
+let a = 5;
+let b = 10;
+echo a < b;
+echo a == b;
+echo b >= a;

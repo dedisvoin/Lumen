@@ -1,0 +1,5 @@
+// @name: ref let from rvalue is static error
+// @run: both
+// @error: ref-variable 'r' must reference an l-value
+fn val() -> i64 : ret 5;
+ref let r = val();

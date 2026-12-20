@@ -1,8 +1,8 @@
 #cppinclude "std/Stream/_Iostream.cpp"
 
-/*
+/*?
 Считывает данные с файла
-*/
+ ?*/
 extern fn read_file(file_path: str) -> ?str;
 
 extern fn write_file(file_path: str, data: str) -> bool;

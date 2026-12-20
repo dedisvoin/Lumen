@@ -1,0 +1,11 @@
+// @name: block scope behavior
+// @run: both
+// @out_lines:
+// | 2
+// | 2
+let x = 1;
+{
+    let x = 2;
+    echo x;
+}
+echo x;

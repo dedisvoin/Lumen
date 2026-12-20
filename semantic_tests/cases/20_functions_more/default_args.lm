@@ -1,0 +1,8 @@
+// @name: default args
+// @run: both
+// @out_lines:
+// | 3
+// | 6
+fn add(a: i64, b: i64 = 2) -> i64 : ret a + b;
+echo add(1);
+echo add(1, 5);

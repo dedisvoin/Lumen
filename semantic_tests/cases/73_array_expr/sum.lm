@@ -1,0 +1,6 @@
+// @name: array elements in expression
+// @run: both
+// @out_lines:
+// | 6
+let a: Array:[i64] = {1,2,3};
+echo a[0] + a[1] + a[2];

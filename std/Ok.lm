@@ -1,12 +1,12 @@
 struct[Ok_T = Null] Ok {
     strict let res: ?Ok_T;
     
-    static fn __call__[T](obj: T) -> Ok[T] : {
-        ret Ok[T]{res: obj};
+    static fn __call__[T](obj: T) -> Ok:[T] : {
+        ret Ok:[T]{res: obj};
     }
     
-    static fn __call__() -> Ok[Null] : {
-        ret Ok[Null]{res: null};
+    static fn __call__() -> Ok:[Null] : {
+        ret Ok:[Null]{res: null};
     }
     
     fn __get__(ref self) -> ?Ok_T : {

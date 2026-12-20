@@ -1,0 +1,44 @@
+// @name: nested Ok chain through generic alias constructor
+// @run: both
+// @out_lines:
+// | 2
+// | 1
+
+struct[Ok_T = Null] Ok {
+    strict let res: ?Ok_T;
+
+    static fn __call__[T](obj: T) -> Ok:[T] : {
+        ret Ok:[T]{res: obj};
+    }
+
+    static fn __call__() -> Ok:[Null] : {
+        ret Ok:[Null]{res: null};
+    }
+
+    fn __get__(ref self) -> ?Ok_T : {
+        ret self.res;
+    }
+}
+
+struct[T] Vec {
+    strict let x: T;
+    strict let y: T;
+    static fn __call__(x: i64, y: i64) -> Vec:[i64] : {
+        ret Vec:[i64]{x, y};
+    }
+}
+
+let VecI = Vec:[i64];
+
+fn div(a: VecI, b: VecI) -> Ok:[?VecI] : {
+    if (b.x == 0 || b.y == 0) ret Ok();
+    let v = VecI(a.x / b.x, a.y / b.y);
+    ret Ok(v);
+}
+
+let v1 = VecI(20, 20);
+let v2 = VecI(10, 20);
+
+let res = div(v1, v2);
+echo res?.x;
+echo res?.y;

@@ -1225,9 +1225,10 @@ class CompletionEngine:
     def _doc_request_hover(self):
         """Доков нет в ответе completion — просим их у сервера.
 
-        Для lumen-lsp — completionItem/resolve (там нет documentation в
-        элементах, а hover по каретке видит только префикс); для остальных
-        серверов — textDocument/hover как обычный ховер."""
+        Для lumen-lsp — completionItem/resolve с диапазоном префикса: в самих
+        элементах нет data/documentation, а сырой resolve без data её не вернёт.
+        Для остальных серверов — стандартный completionItem/resolve по элементу
+        (в нём уже есть data), с textDocument/hover как запасной вариант."""
         editor = self.editor
         if editor is None or sip.isdeleted(editor):
             return
@@ -1248,15 +1249,10 @@ class CompletionEngine:
         start = max(caret - prefix_len, 0)
         lang = getattr(editor, "language_id", "") or ""
         lsp_pos = pos_to_lsp(editor, start)
-        # Prefer completionItem/resolve: returns documentation for the exact
-        # selected completion item (hover on prefix pos can return wrong symbol).
-        row = self.popup.row(item) if item is not None else -1
-        raw_item = self._lsp_items.get(row) if row >= 0 else None
-        if isinstance(raw_item, dict):
-            get_lsp_manager().request_completion_item_resolve(
-                editor, raw_item,
-                lambda resolved, w=label: self._doc_on_resolve(seq, w, resolved))
-            return
+        # lumen-lsp не кладёт data (uri/repStart/prefixLen) в элементы
+        # completion: без него resolve возвращает элемент без документации.
+        # Поэтому для него собираем data сами — сервер «допишет» полный label
+        # на место префикса и посчитает hover выбранного символа.
         if lang == "lumenlang":
             get_lsp_manager().request_resolve(
                 editor, lsp_pos, prefix_len, label,
@@ -1265,10 +1261,20 @@ class CompletionEngine:
                     _plain_doc(resolved.get("documentation"))
                         if resolved is not None
                         else ""))
-        else:
-            get_lsp_manager().request_hover(
-                editor, lsp_pos,
-                lambda text: self._doc_on_hover(seq, text))
+            return
+        # Остальные серверы (clangd/pyright) кладут data в элемент сами:
+        # стандартный completionItem/resolve возвращает документацию точнее,
+        # чем hover по позиции префикса (тот может попасть в другой символ).
+        row = self.popup.row(item) if item is not None else -1
+        raw_item = self._lsp_items.get(row) if row >= 0 else None
+        if isinstance(raw_item, dict):
+            get_lsp_manager().request_completion_item_resolve(
+                editor, raw_item,
+                lambda resolved, w=label: self._doc_on_resolve(seq, w, resolved))
+            return
+        get_lsp_manager().request_hover(
+            editor, lsp_pos,
+            lambda text: self._doc_on_hover(seq, text))
 
     def _doc_on_hover(self, seq, text):
         if seq != self._doc_hover_seq:

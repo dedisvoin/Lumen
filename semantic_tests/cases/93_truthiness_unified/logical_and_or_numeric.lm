@@ -1,0 +1,19 @@
+// @name: unified truthiness in && and ||
+// @run: both
+// @out_lines:
+// | true
+// | false
+// | true
+// | false
+// | true
+// | false
+// | false
+// | true
+echo (1 && true);
+echo (0 && true);
+echo (0 || true);
+echo (0 || 0);
+echo (5 && 2);
+echo (1 && 0.0);
+echo (false && 1);
+echo (false || 3);

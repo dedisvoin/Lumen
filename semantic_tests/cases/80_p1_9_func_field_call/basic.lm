@@ -1,0 +1,8 @@
+// @name: P1-9 call Func-typed struct field directly
+// @run: both
+// @out_lines:
+// | 30
+struct S { let op: Func[](i64, i64) -> i64; }
+fn sum(a: i64, b: i64) -> i64 : ret a + b;
+let s = S{op: sum};
+echo s.op(10, 20);

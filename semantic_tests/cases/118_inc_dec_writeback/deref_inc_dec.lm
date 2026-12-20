@@ -1,0 +1,16 @@
+// @name: ++/-- through a pointer writes back
+// @run: both
+// @out_lines:
+// | 6
+// | 7
+// | 7
+// | 8
+let x = 5;
+let p = &x;
+(*p)++;
+echo x;
+++(*p);
+echo x;
+let old = (*p)++;
+echo old;
+echo x;

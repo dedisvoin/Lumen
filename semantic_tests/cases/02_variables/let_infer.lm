@@ -1,0 +1,12 @@
+// @name: let type inference
+// @run: both
+// @out_lines:
+// | 10
+// | hello
+// | true
+let x = 10;
+let s = "hello";
+let b = true;
+echo x;
+echo s;
+echo b;

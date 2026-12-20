@@ -1,0 +1,6 @@
+// @name: final read
+// @run: both
+// @out_lines:
+// | 5
+final let x = 5;
+echo x;

@@ -1,0 +1,7 @@
+// @name: string equality var
+// @run: both
+// @out_lines:
+// | true
+let a = "hi";
+let b = "hi";
+echo a == b;

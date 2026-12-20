@@ -208,11 +208,47 @@ static Type evalTypeNode(Node* n, const Function& f, GenericBindings& b,
         // и generic-размер давал error[73] «Undefined variable 'size'».
         case NodeTypes::NodeArrayType: {
             auto* at = static_cast<struct NodeArrayType*>(n);
-            Type elem = evalTypeNode(at->element_type, f, b, eval, ctx, nullptr, ok, gvals);
+            // `x: Array:[T]` при аргументе `Array[i64, N]`: элемент фактического
+            // аргумента — то, из чего выводится T. Без передачи argType вниз
+            // генерик-имя в позиции элемента оставалось невыведенным (error[100]),
+            // хотя кодоген тот же вывод уже делал.
+            const Type* elem_arg = (argType && argType->isArray()
+                    && !argType->container_1.empty())
+                ? &argType->container_1[0] : nullptr;
+            Type elem = evalTypeNode(at->element_type, f, b, eval, ctx, elem_arg, ok, gvals);
             if (ok && !*ok) return Ty::Any;
             long long count = -1;
             arrayCountFromNode(at->count, f, b, gvals, eval, ctx, count);
             return Type::ArrayType(elem, static_cast<int>(count));
+        }
+        case NodeTypes::NodeGenericFnValue: {
+            // `Name:[...]` in type position (e.g. Ok:[?A|B]). Evaluate with
+            // generic bindings visible so A/B resolve to bound/reified types.
+            Context gctx(ContextType::FunctionT);
+            gctx.parent = &ctx;
+            for (const auto& kv : b) {
+                ContextObject co(kv.first, new_type(kv.second), Ty::Type_);
+                co.is_type_decl = true;
+                gctx.add_variable(kv.first, co);
+            }
+            if (gvals) {
+                for (const auto& kv : *gvals) {
+                    if (gctx.has_variable_local(kv.first)) continue;
+                    gctx.add_variable(kv.first, ContextObject(kv.first, kv.second));
+                }
+            }
+            // Also bind unresolved generic names symbolically as Type(BASE, name)
+            // so declaration-time reification produces T/A/B placeholders.
+            for (const auto& gp : f.generics) {
+                if (gctx.has_variable_local(gp.name)) continue;
+                ContextObject co(gp.name, new_type(Type(TypeType::BASE, gp.name)), Ty::Type_);
+                co.is_type_decl = true;
+                gctx.add_variable(gp.name, co);
+            }
+            Value v = eval(n, gctx);
+            if (v.T == Ty::Type_) return v.get<Type>();
+            if (ok) *ok = false;
+            return Ty::Any;
         }
         case NodeTypes::NodeVariable: {
             String name = static_cast<struct NodeVariable*>(n)->name;
@@ -310,7 +346,9 @@ static Type evalTypeNode(Node* n, const Function& f, GenericBindings& b,
                         return Type::StructType(baseTy.name, targs, vargs, mask);
                 }
             }
-            // не смогли вывести структурно — прежний путь реификации (eval узла)
+            // не смогли вывести структурно — прежний путь реификации (eval узла).
+            // Bare `Ok[i64]` больше не легален ни в value-, ни в type-позиции:
+            // инстанс создаётся только маркером `Ok:[i64]`.
             Value v = eval(n, ctx);
             if (v.T == Ty::Type_) return v.get<Type>();
             if (ok) *ok = false;

@@ -1,0 +1,11 @@
+// @name: array fill loop
+// @run: both
+// @out_lines:
+// | 0
+// | 1
+// | 2
+let a: Array:[i64] = {0,0,0};
+for (let i = 0; i < 3; i += 1;) {
+    a[i] = i;
+}
+for (let x; of a;) { echo x; }

@@ -1,0 +1,15 @@
+// @name: 18 nested struct/namespace/enum usage
+// @run: both
+// @out_lines:
+// | 2
+// | 7
+
+namespace N {
+    enum Kind { A, B, C }
+    struct Box { let k: Kind = Kind::A; let v: i64 = 0; }
+    fn make(v: i64) -> Box : ret Box{k: Kind::C, v: v};
+}
+
+let b = N::make(7);
+echo b.k;
+echo b.v;

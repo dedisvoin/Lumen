@@ -1,0 +1,4 @@
+// @name: str not truthy in &&
+// @run: both
+// @error: 81
+echo ("a" && true);

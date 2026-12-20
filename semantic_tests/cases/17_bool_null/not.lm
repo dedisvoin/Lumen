@@ -1,0 +1,7 @@
+// @name: boolean not
+// @run: both
+// @out_lines:
+// | false
+// | true
+echo !true;
+echo !false;

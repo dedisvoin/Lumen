@@ -1,0 +1,11 @@
+// @name: struct method
+// @run: both
+// @out_lines:
+// | 3
+struct P {
+    let x: i64 = 0;
+    let y: i64 = 0;
+    fn sum(self) -> i64 : ret self.x + self.y;
+}
+let p = P{x: 1, y: 2};
+echo p.sum();

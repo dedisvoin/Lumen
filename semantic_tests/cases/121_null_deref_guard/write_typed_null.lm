@@ -1,0 +1,8 @@
+// @name: write through typed null pointer
+// @run: -build
+// @error: cannot be applied to type 'Null'
+// @not_contains: runtime error:
+// @not_contains: Finished
+let p: *i64 = null;
+*p = 5;
+echo "after";

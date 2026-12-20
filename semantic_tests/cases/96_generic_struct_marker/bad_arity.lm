@@ -1,0 +1,9 @@
+// @name: generic struct marker arity check
+// @run: both
+// @error: error[106]
+
+struct[T, SIZE: i64 = -1] Vector {
+    strict let _array: Array:[T, SIZE];
+}
+
+let bad = Vector:[i64, 10, 3];

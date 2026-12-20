@@ -1,0 +1,39 @@
+// @name: let copies struct value and chains stay independent
+// @run: both
+// @out_lines:
+// | 1
+// | 2
+// | 1
+// | 2
+// | 5
+// | 1
+// | 8
+// | 5
+// | 2
+struct S {
+    let i: i64 = 1;
+    fn bump(self) : { self.i = self.i + 1; }
+}
+
+let a = S{};
+let b = a;
+b.bump();
+echo a.i;
+echo b.i;
+
+let c = b;
+c.i = 5;
+echo a.i;
+echo b.i;
+echo c.i;
+
+b.i = 8;
+echo a.i;
+echo b.i;
+echo c.i;
+
+// a top-level struct variable stays mutable through a closure
+let top = S{};
+fn inc_top() : { top.i = top.i + 1; }
+inc_top();
+echo top.i;

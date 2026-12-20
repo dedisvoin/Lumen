@@ -110,7 +110,7 @@ void printHelp() noexcept {
     flag("-r",              "Run interpreter (echo/outln output)");
     flag("-d",              "Show full compiler pipeline diagnostics (timing, stages)");
     flag("-t",              "Save lexer tokens to tokens.txt");
-    flag("-p",              "Save preprocessed tokens to pp.lm");
+    flag("-p",              "Emit preprocessed source to pp.lm and stop");
     flag("-tree",           "Print AST tree to stdout");
     flag("-O1 / -O2 / -O3", "Optimization level for g++");
     flag("-noanalize",      "Skip deep analysis stage during compilation");

@@ -1,0 +1,17 @@
+// @name: typeof local generic struct instances reports reified generic arguments
+// @run: both
+// @out_lines:
+// | Pair[str, bool]
+// | Pair[i64, f64]
+
+struct[FirstT, SecondT] Pair {
+    let _box: Tuple:[FirstT, SecondT] = !{};
+    static fn __call__[A, B](first: A, second: B) -> Pair:[A, B] :
+        ret Pair:[A, B]{_box: !{first, second}};
+}
+
+let p = Pair("Ivan", true);
+let q = Pair(42, 2.5);
+
+eval echo typeof(p);
+eval echo typeof(q);

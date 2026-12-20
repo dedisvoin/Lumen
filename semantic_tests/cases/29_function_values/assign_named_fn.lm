@@ -1,0 +1,7 @@
+// @name: assign named function to Func
+// @run: both
+// @out_lines:
+// | 3
+fn add(a: i64, b: i64) -> i64 : ret a + b;
+let f: Func[i64, i64, i64] = add;
+echo f(1,2);

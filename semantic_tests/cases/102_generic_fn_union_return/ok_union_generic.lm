@@ -1,0 +1,20 @@
+// @name: generic function return type can use union of generic params
+// @run: both
+// @out_lines:
+// | 10
+// | null
+
+struct[Ok_T = Null] Ok {
+    strict let res: ?Ok_T;
+    static fn __call__[T](obj: T) -> Ok:[T] : { ret Ok:[T]{res: obj}; }
+    static fn __call__() -> Ok:[Null] : { ret Ok:[Null]{res: null}; }
+}
+
+fn div[A, B](a: A, b: B) -> Ok:[?A | B] : {
+    ret Ok(a);
+}
+
+let r1 = div(10, "x");
+echo r1.res;
+let r2: Ok:[?i64 | str] = Ok();
+echo r2.res;

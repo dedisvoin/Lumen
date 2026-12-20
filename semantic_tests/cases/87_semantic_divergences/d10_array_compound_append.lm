@@ -1,0 +1,8 @@
+// @name: D10 known divergence: array += must be diagnosed, not silently nulled
+// @run: both
+// @error: error[72]
+let a = {1, 2};
+a += 3;
+echo a;
+echo typeof(a);
+echo typeis(a);

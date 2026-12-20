@@ -175,6 +175,16 @@ class CodeEditor(QsciScintilla):
         # стиль главного окна, собираем из темы в apply_theme
         self._menu_qss = ""
 
+        # CodeSnap: auto-update when tab is already open
+        self._codesnap_timer = QTimer(self)
+        self._codesnap_timer.setSingleShot(True)
+        self._codesnap_timer.setInterval(150)
+        self._codesnap_timer.timeout.connect(lambda: self._sync_codesnap_from_selection(force=False, activate=False))
+        try:
+            self.selectionChanged.connect(self._on_selection_changed_codesnap)
+        except Exception:
+            pass
+
         self.SendScintilla(QsciScintilla.SCI_SETMULTIPLESELECTION, True)
         self.SendScintilla(QsciScintilla.SCI_SETMULTIPASTE, 1)
         self.SendScintilla(QsciScintilla.SCI_SETADDITIONALSELECTIONTYPING, True)
@@ -1217,14 +1227,24 @@ class CodeEditor(QsciScintilla):
         """
 
     def _open_codesnap_tab(self):
+        self._sync_codesnap_from_selection(force=True, activate=True)
+
+    def _on_selection_changed_codesnap(self):
+        try:
+            if self.hasSelectedText():
+                self._codesnap_timer.start()
+        except Exception:
+            pass
+
+    def _build_codesnap_data(self):
         try:
             from Solar.codesnap.data import CodeSnapData
-            from Solar.widgets.editor_pane import EditorPane
-            from PyQt6.QtWidgets import QApplication
             from Solar.scintilla_constants import SCI_GETSTYLEAT
             if not self.hasSelectedText():
-                return
+                return None
             text = self.selectedText()
+            if not text:
+                return None
             line_from = 0
             line_to = 0
             start_col = 0
@@ -1233,20 +1253,127 @@ class CodeEditor(QsciScintilla):
             sel_end = -1
             try:
                 line_from, start_col, line_to, end_col = self.getSelection()
-                sel_start = self.SendScintilla(self.SCI_GETSELECTIONSTART)
-                sel_end = self.SendScintilla(self.SCI_GETSELECTIONEND)
+                try:
+                    sel_start = int(self.positionFromLineIndex(line_from, start_col))
+                    sel_end = int(self.positionFromLineIndex(line_to, end_col))
+                except Exception:
+                    try:
+                        sel_start = int(self.SendScintilla(2143))  # SCI_GETSELECTIONSTART
+                        sel_end = int(self.SendScintilla(2145))    # SCI_GETSELECTIONEND
+                    except Exception:
+                        pass
             except Exception:
                 pass
+
+            text = text.replace('\r\n', '\n').replace('\r', '\n')
             styles = []
+            style_meta = {}
             try:
-                if sel_start >= 0 and sel_end > sel_start:
-                    for pos in range(sel_start, sel_end):
-                        styles.append(int(self.SendScintilla(SCI_GETSTYLEAT, pos)))
+                if sel_start >= 0 and sel_end > sel_start and text:
+                    # Primary: byte-walk from selection start, mapped to Python chars.
+                    SCI_GETCHARAT = 2007
+                    bi = sel_start
+                    for ch in text:
+                        if ch == '\n':
+                            try:
+                                b = int(self.SendScintilla(SCI_GETCHARAT, bi))
+                                if b == 13:  # CR before LF
+                                    bi += 1
+                            except Exception:
+                                pass
+                            styles.append(0)
+                            bi += 1
+                        else:
+                            try:
+                                styles.append(int(self.SendScintilla(SCI_GETSTYLEAT, bi)))
+                            except Exception:
+                                styles.append(0)
+                            bi += max(1, len(ch.encode('utf-8')))
+
+                    # Fallback: line/column mapping if byte walk gave uniform styles
+                    if len(set(styles)) <= 1:
+                        styles2 = []
+                        lines_sel = text.split('\n')
+                        ok = True
+                        for i, line_text in enumerate(lines_sel):
+                            line_no = line_from + i
+                            col0 = start_col if i == 0 else 0
+                            for j, _ch in enumerate(line_text):
+                                try:
+                                    pos = int(self.positionFromLineIndex(line_no, col0 + j))
+                                    styles2.append(int(self.SendScintilla(SCI_GETSTYLEAT, pos)))
+                                except Exception:
+                                    styles2.append(0)
+                                    ok = False
+                            if i < len(lines_sel) - 1:
+                                styles2.append(0)
+                        if len(styles2) == len(text) and (len(set(styles2)) > len(set(styles)) or ok):
+                            if len(set(styles2)) >= len(set(styles)):
+                                styles = styles2
                 elif text:
                     styles = [0] * len(text)
+
+                # Collect real colors/font flags from current lexer/theme.
+                SCI_STYLEGETFORE = 2481
+                SCI_STYLEGETBOLD = 2483
+                SCI_STYLEGETITALIC = 2484
+                lex = self.lexer()
+                for st in set(styles):
+                    try:
+                        fg = None
+                        bold = False
+                        italic = False
+                        if lex is not None:
+                            try:
+                                c = lex.color(int(st))
+                                if c is not None:
+                                    fg = c.name()
+                            except Exception:
+                                fg = None
+                            try:
+                                fnt = lex.font(int(st))
+                                bold = bool(fnt.bold())
+                                italic = bool(fnt.italic())
+                            except Exception:
+                                pass
+                        if not fg:
+                            try:
+                                raw = int(self.SendScintilla(SCI_STYLEGETFORE, int(st)))
+                                if raw >= 0:
+                                    rr = raw & 0xFF
+                                    gg = (raw >> 8) & 0xFF
+                                    bb = (raw >> 16) & 0xFF
+                                    fg = f"#{rr:02x}{gg:02x}{bb:02x}"
+                            except Exception:
+                                pass
+                        if lex is None and not fg:
+                            try:
+                                fg = self.color(int(st)).name()
+                            except Exception:
+                                pass
+                        style_meta[int(st)] = {'fg': fg, 'bold': bold, 'italic': italic}
+                    except Exception:
+                        pass
             except Exception:
                 styles = []
-            data = CodeSnapData(
+                style_meta = {}
+
+            font_family = None
+            font_size = None
+            try:
+                lex = self.lexer()
+                f = lex.font(0) if lex is not None else self.font()
+                font_family = f.family()
+                font_size = f.pointSize()
+            except Exception:
+                try:
+                    f = self.font()
+                    font_family = f.family()
+                    font_size = f.pointSize()
+                except Exception:
+                    pass
+
+            return CodeSnapData(
                 text=text,
                 file_path=self.file_path,
                 language_id=self.language_id,
@@ -1255,8 +1382,21 @@ class CodeEditor(QsciScintilla):
                 start_col=start_col,
                 end_col=end_col,
                 styles=styles if styles else None,
+                style_meta=style_meta or None,
+                font_family=font_family,
+                font_size=font_size,
                 start_pos=sel_start,
             )
+        except Exception:
+            return None
+
+    def _sync_codesnap_from_selection(self, force=False, activate=False):
+        try:
+            data = self._build_codesnap_data()
+            if data is None:
+                return
+            from Solar.widgets.editor_pane import EditorPane
+            from PyQt6.QtWidgets import QApplication
             pane = None
             p = self.parent()
             while p is not None:
@@ -1265,7 +1405,7 @@ class CodeEditor(QsciScintilla):
                         pane = p
                         break
                 except Exception:
-                    break
+                    pass
                 p = p.parent()
             if pane is None:
                 try:
@@ -1274,11 +1414,16 @@ class CodeEditor(QsciScintilla):
                         pane = w.tile_manager.get_active_pane()
                 except Exception:
                     pane = None
-            if pane is not None and hasattr(pane, 'add_codesnap_tab'):
-                pane.add_codesnap_tab(data)
+            if pane is None:
+                return
+            # Auto-update only when CodeSnap tab already exists, unless forced (menu).
+            if (not force) and hasattr(pane, 'has_codesnap_tab') and (not pane.has_codesnap_tab()):
+                return
+            if hasattr(pane, 'show_codesnap_for_data'):
+                pane.show_codesnap_for_data(data, activate=activate)
+            elif force and hasattr(pane, 'add_codesnap_tab'):
+                pane.add_codesnap_tab(data, activate=activate)
         except Exception:
-            import traceback
-            traceback.print_exc()
             pass
 
     def contextMenuEvent(self, event):

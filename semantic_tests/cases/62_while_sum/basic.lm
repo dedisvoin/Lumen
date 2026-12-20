@@ -1,0 +1,11 @@
+// @name: while sum
+// @run: both
+// @out_lines:
+// | 10
+let i = 1;
+let s = 0;
+while (i <= 4) {
+    s += i;
+    i += 1;
+}
+echo s;

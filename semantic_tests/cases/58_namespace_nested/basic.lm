@@ -1,0 +1,10 @@
+// @name: nested namespace
+// @run: both
+// @out_lines:
+// | 3
+namespace A {
+    namespace B {
+        fn v() -> i64 : ret 3;
+    }
+}
+echo A::B::v();

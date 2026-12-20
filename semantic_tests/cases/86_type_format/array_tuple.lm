@@ -1,0 +1,20 @@
+// @name: Array/Tuple type names use Array[...] and Tuple[...]
+// @run: both
+// @out_lines:
+// | Array[i64, 2]
+// | Array[i64]
+// | Tuple[i64, i64]
+// | Array[i64, 2]
+// | Array[i64]
+// | Tuple[i64, i64]
+// | (Function[](Array[i64, 2], Tuple[i64, str]) -> i64)
+echo typeof({1, 2});
+echo typeof(Array:[i64]);
+echo typeof(Tuple:[i64, i64]);
+let a: Array:[i64] = {1, 2};
+echo typeof(a);
+echo typeis(a);
+let t: Tuple:[i64, i64] = {1, 2};
+echo typeis(t);
+fn f(a: Array:[i64, 2], b: Tuple:[i64, str]) -> i64 : ret 1;
+echo typeof(f);

@@ -14,7 +14,7 @@
   "lsp.clangd_args": "",
   "lsp.basedpyright_path": "",
   "lsp.basedpyright_args": "",
-  "themes.current": "Clear White",
+  "themes.current": "Night Owl",
   "lsp.python_path": "C:\\Users\\Ivan\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
   "general.ui_font_family": "Consolas",
   "editor.code_font_family": "Fira Code",
@@ -85,6 +85,8 @@
   "shortcuts.view.symbols": "Ctrl+Q",
   "recent.folders": [
     "C:\\Users\\Ivan\\Desktop\\Lumen",
+    "D:\\AAAAAA\\informatic\\semestr_5\\FUNC\\labs\\laba11",
+    "D:\\AAAAAA\\informatic\\semestr_5\\FUNC\\labs\\laba10",
     "D:\\AAAAAA\\informatic\\semestr_5\\EVM\\LB5"
   ]
 }

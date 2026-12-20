@@ -1,0 +1,8 @@
+// @name: array of bool
+// @run: both
+// @out_lines:
+// | true
+// | false
+let a: Array:[bool] = {true, false};
+echo a[0];
+echo a[1];

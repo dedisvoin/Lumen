@@ -1,0 +1,12 @@
+// @name: if else-if else
+// @run: both
+// @out_lines:
+// | b
+let x = 2;
+if (x == 1) {
+    echo "a";
+} else if (x == 2) {
+    echo "b";
+} else {
+    echo "c";
+}

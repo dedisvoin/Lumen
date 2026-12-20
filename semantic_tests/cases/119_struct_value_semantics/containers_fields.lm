@@ -1,0 +1,106 @@
+// @name: array, field, literal and append paths copy struct values
+// @run: both
+// @out_lines:
+// | 1
+// | 9
+// | 1
+// | 33
+// | 1
+// | 77
+// | 1
+// | 50
+// | 7
+// | 9
+// | 1
+// | 12
+// | 1
+// | 21
+// | 1
+// | 42
+// | 1
+// | 2
+// | 1
+// | 1
+// | 6
+// | 6
+struct S {
+    let i: i64 = 1;
+    fn bump(self) : { self.i = self.i + 1; }
+}
+
+struct Wrap {
+    let s: S = S{};
+}
+
+// extraction from an array is a copy
+let arr = {S{}, S{}};
+let e = arr[0];
+e.i = 9;
+echo arr[0].i;
+echo e.i;
+
+// storing into an array element is a copy
+let src = S{};
+arr[1] = src;
+arr[1].i = 33;
+echo src.i;
+echo arr[1].i;
+
+// array assignment is a deep copy
+let arr2 = arr;
+arr2[0].i = 77;
+echo arr[0].i;
+echo arr2[0].i;
+
+// field store is a copy
+let w = Wrap{};
+let lit = S{};
+w.s = lit;
+w.s.i = 50;
+echo lit.i;
+echo w.s.i;
+
+// field extraction is a copy
+w.s.i = 7;
+let q = w.s;
+q.i = 9;
+echo w.s.i;
+echo q.i;
+
+// struct literal stores a copy
+let w2 = Wrap{s: lit};
+w2.s.i = 12;
+echo lit.i;
+echo w2.s.i;
+
+// append stores a copy (the appended slot is addressed through a variable
+// index: the static checker sizes the literal, not the post-append array)
+let orig = S{};
+let bx: Array:[S] = {S{}};
+append bx, orig;
+let last = sizeof(bx) - 1;
+bx[last].i = 21;
+echo orig.i;
+echo bx[last].i;
+
+// array literal stores a copy
+let litarr = {orig};
+litarr[0].i = 42;
+echo orig.i;
+echo litarr[0].i;
+
+// a method mutates only its own array element
+let base = S{};
+let holder = {base};
+holder[0].bump();
+echo base.i;
+echo holder[0].i;
+
+// for-each by value binds a copy; ref let still writes through
+let fa = {S{}, S{}};
+for (let x; of fa;) { x.i = 5; }
+echo fa[0].i;
+echo fa[1].i;
+for (ref let y; of fa;) { y.i = 6; }
+echo fa[0].i;
+echo fa[1].i;

@@ -1,0 +1,23 @@
+// @name: unified truthiness in conditions and !
+// @run: both
+// @out_lines:
+// | t
+// | f
+// | t
+// | f
+// | t
+// | false
+// | true
+// | false
+// | true
+fn b(x: i64) -> i64 : ret x;
+fn bf(x: f64) -> f64 : ret x;
+if (b(1)) { echo "t"; } else { echo "f"; }
+if (b(0)) { echo "t"; } else { echo "f"; }
+if (b(-3)) { echo "t"; } else { echo "f"; }
+if (bf(0.0)) { echo "t"; } else { echo "f"; }
+if (bf(2.5)) { echo "t"; } else { echo "f"; }
+echo !b(1);
+echo !b(0);
+echo !bf(2.5);
+echo !bf(0.0);

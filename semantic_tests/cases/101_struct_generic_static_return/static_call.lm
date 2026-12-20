@@ -1,0 +1,20 @@
+// @name: static __call__ sees struct generic in generic return type
+// @run: both
+// @out_lines:
+// | 20
+// | 20
+
+struct[T] Vec {
+    strict let x: T;
+    strict let y: T;
+    static fn __call__(x: T, y: T) -> Vec:[T] : {
+        ret Vec:[T]{x, y};
+    }
+}
+
+
+let VecI = Vec:[i64];
+let v = VecI(20, 20);
+
+echo v.x;
+echo v.y;

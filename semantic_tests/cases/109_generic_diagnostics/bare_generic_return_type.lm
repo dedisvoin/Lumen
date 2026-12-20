@@ -1,0 +1,6 @@
+// @name: bare generic in return type is rejected
+// @run: -r
+// @error: 192
+
+struct[T] Box { strict let v: T; }
+fn bad[T](x: T) -> Box[T] : { ret Box:[T]{v:x}; }

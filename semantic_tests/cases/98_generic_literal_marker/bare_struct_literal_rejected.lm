@@ -1,0 +1,9 @@
+// @name: bare generic struct literal must require the : marker
+// @run: both
+// @error: error[192]
+
+struct[T] Box {
+    strict let v: T;
+}
+
+let b = Box[i64]{v: 7};

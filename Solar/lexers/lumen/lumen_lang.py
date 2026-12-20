@@ -335,7 +335,7 @@ class LumenLangLexer(QsciLexerCustom):
             if ch_len == 0:
                 break
 
-            # --- Комментарии (//, //!, //?) ---
+            # --- ??????????? (//, //?) ---
             if ch == '/' and pos + ch_len < end:
                 next_ch, next_len = self._get_char_at(text_bytes, pos + ch_len, total_bytes)
                 if next_ch == '/':
@@ -343,15 +343,12 @@ class LumenLangLexer(QsciLexerCustom):
                     j = pos
                     comment_style = self.STYLE_COMMENT
 
-                    # Третий символ: ! или ?
+                    # ????? doc: //? ... -> QuestionComment. //! ? ??????? ???????????.
                     if j + ch_len + next_len < end:
                         third_ch, third_len = self._get_char_at(
                             text_bytes, j + ch_len + next_len, total_bytes
                         )
-                        if third_ch == '!':
-                            comment_style = self.STYLE_COMMENT_DOC
-                            j += third_len
-                        elif third_ch == '?':
+                        if third_ch == '?':
                             comment_style = self.STYLE_COMMENT_QUESTION
                             j += third_len
 
@@ -366,16 +363,22 @@ class LumenLangLexer(QsciLexerCustom):
                     continue
 
                 if next_ch == '*':
-                    # Блочный комментарий /* ... */
+                    # ????: /*? ... ?*/ (doc, QuestionComment) ??? ??????? /* ... */
                     expecting_namespace = False
                     close = text_bytes.find(b'*/', pos + ch_len + next_len,
                                             total_bytes)
                     if close == -1:
                         close = total_bytes
-                        end = total_bytes  # не закрыт — стилизуем до конца
+                        end = total_bytes  # ?? ????? ? ????????? ?? ?????
                     else:
                         close += 2
-                    self.setStyling(close - pos, self.STYLE_COMMENT)
+                    comment_style = self.STYLE_COMMENT
+                    k = pos + ch_len + next_len
+                    if k < total_bytes:
+                        third_ch, _ = self._get_char_at(text_bytes, k, total_bytes)
+                        if third_ch == '?':
+                            comment_style = self.STYLE_COMMENT_QUESTION
+                    self.setStyling(close - pos, comment_style)
                     pos = close
                     continue
 

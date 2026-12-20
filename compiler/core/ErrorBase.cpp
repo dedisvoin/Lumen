@@ -1118,7 +1118,7 @@ namespace DEEP_ERRORS {
         return BaseError(msg, token)
             .withType(MessageType::ExecutableError)
             .withCode(106)
-            .withHint("Write e.g. 'Vec[i64, 8]' for a struct declared as 'struct[T, Size: i64 = -1] Vec'.");
+            .withHint("Write e.g. 'Vec:[i64, 8]' for a struct declared as 'struct[T, Size: i64 = -1] Vec'.");
     }
 
     BaseError STRUCT_VALUE_GENERIC_TYPE(const Token& token, const String& name, const String& found) noexcept {
@@ -1128,6 +1128,15 @@ namespace DEEP_ERRORS {
             .withType(MessageType::ExecutableError)
             .withCode(107)
             .withHint("Size/value parameters take an integer literal or constant.");
+    }
+
+    BaseError GENERIC_STRUCT_MARKER_REQUIRED(const Token& token, const String& name) noexcept {
+        String msg = "Generic type '"; msg += name;
+        msg += "' must be instantiated with ':' — write '"; msg += name; msg += ":[...]'";
+        return BaseError(msg, token)
+            .withType(MessageType::ExecutableError)
+            .withCode(192)
+            .withHint("Bare 'Name[...]' always means indexing; use 'Name:[Type, Size]' for a generic type.");
     }
 
     BaseError MISSING_REQUIRED_FIELD(const Token& token, const String& field, const String& name) noexcept {
@@ -1547,6 +1556,34 @@ namespace DEEP_ERRORS {
             .withType(MessageType::ExecutableError)
             .withCode(92)
             .withHint("Declare the function before the call, or check the spelling.");
+    }
+
+    BaseError NOT_GENERIC_FUNCTION(const Token& token, const String& name) noexcept {
+        String msg = "Function '";
+        msg += name; msg += "' is not generic; ':[...]' requires a generic function";
+        return BaseError(msg, token)
+            .withType(MessageType::ExecutableError)
+            .withCode(162)
+            .withHint("Declare the function with generic parameters (e.g. 'fn id[T](x: T)'), or remove ':[...]'.");
+    }
+
+    BaseError GENERIC_OVERLOAD_NOT_FOUND(const Token& token, const String& name,
+                                         const String& requested, const String& available) noexcept {
+        String msg = "No generic overload of '";
+        msg += name; msg += "' with parameters (" + requested + "); available: " + available;
+        return BaseError(msg, token)
+            .withType(MessageType::ExecutableError)
+            .withCode(174)
+            .withHint("Use ':<param, ...>' with the formal parameter names of the overload you want.");
+    }
+
+    BaseError AMBIGUOUS_GENERIC_OVERLOAD(const Token& token, const String& name,
+                                         const String& available) noexcept {
+        String msg = "Ambiguous generic overload of '" + name + "'; available: " + available;
+        return BaseError(msg, token)
+            .withType(MessageType::ExecutableError)
+            .withCode(184)
+            .withHint("Specify the overload with ':<param, ...>', e.g. '" + name + ":<x, y>[i64]'.");
     }
 
     BaseError NO_MATCHING_OVERLOAD(const Token& start, const Token& end, const String& name, const String& args) noexcept {

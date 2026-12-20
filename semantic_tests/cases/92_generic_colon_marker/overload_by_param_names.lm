@@ -1,0 +1,10 @@
+// @name: :<param names>[...] selects a generic overload in value position
+// @run: both
+// @no_error
+// @out_lines:
+// | 7
+fn pair[T](x: T, y: T) -> T : ret x;
+fn pair[T](x: T) -> T : ret x;
+
+let f = pair:<x, y>[i64];
+echo f(7, 13);

@@ -1,0 +1,9 @@
+// @name: bare generic struct in a type annotation is rejected
+// @run: both
+// @error: error[192]
+
+struct[T] Box {
+    strict let v: T;
+}
+
+fn make() -> Box[i64] : ret Box[i64]{v: 7};

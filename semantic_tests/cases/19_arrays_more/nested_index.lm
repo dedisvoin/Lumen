@@ -1,0 +1,6 @@
+// @name: nested array index
+// @run: both
+// @out_lines:
+// | 4
+let a: Array:[Array:[i64]] = {{1,2},{3,4}};
+echo a[1][1];

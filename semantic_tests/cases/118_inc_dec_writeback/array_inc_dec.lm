@@ -1,0 +1,29 @@
+// @name: ++/-- on array elements writes back
+// @run: both
+// @out_lines:
+// | 11
+// | 21
+// | 11
+// | 12
+// | 11
+// | 20
+// | 2
+// | 5
+let a = {10, 20};
+a[0]++;
+echo a[0];
+++a[1];
+echo a[1];
+let old = a[0]++;
+echo old;
+echo a[0];
+a[0]--;
+echo a[0];
+--a[1];
+echo a[1];
+
+let g = {{1, 2}, {3, 4}};
+g[0][0]++;
+echo g[0][0];
+++g[1][1];
+echo g[1][1];

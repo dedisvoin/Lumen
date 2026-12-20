@@ -1,0 +1,11 @@
+// @name: bool char str literals
+// @run: both
+// @out_lines:
+// | true
+// | false
+// | A
+// | hello
+echo true;
+echo false;
+echo 'A';
+echo "hello";

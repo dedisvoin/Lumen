@@ -9,7 +9,7 @@ import ctypes
 from pathlib import Path
 from typing import Optional
 
-# Корень проекта (Lumen/) — чтобы импорты editor.* работали из любой точки
+
 _project_root = Path(__file__).resolve().parent.parent
 if str(_project_root) not in sys.path:
     sys.path.insert(0, str(_project_root))

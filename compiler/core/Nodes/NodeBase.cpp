@@ -81,7 +81,8 @@ enum NodeTypes {
     NodeExit,
     NodeAppend,
     NodeReserve,
-    NodeEvalBlock
+    NodeEvalBlock,
+    NodeGenericFnValue
 };
 
 enum NodeOperation {

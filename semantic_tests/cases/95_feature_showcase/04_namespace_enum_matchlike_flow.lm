@@ -1,0 +1,31 @@
+// @name: 04 namespaces, enums, if/while/for, comparison
+// @run: both
+// @out_lines:
+// | 3
+// | 1
+// | 6
+// | blue
+
+namespace Math {
+    fn add(a: i64, b: i64) -> i64 : ret a + b;
+    let BASE: i64 = 1;
+}
+
+enum Color { Red, Green, Blue }
+
+fn color_name(c: Color) -> str : {
+    if (c == Color::Red) ret "red";
+    if (c == Color::Green) ret "green";
+    ret "blue";
+}
+
+let sum = Math::add(Math::BASE, 2);
+echo sum;
+echo Color::Green;
+
+let acc: i64 = 0;
+for (let i: i64 = 1; i <= 3; i = i + 1;) {
+    acc = acc + i;
+}
+echo acc;
+echo color_name(Color::Blue);

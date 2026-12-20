@@ -1,0 +1,25 @@
+// @name: 06 arrays, tuples/array ops, string, casts, typeof/typeis
+// @run: both
+// @out_lines:
+// | 3
+// | 1
+// | 2
+// | 3
+// | 7
+// | i64
+// | i64 | str
+// | ab
+
+let a: Array:[i64] = {1, 2, 3};
+echo sizeof(a);
+for (let i: i64 = 0; i < sizeof(a); i = i + 1;) {
+    echo a[i];
+}
+
+let x: i64|str = 7;
+echo x;
+echo typeof(x);
+echo typeis(x);
+
+let s = "a" + "b";
+echo s;

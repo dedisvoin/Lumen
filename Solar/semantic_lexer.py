@@ -547,8 +547,13 @@ class SemanticLexer(QsciLexerCustom):
             for m in self._block_comment_re.finditer(seg):
                 s0 = start + m.start()
                 if not in_string(s0):
+                    style = _STYLE_COMMENT
+                    if self._language == "lumenlang":
+                        body = m.group(0)
+                        if body.startswith(b"/*?"):
+                            style = _STYLE_COMMENT_QUESTION
                     items.append((s0, m.end() - m.start(),
-                                   _STYLE_COMMENT, _PRIO_LEX_OVERRIDE))
+                                   style, _PRIO_LEX_OVERRIDE))
                     comment_spans.append((s0, s0 + (m.end() - m.start())))
         if self._line_comment_re is not None:
             pos = 0
@@ -563,13 +568,10 @@ class SemanticLexer(QsciLexerCustom):
                     pos = next((ee - start for ss, ee in string_spans
                                 if ss <= s0 < ee), m.end())
                 else:
-                    # //! (указание) и //? (вопрос/warning) — отдельные стили
+                    # ????? doc Lumen: //? ... -> QuestionComment. //! ? ??????? ???????????.
                     body = seg[m.start():m.end()]
                     lc = self._line_comment
-                    if (lc and body.startswith(lc.encode() + b"!")
-                            and self._language == "lumenlang"):
-                        style = _STYLE_COMMENT_DOC
-                    elif (lc and body.startswith(lc.encode() + b"?")
+                    if (lc and body.startswith(lc.encode() + b"?")
                             and self._language == "lumenlang"):
                         style = _STYLE_COMMENT_QUESTION
                     else:
@@ -577,8 +579,7 @@ class SemanticLexer(QsciLexerCustom):
                     items.append((s0, m.end() - m.start(), style,
                                    _PRIO_LEX_OVERRIDE))
                     comment_spans.append((s0, s0 + (m.end() - m.start())))
-                    pos = m.end()
-        # Препроцессорные директивы (#include/#define/…) — только для C/C++,
+                    pos = m.end()        # Препроцессорные директивы (#include/#define/…) — только для C/C++,
         # иначе в Python '# комментарий' тоже красится/подчёркивается как
         # директива, что некорректно.
         if self._language == "cpp":

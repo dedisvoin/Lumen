@@ -1,6 +1,6 @@
 #pragma once
 
-#include "std/Typing.lm"
+#include "std/Types.lm"
 #cppinclude "std/_Convert.cpp"
 
 extern fn to_raf_int(s: str | char) -> ?i64  : { null };
@@ -10,7 +10,7 @@ extern fn to_raf_str(v: any) -> ?str  : { null };
 
 final const let COMP_TIME_STR = "~cts~";
 
-/*
+/*?
 Преобразует строку в целое число i64.
 
 Разбираются необязательный знак (`+`/`-`) и десятичные цифры; окружающие
@@ -31,15 +31,15 @@ let txt = to_int("abc");   // 0
 - CompileTime[i64] — разобранное число. Результат НЕ nullable: при неудачном
   разборе возвращается 0, а не null. Если нужно отличить «не число» от нуля,
   используйте `to_raf_int`, который возвращает `?i64` (null при неудаче).
-*/
-fn to_int(s: str | char) -> CompileTime[i64]  : {
+ ?*/
+fn to_int(s: str | char) -> CompileTime:[i64]  : {
     ret CompileTime::from:[i64](to_raf_int(s) ?? 0);
 }
 
 
 
 
-/*
+/*?
 Преобразует строку в дробное число f64.
 
 Разбираются необязательный знак, целая и дробная части (разделитель — точка)
@@ -60,13 +60,13 @@ let e = to_float("3.14x");   // null — после числа остался м
 Возвращает:
 - CompileTime[?f64] — разобранное число; value = null, если строка не является
   числом (в том числе при переполнении в бесконечность).
-*/
-fn to_float(s: str | char) -> CompileTime[f64]  : {
+ ?*/
+fn to_float(s: str | char) -> CompileTime:[f64]  : {
     ret CompileTime::from:[f64](to_raf_float(s) ?? 0.0);
 }
 
 
-/*
+/*?
 Преобразует значение любого типа в строку.
 
 Формат совпадает с тем, что печатает `outln`: целые значения — без дробной
@@ -98,8 +98,8 @@ let g = to_str(3.5?);          // "3.500000"
 
 Возвращает:
 - CompileTime[str] — строковое представление значения.
-*/
-fn to_str(v: any) -> CompileTime[str]  : {
+ ?*/
+fn to_str(v: any) -> CompileTime:[str]  : {
     ret CompileTime::from:[str](to_raf_str(v) ?? COMP_TIME_STR);
 }
 

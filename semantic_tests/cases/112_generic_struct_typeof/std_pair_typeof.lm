@@ -1,0 +1,9 @@
+// @name: typeof generic struct from std/Pair keeps concrete generic arguments
+// @run: both
+// @out_lines:
+// | Pair[str, bool]
+
+#include "std/Pair.lm"
+
+let p = Pair("Ivan", true);
+eval echo typeof(p);

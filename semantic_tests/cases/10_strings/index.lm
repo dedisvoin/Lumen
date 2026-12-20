@@ -1,0 +1,6 @@
+// @name: string index
+// @run: both
+// @out_lines:
+// | h
+let s = "hi";
+echo s[0];

@@ -1,0 +1,19 @@
+// @name: 09 nullable/union flow and type checks
+// @run: both
+// @out_lines:
+// | null
+// | 5
+// | i64
+// | Null
+
+fn maybe(flag: bool) -> ?i64 : {
+    if (flag) ret 5;
+    ret null;
+}
+
+let a = maybe(false);
+let b = maybe(true);
+eval echo a;
+eval echo b;
+eval echo typeof(b);
+eval echo typeis(a);

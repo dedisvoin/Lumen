@@ -1,0 +1,8 @@
+// @name: unknown generic name in static return is diagnosed
+// @run: -r
+// @error: 73
+
+struct[T] Box {
+    strict let v: T;
+    static fn bad(x: T) -> Box:[U] : { ret Box:[T]{v:x}; }
+}

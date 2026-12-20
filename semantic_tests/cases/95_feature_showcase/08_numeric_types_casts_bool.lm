@@ -1,0 +1,19 @@
+// @name: 08 numeric types, casts, bool truthiness, bitwise/arith
+// @run: both
+// @out_lines:
+// | 44
+// | 3
+// | true
+// | false
+// | 4
+// | 1
+// | 7
+
+let narrow = 300 as i8;
+echo narrow;
+echo 3.9 as i64;
+echo (1 as bool);
+echo (0 as bool);
+echo (5 & 6);
+echo (5 % 2);
+echo (5 | 2);

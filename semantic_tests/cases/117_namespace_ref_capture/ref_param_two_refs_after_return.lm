@@ -1,0 +1,15 @@
+// @name: two ref params captured by namespace can be written after return
+// @run: both
+// @out_lines:
+// | 100
+// | 200
+fn link(ref a, ref b) -> Namespace : {
+    ret namespace {};
+}
+let a = 10;
+let b = 30;
+let l = link(a, b);
+l::a = 100;
+l::b = 200;
+echo a;
+echo b;

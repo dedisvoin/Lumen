@@ -1,0 +1,24 @@
+// @name: generic fn returns nested reified generic struct
+// @run: both
+// @out_lines:
+// | 5
+
+struct[T] Box {
+    strict let v: T;
+    static fn __call__(x: T) -> Box:[T] : { 
+        ret Box:[T]{v: x}; 
+    }
+}
+
+
+struct[Ok_T = Null] Ok {
+    strict let res: ?Ok_T;
+    static fn __call__[T](obj: T) -> Ok:[T] : { 
+        ret Ok:[T]{res: obj}; 
+    }
+}
+
+fn wrap[T](x: T) -> Ok:[Box:[T]] : { ret Ok((Box:[T])(x)); }
+
+let r = wrap:[i64](5);
+eval echo r.res.v;

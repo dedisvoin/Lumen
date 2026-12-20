@@ -1,0 +1,16 @@
+// @name: top-level generic struct field typeis
+// @run: both
+// @out_lines:
+// | 7
+// | i64
+// | 4
+// | f64
+struct[T] B {
+    let val: T;
+}
+let b1 = B:[i64]{val: 7};
+let b2 = B:[f64]{val: 4};
+echo b1.val;
+echo typeis(b1.val);
+echo b2.val;
+echo typeis(b2.val);

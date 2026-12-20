@@ -1,0 +1,12 @@
+// @name: P2-14 typeof on Type values matches interpreter
+// @run: both
+// @out_lines:
+// | i64
+// | Type
+// | Type
+// | Null
+let t = i64;
+echo typeof(t);
+echo typeof(Type);
+echo typeof(StructType);
+echo typeof(Null);

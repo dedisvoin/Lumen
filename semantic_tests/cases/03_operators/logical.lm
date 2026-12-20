@@ -1,0 +1,11 @@
+// @name: logical operators
+// @run: both
+// @out_lines:
+// | true
+// | false
+// | true
+// | false
+echo true && true;
+echo true && false;
+echo false || true;
+echo !true;

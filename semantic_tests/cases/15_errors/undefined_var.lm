@@ -1,0 +1,5 @@
+// @name: undefined variable
+// @run: -r
+// @note: native build currently does not diagnose undefined variable; tracked separately
+// @error: Undefined variable
+echo nope;

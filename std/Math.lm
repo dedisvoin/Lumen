@@ -3,19 +3,19 @@
 #include "std/Typing.lm"
 #cppinclude "std/_Math.cpp"
 
-/*
+/*?
 Число Пи (отношение длины окружности к диаметру).
-*/
+ ?*/
 final strict const let PI: f64 = 3.14159265358979323846;
 
-/*
+/*?
 Число Тау (2 * Пи).
-*/
+ ?*/
 final strict const let TAU: f64 = 6.28318530717958647692;
 
-/*
+/*?
 Основание натурального логарифма (число Эйлера).
-*/
+ ?*/
 final strict const let E: f64 = 2.71828182845904523536;
 
 
@@ -23,7 +23,7 @@ final strict const let E: f64 = 2.71828182845904523536;
 
 
 
-/*
+/*?
 Максимум из двух чисел 
 (арифметическое сравнение).
 
@@ -38,12 +38,12 @@ echo max(a, b); // 10
 ```lumen
 const res = max(10000, 0); // res: 10000
 ```
-*/
+ ?*/
 fn max(const a: Numeric, const b: Numeric) -> Numeric  : {
     ret if (a > b) { a } else { b };
 }
 
-/*
+/*?
 Минимум из двух чисел 
 (арифметическое сравнение).
 
@@ -58,12 +58,12 @@ echo min(a, b); // 3.14
 ```lumen
 const res = min(10000, 0); // res: 0
 ```
-*/
+ ?*/
 fn min(const a: Numeric, const b: Numeric) -> Numeric  : {
     ret if (a < b) { a } else { b };
 }
 
-/*
+/*?
 Модуль (абсолютное значение) числа.
 
 ```lumen
@@ -76,12 +76,12 @@ echo abs(0);     // 0
 - то же число без знака; тип результата повторяет тип аргумента
   (целое остаётся i64, дробное остаётся f64);
 - null — если аргумент отсутствует или не является числом.
-*/
+ ?*/
 extern fn abs(x: Numeric) -> CompileTime[Numeric]  : { 
     CompileTime::from:[typeof(x)]()
 };
 
-/*
+/*?
 Зажимает число в диапазон [lo, hi].
 
 ```lumen
@@ -99,12 +99,12 @@ echo clamp(3.5, 0, 1);   // 1.0
 Возвращает:
 - x, приведённое к диапазону; тип результата совпадает с типом x;
 - null — если аргументов меньше трёх или любой из них не число.
-*/
+ ?*/
 extern fn clamp(x: Numeric, lo: Numeric, hi: Numeric) -> CompileTime[Numeric]  : { 
     CompileTime::from:[f64]()
 };
 
-/*
+/*?
 Знак числа: -1, 1 или 0.
 
 ```lumen
@@ -116,12 +116,12 @@ echo sign(0);   // 0
 Возвращает:
 - i64: -1 (x < 0), 1 (x > 0), 0 (x == 0);
 - null — если аргумент отсутствует или не является числом.
-*/
+ ?*/
 extern fn sign(x: Numeric) -> CompileTime[i64]  : {
     CompileTime::from:[typeof(x)]()
 };
 
-/*
+/*?
 Квадратный корень.
 
 ```lumen
@@ -132,12 +132,12 @@ echo sqrt(2);     // 1.4142135623730951
 Возвращает:
 - f64 — корень из x (для отрицательных x — NaN);
 - null — если аргумент отсутствует или не является числом.
-*/
+ ?*/
 extern fn sqrt(x: Numeric) -> CompileTime[f64]  : {
     CompileTime::from:[typeof(x)]()
 };
 
-/*
+/*?
 Возведение в степень: base ^ exp.
 
 ```lumen
@@ -149,12 +149,12 @@ echo pow(81, 0.25); // 3.0
 Возвращает:
 - f64 — base в степени exp;
 - null — если аргументов меньше двух или любой из них не число.
-*/
+ ?*/
 extern fn pow(base: Numeric, exp: Numeric) -> CompileTime[f64]  : { 
     CompileTime::from:[typeof(base)]()
 };
 
-/*
+/*?
 Натуральный логарифм (по основанию e).
 
 ```lumen
@@ -165,57 +165,57 @@ echo ln(1);     // 0.0
 Возвращает:
 - f64 — логарифм x; для x <= 0 — NaN или -inf;
 - null — если аргумент отсутствует или не является числом.
-*/
+ ?*/
 extern fn ln(x: Numeric) -> f64  : { 0.0 };
 
-/*
+/*?
 Десятичный логарифм (по основанию 10).
 
 ```lumen
 echo log10(1000); // 3.0
 ```
-*/
+ ?*/
 extern fn log10(x: Numeric) -> f64  : { 0.0 };
 
-/*
+/*?
 Двоичный логарифм (по основанию 2).
 
 ```lumen
 echo log2(8); // 3.0
 ```
-*/
+ ?*/
 extern fn log2(x: Numeric) -> f64  : { 0.0 };
 
-/*
+/*?
 Экспонента: e^x.
 
 ```lumen
 echo exp(1); // 2.718281828459045
 ```
-*/
+ ?*/
 extern fn exp(x: Numeric) -> f64  : { 0.0 };
 
-/*
+/*?
 Округление вниз (к меньшему целому).
 
 ```lumen
 echo floor(3.7);   // 3.0
 echo floor(-3.2);  // -4.0
 ```
-*/
+ ?*/
 extern fn floor(x: Numeric) -> f64  : { 0.0 };
 
-/*
+/*?
 Округление вверх (к большему целому).
 
 ```lumen
 echo ceil(3.2);   // 4.0
 echo ceil(-3.7);  // -3.0
 ```
-*/
+ ?*/
 extern fn ceil(x: Numeric) -> f64  : { 0.0 };
 
-/*
+/*?
 Округление к ближайшему целому (половинки — вверх).
 
 ```lumen
@@ -223,20 +223,20 @@ echo round(2.4);  // 2.0
 echo round(2.5);  // 3.0
 echo round(-2.5); // -2.0
 ```
-*/
+ ?*/
 extern fn round(x: Numeric) -> f64  : { 0.0 };
 
-/*
+/*?
 Отбрасывание дробной части (округление к нулю).
 
 ```lumen
 echo trunc(3.9);   // 3.0
 echo trunc(-3.9);  // -3.0
 ```
-*/
+ ?*/
 extern fn trunc(x: Numeric) -> f64  : { 0.0 };
 
-/*
+/*?
 Остаток от деления (со знаком делимого).
 
 ```lumen
@@ -248,5 +248,5 @@ echo fmod(7.5, 2);  // 1.5
 Возвращает:
 - f64 — остаток от деления a на b;
 - null — если аргументов меньше двух или любой из них не число.
-*/
+ ?*/
 extern fn fmod(a: Numeric, b: Numeric) -> f64  : { 0.0 };

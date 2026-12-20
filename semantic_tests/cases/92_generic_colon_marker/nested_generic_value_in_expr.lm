@@ -1,0 +1,15 @@
+// @name: generic value specialization nested in binary and unary expressions
+// @run: both
+// @no_error
+// @out_lines:
+// | 8
+// | 8
+// | -7
+// | true
+fn id[T](x: T) -> T : ret x;
+fn call(f: Func, x: i64) -> auto : { ret f(x); }
+
+echo call(id:[i64], 7) + 1;
+echo 1 + call(id:[i64], 7);
+echo -call(id:[i64], 7);
+echo (call(id:[i64], 7) > 0);

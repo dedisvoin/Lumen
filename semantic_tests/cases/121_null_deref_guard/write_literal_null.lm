@@ -1,0 +1,6 @@
+// @name: write through null pointer literal
+// @run: both
+// @error: null pointer
+let p = ptr(0, i64);
+*p = 5;
+echo "after";

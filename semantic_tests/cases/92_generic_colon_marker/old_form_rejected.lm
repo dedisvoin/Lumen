@@ -1,0 +1,5 @@
+// @name: old id[i64](x) generic call form is no longer supported
+// @run: both
+// @error: Cannot index a value of type
+fn id[T](x: T) -> T : ret x;
+echo id[i64](7);

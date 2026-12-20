@@ -1,0 +1,10 @@
+// @name: writing through ref param bound to const static field is rejected
+// @run: -r
+// @error: Cannot reassign
+fn bump(ref v: i64) : { v += 1; }
+
+struct Test {
+    const static let in_a = 10;
+}
+
+bump(Test::in_a);

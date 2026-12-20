@@ -1,0 +1,7 @@
+// @name: enum arg and return
+// @run: both
+// @out_lines:
+// | 1
+enum C { A, B }
+fn id(c: C) -> C : ret c;
+echo id(C::B);

@@ -1,0 +1,14 @@
+// @name: P2-16 any keeps dynamic value and arithmetic
+// @run: both
+// @out_lines:
+// | 5
+// | i64
+// | any
+// | 6
+// | i64
+let v: any = 5;
+echo v;
+echo typeof(v);
+echo typeis(v);
+echo v + 1;
+echo typeof(v + 1);

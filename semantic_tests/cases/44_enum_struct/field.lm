@@ -1,0 +1,8 @@
+// @name: enum as struct field
+// @run: both
+// @out_lines:
+// | 1
+enum C { A, B, C }
+struct S { let c: C = C::A; }
+let s = S{c: C::B};
+echo s.c;

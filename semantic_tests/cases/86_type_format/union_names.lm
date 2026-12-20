@@ -1,0 +1,9 @@
+// @name: Union name comparisons ignore | inside Array[...]
+// @run: both
+// @out_lines:
+// | true
+// | true
+let a: Array:[i64 | str] = {};
+let b: Array:[str | i64] = {};
+echo typeis(a) == typeis(b);
+echo (typeis(a) | bool) == (bool | typeis(b));

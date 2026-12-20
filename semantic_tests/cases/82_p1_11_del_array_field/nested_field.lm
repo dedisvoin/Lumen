@@ -1,0 +1,9 @@
+// @name: P1-11 del element of array behind nested struct fields
+// @run: both
+// @out_lines:
+// | {2, 3}
+struct Inner { let a: Array:[i64] = {1, 2, 3}; }
+struct Outer { let inner: Inner = Inner{}; }
+let s = Outer{};
+del s.inner.a, 0;
+echo s.inner.a;

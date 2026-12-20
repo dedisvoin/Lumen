@@ -1,0 +1,17 @@
+// @name: generic alias used as generic argument
+// @run: both
+// @out_lines:
+// | 5
+
+struct[T] Box {
+    strict let v: T;
+    static fn __call__(v: T) -> Box:[T] : { ret Box:[T]{v: v}; }
+}
+struct[Ok_T = Null] Ok {
+    strict let res: ?Ok_T;
+    static fn __call__[T](obj: T) -> Ok:[T] : { ret Ok:[T]{res: obj}; }
+}
+
+let BoxI = Box:[i64];
+let r = Ok:[BoxI](BoxI(5));
+echo r.res.v;

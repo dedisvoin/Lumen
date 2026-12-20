@@ -1,0 +1,5 @@
+// @name: final cannot be reassigned
+// @run: both
+// @error: Cannot reassign variable
+final let x = 1;
+x = 2;

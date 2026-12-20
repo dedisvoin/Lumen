@@ -1,0 +1,11 @@
+// @name: parenthesized Func field call with a callable struct works in both engines
+// @run: both
+// @no_error
+// @out_lines:
+// | 30
+struct Adder {
+    fn __call__(self, a, b) : ret a + b;
+}
+struct Holder { let op: Func; }
+let h = Holder{op: Adder{}};
+echo (h.op)(10, 20);

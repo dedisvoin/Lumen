@@ -1,0 +1,13 @@
+// @name: D06 known divergence: typeis(function variable) is its signature
+// @run: both
+// @out_lines:
+// | (Function[](i64) -> i64)
+// | (Function[](i64) -> i64)
+// | (Function[](i64) -> i64)
+// | (Function[](i64) -> i64)
+fn f(a: i64) -> i64 : ret a + 1;
+echo typeof(f);
+echo typeis(f);
+let g = f;
+echo typeof(g);
+echo typeis(g);

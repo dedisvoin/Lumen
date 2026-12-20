@@ -1,0 +1,14 @@
+// @name: ref let aliases a mutable static struct field
+// @run: both
+// @out_lines:
+// | 7
+// | 9
+struct Test {
+    static let m = 5;
+    const static let c = 9;
+}
+
+ref let a = Test::m;
+a = 7;
+echo Test::m;
+echo Test::c;

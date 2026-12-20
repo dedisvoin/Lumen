@@ -1,0 +1,21 @@
+// @name: generic struct via :[...] marker
+// @run: both
+// @no_error
+// @out_lines:
+// | Vector[i64, 10]
+// | Vector[f64, 10]
+// | Vector[i64, -1]
+// | StructType
+
+struct[T, SIZE: i64 = -1] Vector {
+    strict let _array: Array:[T, SIZE];
+}
+
+let VectorI = Vector:[i64, 10];
+let VectorF = Vector:[f64, 10];
+let VectorD = Vector:[i64];
+
+echo VectorI;
+echo VectorF;
+echo VectorD;
+echo typeof(VectorI);

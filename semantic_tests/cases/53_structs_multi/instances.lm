@@ -1,0 +1,10 @@
+// @name: multiple struct instances
+// @run: both
+// @out_lines:
+// | 1
+// | 2
+struct P { let x: i64 = 0; }
+let a = P{x:1};
+let b = P{x:2};
+echo a.x;
+echo b.x;

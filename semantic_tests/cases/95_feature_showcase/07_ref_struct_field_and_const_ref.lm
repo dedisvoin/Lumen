@@ -1,0 +1,22 @@
+// @name: 07 ref struct field, const ref view, method mutation
+// @run: both
+// @out_lines:
+// | 10
+// | 20
+// | 21
+// | 21
+
+struct S { let x: i64 = 0; }
+
+fn inc_field(ref s: S) : {
+    s.x = s.x + 1;
+}
+
+let s = S{x: 10};
+echo s.x;
+const ref let r = s;
+s.x = 20;
+echo r.x;
+inc_field(s);
+echo s.x;
+echo r.x;

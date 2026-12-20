@@ -1,0 +1,14 @@
+// @name: multiple return branches
+// @run: both
+// @out_lines:
+// | neg
+// | zero
+// | pos
+fn sign(x: i64) -> str : {
+    if (x < 0) { ret "neg"; }
+    if (x == 0) { ret "zero"; }
+    ret "pos";
+}
+echo sign(-1);
+echo sign(0);
+echo sign(2);

@@ -1,0 +1,9 @@
+// @name: multiple functions
+// @run: both
+// @out_lines:
+// | 3
+// | 2
+fn a() -> i64 : ret 3;
+fn b() -> i64 : ret 2;
+echo a();
+echo b();

@@ -2,6 +2,7 @@
 
 #include <string>
 #include <map>
+#include <unordered_map>
 #include <iostream>
 #include <cmath>
 #include <vector>
@@ -11,6 +12,8 @@
 #include <cstring>
 #include <cstdio>
 #include <algorithm>
+#include <set>
+#include <cstdint>
 
 namespace rt {
 
@@ -141,7 +144,7 @@ static inline double fromhalf(unsigned short h) {
 
 struct Box {
     enum Tag { T_NULL, T_i8, T_i16, T_i32,
-               T_i64, T_f16, T_f32, T_f64, T_BOOL, 
+               T_i64, T_f16, T_f32, T_f64, T_BOOL,
                T_CHAR, T_STR, T_ARR, T_TUP, T_FN, T_CLOSURE,
                T_TYPE, T_STRUCTTYPE, T_STRUCT,
                T_PTR, T_REF, T_REFI, T_FN_OV } t = T_NULL;
@@ -153,14 +156,16 @@ struct Box {
     std::vector<Box> items;
     FnPtr fp = nullptr;
     std::shared_ptr<ClosFn> cl;
-    std::shared_ptr<std::vector<std::pair<std::vector<std::string>, FnPtr>>> fn_ov; 
-    
+    std::shared_ptr<std::vector<std::pair<std::vector<std::string>, FnPtr>>> fn_ov;
+
     std::string  tname;
     std::string  ftype;   // P2-14: сигнатура функции-значения для typeof()
     std::string  dtype;   // объявленный тип аргумента, принесённый в ref-параметр (typeis)
-    
+
     std::shared_ptr<std::map<std::string, Box>> sm;
     std::shared_ptr<std::map<std::string, std::string>> fdecl;
+    // для T_STRUCTTYPE: поля с модификатором strict (проверка при инстансе)
+    std::shared_ptr<std::set<std::string>> strict_fields;
 
     std::shared_ptr<Box> heap;
     std::shared_ptr<Box> sp;
@@ -170,6 +175,7 @@ struct Box {
     long long mods = 0;
     long long addr = -1;
     long long refi = 0;
+    bool lit = false;   // P1-15: ptr(addr,T) — «сырой» литерал, heap не живая ячейка
 
     static Box null()           { Box v; v.t = T_NULL; return v; }
     static Box i8 (long long x) { Box v; v.t = T_i8;  v.i = x; return v; }
@@ -184,9 +190,9 @@ struct Box {
     static Box str(std::string x){ Box v; v.t = T_STR; v.s = std::move(x); return v; }
     static Box arr(std::vector<Box> x){ Box v; v.t = T_ARR; v.items = std::move(x); return v; }
     static Box tup(std::vector<Box> x){ Box v; v.t = T_TUP; v.items = std::move(x); return v; }
-    
-    static Box fn(FnPtr x, const std::string& sig = "") { 
-        Box v; v.t = T_FN;  v.fp = x; v.ftype = sig; return v; 
+
+    static Box fn(FnPtr x, const std::string& sig = "") {
+        Box v; v.t = T_FN;  v.fp = x; v.ftype = sig; return v;
     }
     static Box fn_ovbox(std::vector<std::pair<std::vector<std::string>, FnPtr>> ov,
                         const std::string& sig = "") {
@@ -195,12 +201,28 @@ struct Box {
         v.ftype = sig;
         return v;
     }
-    
+
     static Box clos(ClosFn f, const std::string& sig = "") {
         Box v; v.t = T_CLOSURE; v.cl = std::make_shared<ClosFn>(std::move(f)); v.ftype = sig; return v;
     }
     static Box typ(const std::string& tn) { Box v; v.t = T_TYPE; v.s = tn; return v; }
-    static Box struct_type(const std::string& tn) { Box v; v.t = T_STRUCTTYPE; v.s = tn; return v; }
+    // Тип структуры с необязательными метаданными: объявленные типы полей
+    // (typeis(field)), дефолты и strict-биты. Нужны локальным структурам,
+    // объявленным внутри generic-фабрики: конкретная специализация становится
+    // известна только в рантайме.
+    static Box struct_type(const std::string& tn,
+                           std::map<std::string, std::string> fd = {},
+                           std::map<std::string, Box> defaults = {},
+                           std::set<std::string> strict = {}) {
+        Box v; v.t = T_STRUCTTYPE; v.s = tn;
+        if (!fd.empty())
+            v.fdecl = std::make_shared<std::map<std::string, std::string>>(std::move(fd));
+        if (!defaults.empty())
+            v.sm = std::make_shared<std::map<std::string, Box>>(std::move(defaults));
+        if (!strict.empty())
+            v.strict_fields = std::make_shared<std::set<std::string>>(std::move(strict));
+        return v;
+    }
     static Box strct(const std::string& name, std::map<std::string, Box> f,
                      std::map<std::string, std::string> fd = {}) {
         Box v; v.t = T_STRUCT; v.tname = name;
@@ -208,16 +230,22 @@ struct Box {
         if (!fd.empty()) v.fdecl = std::make_shared<std::map<std::string, std::string>>(std::move(fd));
         return v;
     }
-    static Box ptr(Box x) { Box v; v.t = T_PTR; v.addr = (x.t >= T_i8 && x.t <= T_i64) ? x.i : -1; v.heap = std::make_shared<Box>(std::move(x)); return v; }
-    static Box rref(std::shared_ptr<Box> p) { 
-        Box v; v.t = T_REF; v.sp = std::move(p); return v; 
+    static Box ptr(Box x) {
+        Box v; v.t = T_PTR;
+        v.addr = (x.t >= T_i8 && x.t <= T_i64) ? x.i : -1;
+        v.heap = std::make_shared<Box>(std::move(x));   // дескриптор типа для tyname()
+        v.lit = true;                                    // P1-15: ячейка не живая
+        return v;
+    }
+    static Box rref(std::shared_ptr<Box> p) {
+        Box v; v.t = T_REF; v.sp = std::move(p); return v;
     }
     static Box refcell(Box x) { return Box::rref(std::make_shared<Box>(std::move(x))); }
 };
 
 // невладеющий shared_ptr на существующую Box-ячейку (стабильна: узлы std::map не переезжают)
-static inline std::shared_ptr<Box> refcell_ptr(Box& b) { 
-    return std::shared_ptr<Box>(&b, [](Box*){}); 
+static inline std::shared_ptr<Box> refcell_ptr(Box& b) {
+    return std::shared_ptr<Box>(&b, [](Box*){});
 }
 
 // --- модификаторы объявления, переносимые значением (для `mod(refParam, m)`) ---
@@ -264,6 +292,41 @@ static inline Box make_new(Box x) {
     return v;
 }
 
+// Разделитель компонентов пути поля во внутреннем представлении T_REFI.s.
+static constexpr char kFieldPathSep = '\x1f';
+
+// Разбор пути: пустой хвост после последнего разделителя не добавляется.
+static inline std::vector<std::string> split_field_path(const std::string& s) {
+    std::vector<std::string> path;
+    std::string cur;
+    for (char ch : s) {
+        if (ch == kFieldPathSep) { path.push_back(cur); cur.clear(); }
+        else cur += ch;
+    }
+    if (!cur.empty()) path.push_back(cur);
+    return path;
+}
+
+// Сборка пути: разделитель ставится перед не-первым компонентом.
+static inline std::string join_field_path(const std::vector<std::string>& path) {
+    std::string joined;
+    for (const auto& p : path) {
+        if (!joined.empty()) joined += kFieldPathSep;
+        joined += p;
+    }
+    return joined;
+}
+
+// T_REFI с невладеющим host: путь/индекс резолвится заново при каждом доступе,
+// поэтому переприсваивание владельца не оставляет алиас в старой копии.
+static inline Box make_path_ref(Box& root, const std::vector<std::string>& path, long long index) {
+    Box v; v.t = Box::T_REFI;
+    v.host = std::shared_ptr<Box>(&root, [](Box*){});
+    v.s = join_field_path(path);
+    v.refi = index;
+    return v;
+}
+
 // ячейка элемента для T_REFI (резолв через текущий контейнер-носитель).
 // refi == -1: ячейка поля - host + путь в s (резолвится заново при каждом доступе).
 static inline Box* fieldpath(Box& root, const std::vector<std::string>& path);
@@ -273,12 +336,7 @@ static inline Box* refi_cell(const Box& v) {
     if (!h) return nullptr;
     Box* base = h;
     if (!v.s.empty()) {
-        std::vector<std::string> path;
-        std::string cur;
-        for (char ch : v.s) {
-            if (ch == '\x1f') { path.push_back(cur); cur.clear(); } else cur += ch;
-        }
-        if (!cur.empty()) path.push_back(cur);
+        std::vector<std::string> path = split_field_path(v.s);
         if (path.empty()) return nullptr;
         base = fieldpath(*h, path);
         if (!base) return nullptr;
@@ -288,12 +346,48 @@ static inline Box* refi_cell(const Box& v) {
     if (v.refi >= (long long)base->items.size()) return nullptr;
     return &base->items[(size_t)v.refi];
 }
+static constexpr int kMaxAliasDepth = 64;
+
+// Глубокая копия ЗНАЧЕНИЯ на границе value-семантики (let, value-параметр,
+// возврат, запись в переменную/поле/элемент, append, литералы). Структуры
+// (карта полей) и массивы/кортежи (элементы) клонируются рекурсивно, поэтому
+// `let b = a; b.x = …` больше не видит `a`. Ссылки (T_REF/T_REFI), указатели,
+// функции и тип-значения остаются алиасами — этого требуют `ref let`, ref-поля
+// и указатели. Метаданные (tname/fdecl/scope) неизменяемы и разделяются.
+static inline Box value_copy(const Box& src, int depth = 0);
+static inline Box value_copy(Box&& src, int depth = 0);
+
+static inline Box value_copy(const Box& src, int depth) {
+    return value_copy(Box(src), depth);   // копия + глубокая нормализация на месте
+}
+
+static inline Box value_copy(Box&& src, int depth) {
+    if (depth > kMaxAliasDepth) return std::move(src);
+    if (src.t == Box::T_STRUCT) {
+        if (src.sm) {
+            // Поля читаем по константной ссылке: исходная карта может быть
+            // общей с живой переменной и не должна пострадать.
+            auto fields = std::make_shared<std::map<std::string, Box>>();
+            for (const auto& kv : *src.sm)
+                (*fields)[kv.first] = value_copy(kv.second, depth + 1);
+            src.sm = std::move(fields);
+        }
+        return std::move(src);
+    }
+    if (src.t == Box::T_ARR || src.t == Box::T_TUP) {
+        // items — собственный вектор этого Box: элементы можно копировать на месте.
+        for (auto& e : src.items) e = value_copy(std::move(e), depth + 1);
+        return std::move(src);
+    }
+    return std::move(src);
+}
+
 // Полное разворачивание ссылок к ячейке-цели (цепочка ref->ref->…->цель, без копий).
 // Нужно для ref-возвратов и рефов на переменные-рефы: `v = Vec::New()` держит реф
 // на ячейку рефа на объект, методы получают double-ref и т.п.
 static inline Box* derefcell(Box& v) {
     Box* c = &v;
-    for (int g = 0; g < 64; ++g) {
+    for (int g = 0; g < kMaxAliasDepth; ++g) {
         if (c->t == Box::T_REF && c->sp) { c = c->sp.get(); continue; }
         if (c->t == Box::T_REFI) { Box* n = refi_cell(*c); if (!n) return nullptr; c = n; continue; }
         break;
@@ -307,25 +401,32 @@ static inline Box derefval(const Box& v) {
     Box* c = derefcell(const_cast<Box&>(v));
     return c ? *c : Box::null();
 }
+// Значение на value-границе: верхняя ссылка разворачивается, затем — глубокая
+// копия. Вложенные ref-поля при этом остаются алиасами (value_copy их не трогает).
+static inline Box value_of(const Box& src) { return value_copy(derefval(src)); }
+static inline Box value_of(Box&& src) {
+    if (src.t == Box::T_REF || src.t == Box::T_REFI) return value_copy(derefval(src));
+    return value_copy(std::move(src));
+}
 // Метаданные объявленного типа ref-аргумента приносятся вызовом (см. reftype ниже,
 // сразу после tyname()).
+// Ячейка-цель ref-значения: T_REF -> sp, T_REFI -> элемент; nullptr — не ref.
+static inline Box* ref_target_cell(Box& b) {
+    if (b.t == Box::T_REF && b.sp) return b.sp.get();
+    if (b.t == Box::T_REFI) return refi_cell(b);
+    return nullptr;
+}
 // запись через ссылку: пишет в цель (иначе — в саму ячейку)
 static inline Box& setref(Box& slot, Box val) {
-    if (slot.t == Box::T_REF && slot.sp) { *(slot.sp) = std::move(val); return *(slot.sp); }
-    if (slot.t == Box::T_REFI) {
-        Box* c = refi_cell(slot);
-        if (c) { *c = std::move(val); return *c; }
-    }
+    val = value_of(std::move(val));
+    if (Box* c = ref_target_cell(slot)) { *c = std::move(val); return *c; }
     slot = std::move(val);
     return slot;
 }
 // slot_get() = v: запись в живой алиас-результат вызова (T_REF или T_REFI)
 static inline Box setref_call(Box alias, Box val) {
-    if (alias.t == Box::T_REF && alias.sp) { *(alias.sp) = std::move(val); return *(alias.sp); }
-    if (alias.t == Box::T_REFI) {
-        Box* c = refi_cell(alias);
-        if (c) { *c = std::move(val); return *c; }
-    }
+    val = value_of(std::move(val));
+    if (Box* c = ref_target_cell(alias)) { *c = std::move(val); return *c; }
     return val;
 }
 // ref-of-ref: алиас-копия (тот же host+index для T_REFI, та же ячейка для T_REF)
@@ -333,6 +434,23 @@ static inline Box refalias(const Box& v) {
     if (v.t == Box::T_REFI) { Box r; r.t = Box::T_REFI; r.host = v.host; r.refi = v.refi; r.s = v.s; return r; }
     if (v.t == Box::T_REF) return Box::rref(v.sp);
     return v;
+}
+
+// Виртуальные адреса для указателей на живые ячейки (аналог VirtualHeap high/slot
+// в интерпретаторе). Низкий диапазон [1..N] занят heap_arena/new; literal ptr(addr,T)
+// может указывать на произвольный адрес.
+static constexpr long long VAR_PTR_BASE = 0x1000000000000000LL;
+static constexpr long long FIELD_PTR_BASE = 0x2000000000000000LL;
+
+static inline long long var_ptr_addr(Box& b) {
+    static std::unordered_map<const Box*, long long> addrs;
+    static long long next = VAR_PTR_BASE;
+    auto it = addrs.find(&b);
+    if (it != addrs.end()) return it->second;
+    // Как в интерпретаторе VirtualHeap::allocate_high(): первый адрес = BASE + 1.
+    long long addr = ++next;
+    addrs.emplace(&b, addr);
+    return addr;
 }
 
 // &s.age: указатель на ПОЛЕ структуры. Носим владельца (heap) и имя поля (s),
@@ -343,12 +461,23 @@ static inline bool is_fieldptr(const Box& v) { return v.t == Box::T_PTR && v.hea
 static inline Box fieldptr(Box& owner, const std::string& name) {
     static long long seq = 0;   // каждый & - свой адрес, как слоты VirtualHeap в интерпретаторе
     Box v; v.t = Box::T_PTR; v.heap = std::shared_ptr<Box>(&owner, [](Box*){});
-    v.s = name; v.refi = ++seq; return v;
+    v.s = name; v.refi = ++seq;
+    v.addr = FIELD_PTR_BASE + v.refi;
+    return v;
 }
 static inline Box* ptr_cell(const Box& v);  // определена ниже, после fieldpath()
 static inline Box deref(const Box& v) { Box* c = ptr_cell(v); return c ? *c : v; }
+// Бескопийный аналог deref()+цикла derefval() в smap(): T_PTR -> ячейка,
+// затем полный разворот T_REF/T_REFI с тем же kMaxAliasDepth. nullptr —
+// сломанный указатель/REFI (в старом коде давал null Box и тоже не struct).
+static inline Box* deref_view(const Box& v);
 // &переменная: указатель на существующую ячейку env (невладеющий shared_ptr — ячейка стабильна)
-static inline Box refptr(Box& b) { Box v; v.t = Box::T_PTR; v.heap = std::shared_ptr<Box>(&b, [](Box*){}); return v; }
+static inline Box refptr(Box& b) {
+    Box v; v.t = Box::T_PTR;
+    v.addr = var_ptr_addr(b);
+    v.heap = std::shared_ptr<Box>(&b, [](Box*){});
+    return v;
+}
 // *p = v: запись через указатель в ячейку-носитель
 static inline Box& setptr(Box& ptr, Box val) {
     Box* c = (ptr.t == Box::T_PTR) ? ptr_cell(ptr) : nullptr;
@@ -357,10 +486,8 @@ static inline Box& setptr(Box& ptr, Box val) {
     return ptr;
 }
 static inline std::map<std::string, Box>* smap(const Box& v) {
-    Box u = deref(v);
-    for (int g = 0; g < 64 && (u.t == Box::T_REF || u.t == Box::T_REFI); ++g)
-        u = derefval(u);
-    return u.t == Box::T_STRUCT ? u.sm.get() : nullptr;
+    const Box* u = deref_view(v);
+    return (u && u->t == Box::T_STRUCT) ? u->sm.get() : nullptr;
 }
 // поиск в захваченной области namespace-литерала (определена ниже, после struct Ctx)
 static inline const Box* scope_lookup(const Box& v, const std::string& name);
@@ -375,7 +502,10 @@ static inline Box field(const Box& v, const std::string& name) {
         return it->second;
     }
     // namespace-литерал: промах по членам -> ищем в захваченной области
-    if (const Box* r = scope_lookup(v, name)) return *r;
+    if (const Box* r = scope_lookup(v, name)) {
+        if (r->t == Box::T_REF || r->t == Box::T_REFI) return derefval(*r);
+        return *r;
+    }
     return Box::null();
 }
 // запись поля (авто-разыменование T_PTR, shared_map -> виден всем копиям)
@@ -387,12 +517,12 @@ static inline void putf(const Box& v, const std::string& name, Box val) {
         setref(it->second, std::move(val));
         return;
     }
-    (*m)[name] = std::move(val);
+    (*m)[name] = value_of(std::move(val));
 }
 
 // Путь по полям структуры obj.a.b: возвращает указатель на ячейку самого вложенного поля.
 // Узлы std::map стабильны (не перемещаются при вставке/удалении соседних ключей), поэтому
-// Box* остаётся валидным, пока жив контейнер (нe-владеющие shared_ptr в refpath/refcell_ptr).
+// Box* остаётся валидным, пока жив контейнер (невладеющие shared_ptr в refpath/refcell_ptr).
 static inline Box* fieldpath(Box& root, const std::vector<std::string>& path) {
     Box* cur = &root;
     for (auto& key : path) {
@@ -404,18 +534,13 @@ static inline Box* fieldpath(Box& root, const std::vector<std::string>& path) {
     }
     return cur;
 }
-// ref let x = obj.a.b — живой алиас на ячейку поля (нe-владеющий shared_ptr, как refcell_ptr).
+// ref let x = obj.a.b — живой алиас на ячейку поля (невладеющий shared_ptr, как refcell_ptr).
 static inline Box refpath(Box& root, const std::vector<std::string>& path) {
     if (path.empty()) return Box::null();
-    // T_REFI с refi = -1: путь полей в s, разделённых '\x1f'. Ячейка резолвится
+    // T_REFI с refi = -1: путь полей в s, разделённых kFieldPathSep. Ячейка резолвится
     // заново при каждом обращении, поэтому переприсваивание структуры не оставляет
     // алиас в отброшенной копии (та же идея, что у указателя на поле).
-    std::string joined;
-    for (auto& p : path) { if (!joined.empty()) joined += '\x1f'; joined += p; }
-    Box v; v.t = Box::T_REFI;
-    v.host = std::shared_ptr<Box>(&root, [](Box*){});
-    v.s = joined; v.refi = -1;
-    return v;
+    return make_path_ref(root, path, -1);
 }
 // живая ячейка указателя: для &obj.field имя поля резолвится заново при каждом
 // обращении, поэтому переприсваивание владельца не «оставляет» указатель в старой
@@ -423,9 +548,40 @@ static inline Box refpath(Box& root, const std::vector<std::string>& path) {
 static inline Box* ptr_cell(const Box& v) {
     if (v.t == Box::T_PTR) {
         if (is_fieldptr(v)) return fieldpath(*(v.heap), {v.s});
+        // P1-15: литерал ptr(addr,T) не владеет ячейкой. Адрес резолвится по
+        // виртуальной арене new (как VirtualHeap в интерпретаторе), а не по
+        // heap-дескриптору типа. Иначе ptr(0,i64) «успешно» разыменовывался в 0.
+        if (v.lit) {
+            auto& arena = heap_arena();
+            if (v.addr <= 0 || v.addr >= (long long)arena.size()) return nullptr;
+            return arena[(size_t)v.addr].get();
+        }
         return v.heap ? v.heap.get() : nullptr;
     }
     return const_cast<Box*>(&v);
+}
+// *p в сгенерированном коде: null / не-указатель -> runtime error (P1-15),
+// по аналогии с проверкой границ массива. deref() остаётся «мягким» для
+// служебных путей (typeof, __of__).
+static inline Box deref_checked(const Box& v) {
+    // `*T` в позиции значения — конструктор типа-указателя, а не разыменование
+    // (std/Types.lm: `final strict let Nullptr: Type = *Null;`). Сохраняем
+    // прежнее «мягкое» поведение, чтобы не менять семантику типов.
+    if (v.t == Box::T_TYPE || v.t == Box::T_STRUCTTYPE) return v;
+    if (v.t != Box::T_PTR) rt_fatal("null pointer dereference");
+    Box* c = ptr_cell(v);
+    if (!c) rt_fatal("null pointer dereference");
+    return *c;
+}
+static inline Box* deref_view(const Box& v) {
+    Box* c = ptr_cell(v);
+    if (!c) return nullptr;
+    for (int g = 0; g < kMaxAliasDepth && (c->t == Box::T_REF || c->t == Box::T_REFI); ++g) {
+        Box* n = derefcell(*c);
+        if (!n) return nullptr;   // сломанный REFI: старый derefval() давал Box::null()
+        c = n;
+    }
+    return c;
 }
 
 static inline bool is_int_t(const Box& v) { return v.t >= Box::T_i8 && v.t <= Box::T_i64; }
@@ -433,6 +589,13 @@ static inline bool is_f(const Box& v)     { return v.t == Box::T_f16 || v.t == B
 static inline bool is_num(const Box& v)   { return is_int_t(v) || is_f(v); }
 static inline double  num(const Box& v)   { return is_f(v) ? v.f : (double)v.i; }
 static inline long long inum(const Box& v){ return is_f(v) ? (long long)v.f : v.i; }
+static inline bool is_sequence_tag(Box::Tag t) { return t == Box::T_ARR || t == Box::T_TUP; }
+static inline bool is_sequence(const Box& v) { return is_sequence_tag(v.t); }
+static inline bool to_index(const Box& idx, long long& out) {
+    if (!is_int_t(idx)) return false;
+    out = inum(idx);
+    return true;
+}
 
 static inline Box make_i(Box::Tag t, long long x) {
     if (t == Box::T_i8)  return Box::i8 (x);
@@ -446,20 +609,23 @@ static inline Box make_f(Box::Tag t, double x) {
     return Box::f64(x);
 }
 
-// --- append <контейнер>, <значение>; ----------------------------------------
-// Прямая ячейка-носитель цели: T_PTR -> носитель, T_REF -> цель, T_REFI -> элемент.
-static inline Box& append_target(Box& target) {
-    Box* c = derefcell(target);
-    if (!c) c = &target;
+// Прямая ячейка-носитель цели для записи: ref -> цель (или сама ячейка),
+// затем T_PTR -> носитель. nullptr не возвращается: есть хотя бы сама ячейка.
+static inline Box* lvalue_cell(Box& v) {
+    Box* c = derefcell(v);
+    if (!c) c = &v;
     if (c->t == Box::T_PTR) { if (Box* p = ptr_cell(*c)) c = p; }
-    return *c;
+    return c;
 }
+
+// --- append <контейнер>, <значение>; ----------------------------------------
+static inline Box& append_target(Box& target) { return *lvalue_cell(target); }
 // append: in-place push элемента (зеркало DeepAnalizer). Не-контейнер молча
 // пропускается (интерпретатор даёт статическую APPEND_TARGET_NOT_ARRAY).
 static inline Box& append_dispatch(Ctx& ctx, Box& target, Box val) {
     Box& t = append_target(target);
-    if (t.t == Box::T_ARR || t.t == Box::T_TUP)
-        t.items.push_back(std::move(val));
+    if (is_sequence(t))
+        t.items.push_back(value_of(std::move(val)));
     return t;
 }
 // reserve <контейнер>, <ёмкость>; --------------------------------------------
@@ -469,9 +635,9 @@ static inline Box& append_dispatch(Ctx& ctx, Box& target, Box val) {
 // RESERVE_TARGET_NOT_ARRAY / RESERVE_COUNT_NOT_INTEGER).
 static inline Box& reserve_dispatch(Ctx& ctx, Box& target, Box count) {
     Box& t = append_target(target);
-    if ((t.t == Box::T_ARR || t.t == Box::T_TUP) && is_int_t(count)) {
-        long long n = inum(count);
-        if (n > 0) t.items.reserve((size_t)n);
+    if (is_sequence(t)) {
+        long long n;
+        if (to_index(count, n) && n > 0) t.items.reserve((size_t)n);
     }
     return t;
 }
@@ -479,19 +645,25 @@ static inline Box& reserve_dispatch(Ctx& ctx, Box& target, Box count) {
 // вида `append a[i], x;` в транспиляции.
 static inline Box* arr_cell(Box& v, Box idx) {
     Box& t = append_target(v);
-    if (is_int_t(idx) && (t.t == Box::T_ARR || t.t == Box::T_TUP)) {
-        long long i = inum(idx);
+    long long i;
+    if (to_index(idx, i) && is_sequence(t)) {
         if (i >= 0 && i < (long long)t.items.size()) return &t.items[(size_t)i];
     }
     return nullptr;
 }
 // адрес ячейки-носителя указателя/ссылки (для `append *p, x;`).
-static inline Box* box_addr(Box v) {
-    Box* c = derefcell(v);
-    if (!c) return nullptr;
-    if (c->t == Box::T_PTR) return ptr_cell(*c);
+static inline Box* box_addr(const Box& v) {
+    Box* c = derefcell(const_cast<Box&>(v));
+    if (!c) rt_fatal("null pointer dereference");
+    if (c->t == Box::T_PTR) {
+        Box* p = ptr_cell(*c);
+        if (!p) rt_fatal("null pointer dereference");
+        return p;
+    }
     return c;
 }
+
+static constexpr double kIntegerFormatLimit = 1e15;
 
 // Адрес указателя -> «0x» + hex (нижний регистр): ptr(0x1000,i64) печатает 0x1000.
 static inline std::string hex_addr(long long a) {
@@ -508,6 +680,7 @@ static inline std::string fmt(const Box& v) {
         case Box::T_ARR:
         case Box::T_TUP: {
             std::string s;
+            s.reserve(16 + v.items.size() * 8);   // оценка: ", " + элемент
             s += (v.t == Box::T_ARR ? '{' : '[');
             for (size_t k = 0; k < v.items.size(); ++k) {
                 if (k) s += ", ";
@@ -522,7 +695,7 @@ static inline std::string fmt(const Box& v) {
         }
         case Box::T_PTR:
             if (v.addr >= 0) return hex_addr(v.addr);
-            return v.heap ? "ptr" : "null-ptr";
+            return v.heap ? hex_addr(v.addr) : "0x0";
         case Box::T_REF: return v.sp ? fmt(*v.sp) : "ref-null";
         case Box::T_REFI: { Box* c = refi_cell(v); return c ? fmt(*c) : "ref-null"; }
         case Box::T_TYPE: return v.s;
@@ -530,14 +703,17 @@ static inline std::string fmt(const Box& v) {
         case Box::T_CLOSURE: return "fn";
         default: {
             double d = num(v);
-            if (std::floor(d) == d && std::fabs(d) < 1e15)
+            if (std::floor(d) == d && std::fabs(d) < kIntegerFormatLimit)
                 return std::to_string((long long)d);
             return std::to_string(d);
         }
     }
 }
-static inline void print(const Box& v)     { std::cout << fmt(v); }
-static inline void println(const Box& v)   { std::cout << fmt(v) << "\n"; }
+// Аддитивный вариант с явным потоком: форматирование чисел остаётся тем же,
+// что и в fmt() (тот же вызов, никаких манипуляторов потока).
+static inline void print(std::ostream& os, const Box& v) { os << fmt(v); }
+static inline void print(const Box& v)     { print(std::cout, v); }
+static inline void println(const Box& v)   { print(std::cout, v); std::cout << "\n"; }
 
 static inline Box input(const Box& prompt) {
     if (prompt.t == Box::T_STR) std::cout << prompt.s;
@@ -565,7 +741,7 @@ static inline int rank_f(Box::Tag t) {
         default: return 0;
     }
 }
-static inline Box::Tag result_t(Box l, Box r) {
+static inline Box::Tag result_t(const Box& l, const Box& r) {
     bool af = is_f(l), bf = is_f(r);
     if (af || bf) {
         if (af && bf) return rank_f(l.t) >= rank_f(r.t) ? l.t : r.t;
@@ -575,10 +751,10 @@ static inline Box::Tag result_t(Box l, Box r) {
 }
 
 // Зеркало DeepAnalizer::binaryMath для подмножества M0.
-static inline Box bin(char op, Box l, Box r) {
+static inline Box bin(char op, const Box& l, const Box& r) {
     if (op == '*' && (l.t == Box::T_STR || l.t == Box::T_CHAR)) {
-        if (!is_int_t(r)) return Box::null();
-        long long n = inum(r);
+        long long n;
+        if (!to_index(r, n)) return Box::null();
         if (n < 0) return Box::null();
         std::string s = (l.t == Box::T_STR) ? l.s : utf8_encode(l.c);
         std::string out;
@@ -606,7 +782,7 @@ static inline Box bin(char op, Box l, Box r) {
         return Box::null();
     }
     // array + array / tuple + tuple → array (зеркало DeepAnalizer)
-    if (op == '+' && (l.t == Box::T_ARR || l.t == Box::T_TUP) && (r.t == Box::T_ARR || r.t == Box::T_TUP)) {
+    if (op == '+' && is_sequence(l) && is_sequence(r)) {
         std::vector<Box> res;
         res.reserve(l.items.size() + r.items.size());
         for (auto& x : l.items) res.push_back(x);
@@ -623,8 +799,8 @@ static inline Box bin(char op, Box l, Box r) {
         }
         Box p = lp ? l : r;
         Box n = lp ? r : l;
-        if (!is_int_t(n) || p.addr < 0) return Box::null();
-        long long step = inum(n);
+        long long step;
+        if (!to_index(n, step) || p.addr < 0) return Box::null();
         if (op == '-' && lp) step = -step;
         return ptr_at(p.addr + step);
     }
@@ -672,11 +848,43 @@ static inline Box neg(const Box& v) {
     }
 }
 
-// Правдивость условия — зеркало evalCondition (bool или число != 0).
-static inline bool truthy(const Box& v) {
-    if (v.t == Box::T_BOOL) return v.b;
-    if (is_num(v)) return num(v) != 0;
+static inline bool dunder_try(Ctx& ctx, const std::string& ty, const std::string& d, std::vector<Box> args, Box& out);
+
+// Простая правдивость без ctx: bool или число != 0.
+static inline bool truthy_plain(const Box& v, bool& out) {
+    if (v.t == Box::T_BOOL) { out = v.b; return true; }
+    if (is_num(v)) { out = num(v) != 0; return true; }
     return false;
+}
+
+// Правдивость для bool-контекста без ctx (bool или число != 0).
+// Для struct с __bool__ используйте truthy(Ctx&, const Box&).
+static inline bool truthy(const Box& v) {
+    bool out = false;
+    return truthy_plain(v, out) ? out : false;
+}
+
+// Единая модель bool-контекста: bool | number!=0 | struct __bool__()->bool.
+// out=false => значение непригодно как bool.
+static inline bool truthyBool(Ctx& ctx, const Box& v0, bool& out) {
+    Box v = derefval(v0);
+    if (truthy_plain(v, out)) return true;
+    if (v.t == Box::T_STRUCT) {
+        Box dnd;
+        if (dunder_try(ctx, v.tname, "__bool__", {v}, dnd)) {
+            if (dnd.t != Box::T_BOOL) return false;
+            out = dnd.b;
+            return true;
+        }
+    }
+    return false;
+}
+
+// bool-результат приведения: не-bool значение -> null (как в интерпретаторе).
+static inline Box truthy_or_null(Ctx& ctx, const Box& v) {
+    bool b = false;
+    if (truthyBool(ctx, v, b)) return Box::boo(b);
+    return Box::null();
 }
 
 // Сравнение type-имён: юнионы ("i32 | f32") сравниваются как множества —
@@ -685,8 +893,14 @@ static inline bool is_type_box(const Box& v) {
     return v.t == Box::T_TYPE || v.t == Box::T_STRUCTTYPE;
 }
 static inline std::string type_box_name(const Box& v) {
-    if (v.t == Box::T_TYPE || v.t == Box::T_STRUCTTYPE) return v.s;
+    if (is_type_box(v)) return v.s;
     return "";
+}
+// `Vec[i64]` / `Ok[?Vec[i64]]` регистрируют статические методы под базовым
+// именем структуры. Часть до первого `[` совпадает с ключом регистрации.
+static inline std::string base_type_name(const std::string& s) {
+    size_t p = s.find('[');
+    return p == std::string::npos ? s : s.substr(0, p);
 }
 // Разделение юниона только по верхнему уровню: `|` внутри Array[...] / Tuple[...]
 // / (Function[](...) -> ...) — часть имени типа, а не разделитель юниона.
@@ -721,6 +935,7 @@ static inline std::vector<std::string> split_union_top(const std::string& s) {
 static inline std::string canonical_type_name(const std::string& s) {
     auto members = split_union_top(s);
     std::vector<std::string> canonical;
+    canonical.reserve(members.size());
     for (const auto& member : members) {
         std::string out;
         size_t pos = 0;
@@ -750,6 +965,7 @@ static inline std::string canonical_type_name(const std::string& s) {
     }
     std::sort(canonical.begin(), canonical.end());
     std::string result;
+    result.reserve(s.size());
     for (size_t i = 0; i < canonical.size(); ++i) {
         if (i) result += " | ";
         result += canonical[i];
@@ -758,11 +974,12 @@ static inline std::string canonical_type_name(const std::string& s) {
 }
 
 static inline bool type_name_eq(const std::string& a, const std::string& b) {
+    if (a == b) return true;
     return canonical_type_name(a) == canonical_type_name(b);
 }
 
 // Сравнения — зеркало бинарных ==/!=/</>/<=/>=. op: 'e' ==, 'n' !=, '<', '>', 'L' <=, 'G' >=.
-static inline Box cmp(char op, Box l, Box r) {
+static inline Box cmp(char op, const Box& l, const Box& r) {
     if (op == 'e' || op == 'n') {
         bool eq = false;
         if (is_num(l) && is_num(r)) {
@@ -776,15 +993,11 @@ static inline Box cmp(char op, Box l, Box r) {
                 case Box::T_STR:  eq = (l.s == r.s); break;
                 case Box::T_TYPE: eq = type_name_eq(l.s, r.s); break;
                 case Box::T_STRUCTTYPE: eq = type_name_eq(l.s, r.s); break;
-case Box::T_PTR:
-                      // у &obj.field своя личность (refi), как у слота VirtualHeap:
-                      // два независимых &s.age не равны, но копия одного указателя равна.
-                      if (is_fieldptr(l) || is_fieldptr(r))
-                          eq = is_fieldptr(l) && is_fieldptr(r) && l.refi == r.refi;
-                      else
-                          eq = (l.addr >= 0 || r.addr >= 0)
-                             ? (l.addr == r.addr) : (l.heap.get() == r.heap.get());
-                      break;
+                case Box::T_PTR:
+                    // Все указатели имеют виртуальный addr: literal/new — arena,
+                    // refptr — стабильный addr ячейки, fieldptr — уникальный slot-addr.
+                    eq = (l.addr == r.addr);
+                    break;
                 default: eq = is_num(l) && (num(l) == num(r));
             }
         }
@@ -802,22 +1015,28 @@ case Box::T_PTR:
     return Box::boo(res);
 }
 
-// Логические && || — только bool (как в интерпретаторе). Правый операнд —
-// ленивый (thunk), он вычисляется ТОЛЬКО если левый не решает исход
-// (короткое замыкание).
+// Логические && || — единый bool-контекст: bool | number!=0 | struct __bool__().
+// Правый операнд ленивый (short-circuit). Неподходящий операнд -> null
+// (диагностика должна быть дана анализатором; runtime остаётся безопасным).
 template <class RF>
-static inline Box land(Box l, RF&& rf) {
-    bool lb = (l.t == Box::T_BOOL) ? l.b : false;
+static inline Box land(Ctx& ctx, Box l, RF&& rf) {
+    bool lb = false;
+    if (!truthyBool(ctx, l, lb)) return Box::null();
     if (!lb) return Box::boo(false);
     Box r = rf();
-    return Box::boo(r.t == Box::T_BOOL ? r.b : false);
+    bool rb = false;
+    if (!truthyBool(ctx, r, rb)) return Box::null();
+    return Box::boo(rb);
 }
 template <class RF>
-static inline Box lor(Box l, RF&& rf) {
-    bool lb = (l.t == Box::T_BOOL) ? l.b : false;
+static inline Box lor(Ctx& ctx, Box l, RF&& rf) {
+    bool lb = false;
+    if (!truthyBool(ctx, l, lb)) return Box::null();
     if (lb) return Box::boo(true);
     Box r = rf();
-    return Box::boo(r.t == Box::T_BOOL ? r.b : false);
+    bool rb = false;
+    if (!truthyBool(ctx, r, rb)) return Box::null();
+    return Box::boo(rb);
 }
 // ?? — null-coalescing: l ?? r возвращает r, только если l == null.
 // Правый операнд ленивый: вычисляется только когда l == null.
@@ -829,6 +1048,7 @@ static inline Box coalesce(Box l, RF&& rf) {
     return l;
 }
 static inline Box not_(Box v) {
+    v = derefval(v);
     if (v.t == Box::T_BOOL) return Box::boo(!v.b);
     if (is_num(v)) return Box::boo(num(v) == 0);
     if (v.t == Box::T_ARR)  return Box::tup(v.items);   // !{ ... } → tuple
@@ -837,9 +1057,9 @@ static inline Box not_(Box v) {
 
 // Индексация — str→char, array/tuple→элемент. Эмиттер сворачивает несколько
 // индексов последовательными вызовами rt::index.
-static inline Box index(Box v, Box idx) {
-    if (!is_int_t(idx)) return Box::null();
-    long long i = inum(idx);
+static inline Box index(const Box& v, const Box& idx) {
+    long long i;
+    if (!to_index(idx, i)) return Box::null();
     if (v.t == Box::T_STR) {
         if (i < 0) rt_fatal("string index " + std::to_string(i) + " is out of range");
         bool found = false;
@@ -847,7 +1067,7 @@ static inline Box index(Box v, Box idx) {
         if (!found) rt_fatal("string index " + std::to_string(i) + " is out of range");
         return Box::chr(cp);
     }
-    if (v.t == Box::T_ARR || v.t == Box::T_TUP) {
+    if (is_sequence(v)) {
         if (i < 0 || i >= (long long)v.items.size())
             rt_fatal("array index " + std::to_string(i) + " is out of range (size " + std::to_string(v.items.size()) + ")");
         return v.items[(size_t)i];
@@ -856,11 +1076,11 @@ static inline Box index(Box v, Box idx) {
 }
 
 // del expr, idx — удаление элемента, возвращает новый array/tuple
-// (ляет по ссылке через emitStmt отдельно).
-static inline Box del(Box host, Box idx) {
-    if (!(is_int_t(idx))) return host;
-    long long i = inum(idx);
-    if (host.t != Box::T_ARR && host.t != Box::T_TUP) return host;
+// (обратная запись в целевую ячейку выполняет emitStmt отдельно).
+static inline Box del(const Box& host, const Box& idx) {
+    long long i;
+    if (!to_index(idx, i)) return host;
+    if (!is_sequence(host)) return host;
     if (i < 0 || i >= (long long)host.items.size()) return host;
     std::vector<Box> res;
     res.reserve(host.items.size() - 1);
@@ -871,16 +1091,16 @@ static inline Box del(Box host, Box idx) {
 }
 
 // sizeof — длина строки/массива/кортежа, 1 для char.
-static inline Box szof(Box v) {
+static inline Box szof(const Box& v) {
     if (v.t == Box::T_STR)              return Box::i64(utf8_length(v.s));
     if (v.t == Box::T_CHAR)             return Box::i64(1);
-    if (v.t == Box::T_ARR || v.t == Box::T_TUP)
-                                         return Box::i64((long long)v.items.size());
+    if (is_sequence(v))
+        return Box::i64((long long)v.items.size());
     return Box::null();
 }
 
 // cast(expr, "i64") — простые приведения как в interpreter (NodeCast → as)
-static inline Box cast(Box v, const std::string& tn) {
+static inline Box cast(const Box& v, const std::string& tn) {
     if (v.t == Box::T_CHAR) {
         if (tn == "i8" || tn == "i16" || tn == "i32" || tn == "i64")
             return Box::i64((long long)v.c);
@@ -910,7 +1130,9 @@ static inline Box cast(Box v, const std::string& tn) {
 }
 
 struct Ctx {
-    std::map<std::string, Box> m;
+    // std::less<> позволяет гетерогенный поиск: m.find("literal") не создаёт
+    // временный std::string на каждый доступ к глобалам/именам дундеров.
+    std::map<std::string, Box, std::less<>> m;
     // Родительская цепочка. Заимствованный указатель (на rt::g_ctx или временный
     // контекст фрейма) хранится как shared_ptr с no-op делитером; владеющая связь
     // используется только в снапшотах namespace-литералов (scope), удерживая всю
@@ -919,12 +1141,20 @@ struct Ctx {
     Ctx() {}
     explicit Ctx(Ctx* p) : parent(std::shared_ptr<Ctx>(p, [](Ctx*){})) {}
     explicit Ctx(std::shared_ptr<Ctx> p) : parent(std::move(p)) {}
-    
-    void define(const std::string& n, Box v) { 
-        m[n] = std::move(v); 
+
+    void define(const std::string& n, Box v) {
+        m.insert_or_assign(n, std::move(v));
     }
-    
+    void define(const char* n, Box v) {
+        m.insert_or_assign(n, std::move(v));
+    }
+
     Box& get(const std::string& n) {
+        auto it = m.find(n);
+        if (it != m.end()) return it->second;
+        return parent ? parent->get(n) : m[n];
+    }
+    Box& get(const char* n) {
         auto it = m.find(n);
         if (it != m.end()) return it->second;
         return parent ? parent->get(n) : m[n];
@@ -937,10 +1167,32 @@ struct Ctx {
         }
         m[n] = std::move(v);
     }
+    void set(const char* n, Box v) {
+        for (Ctx* c = this; c; c = c->parent.get()) {
+            auto it = c->m.find(n);
+            if (it != c->m.end()) { it->second = std::move(v); return; }
+        }
+        m[n] = std::move(v);
+    }
     // поиск БЕЗ вставки: get() при промахе создаёт T_NULL-запись, а резолв типа
     // тега дундера должен быть read-only (иначе каждый промах раздувает контекст).
     const Box* find(const std::string& n) const {
         for (const Ctx* c = this; c; c = c->parent.get()) {
+            auto it = c->m.find(n);
+            if (it != c->m.end()) return &it->second;
+        }
+        return nullptr;
+    }
+    const Box* find(const char* n) const {
+        for (const Ctx* c = this; c; c = c->parent.get()) {
+            auto it = c->m.find(n);
+            if (it != c->m.end()) return &it->second;
+        }
+        return nullptr;
+    }
+    // мутабельный поиск по цепочке (для записи в захваченную область namespace)
+    Box* find_mut(const std::string& n) {
+        for (Ctx* c = this; c; c = c->parent.get()) {
             auto it = c->m.find(n);
             if (it != c->m.end()) return &it->second;
         }
@@ -972,8 +1224,10 @@ static inline std::shared_ptr<Ctx> scope_snapshot(Ctx& ctx, std::map<std::string
 }
 
 static inline const Box* scope_lookup(const Box& v, const std::string& name) {
-    Box u = deref(v);
-    return u.scope ? u.scope->find(name) : nullptr;
+    // Только один шаг deref (как раньше): разворот ref-цепочек здесь менял бы
+    // поведение, поэтому используем ptr_cell напрямую, без копии Box.
+    const Box* u = ptr_cell(v);
+    return (u && u->scope) ? u->scope->find(name) : nullptr;
 }
 
 // namespace-литерал: элементы тела + захват видимой области.
@@ -1000,11 +1254,17 @@ static inline Box env_ref(Ctx& env, const std::string& name) {
 static inline Box retpromote(Box v) { return Box::refcell(derefval(v)); }
 
 // вызов функции-значения (rt::Box::fn(...)): T_FN -> fp(ctx, args)
-static inline bool dunder_try(Ctx& ctx, const std::string& ty, const std::string& d,
-                              std::vector<Box> args, Box& out); // forward (определение ниже)
-                              
+static inline bool is_callable(const Box& b) {
+    return b.t == Box::T_FN || b.t == Box::T_FN_OV
+        || b.t == Box::T_CLOSURE || b.t == Box::T_STRUCT;
+}
+static inline std::string qualified_member(const std::string& ty, const std::string& name) {
+    return ty + "::" + name;
+}
 static inline FnPtr dunder_select_noself(Ctx& ctx, const std::vector<std::pair<std::vector<std::string>, FnPtr>>& v,
                                          const std::vector<Box>& args);
+static inline Box static_call(Ctx& ctx, const Box& owner, const std::string& name,
+                              std::vector<Box> args); // forward (определение ниже)
 static inline Box call(Box f, Ctx& ctx, std::vector<Box> args) {
     while (f.t == Box::T_REF) { if (!f.sp) return Box::null(); f = *f.sp; }
     if (f.t == Box::T_FN && f.fp) return f.fp(ctx, std::move(args));
@@ -1014,12 +1274,15 @@ static inline Box call(Box f, Ctx& ctx, std::vector<Box> args) {
         return Box::null();
     }
     if (f.t == Box::T_CLOSURE && f.cl) return (*f.cl)(ctx, std::move(args));
-    // __call__: объект структуры вызывается как функция 
+    // Значение StructType (`let t: StructType = Test; t(name)`) вызывает
+    // статический __call__, как в интерпретаторе.
+    if (f.t == Box::T_STRUCTTYPE) return static_call(ctx, f, "__call__", std::move(args));
+    // __call__: объект структуры вызывается как функция.
     if (f.t == Box::T_STRUCT && !f.tname.empty()) {
         args.insert(args.begin(), f);
         Box out;
-        if (dunder_try(ctx, f.tname, "__call__", 
-        std::move(args), out)) return out;
+        if (dunder_try(ctx, f.tname, "__call__", std::move(args), out))
+            return out;
         args.erase(args.begin());
     }
     return Box::null();
@@ -1031,10 +1294,34 @@ static inline Box call(Box f, Ctx& ctx, std::vector<Box> args) {
 // аргументов, поэтому перегрузки `__assign__(self, i64)` и `__assign__(self, A)`
 // сосуществуют и вызываются каждая для своего типа значения.
 using DunderEntry = std::pair<std::vector<std::string>, FnPtr>;
-static std::map<std::string, std::map<std::string, std::vector<DunderEntry>>> g_dunders;
+
+// Оценка перегрузки: точное совпадение > union > wildcard; первая лучшая побеждает.
+static constexpr int kNoScore = -1;
+static constexpr int kWildcardScore = 1;
+static constexpr int kUnionScore = 2;
+static constexpr int kExactScore = 4;
+using OverloadTable = std::map<std::string, std::map<std::string, std::vector<DunderEntry>>>;
+
+// Общая таблица дюндеров/методов: добавление сохраняет порядок регистрации,
+// а поиск возвращает весь список перегрузок (первая лучшая побеждает позже).
+static inline void register_overload(OverloadTable& table, const std::string& ty,
+                                     const std::string& name,
+                                     const std::vector<std::string>& tags, FnPtr fp) {
+    table[ty][name].push_back({tags, fp});
+}
+static inline const std::vector<DunderEntry>* find_overloads(const OverloadTable& table,
+                                                              const std::string& ty,
+                                                              const std::string& name) {
+    auto it = table.find(ty);
+    if (it == table.end()) return nullptr;
+    auto m = it->second.find(name);
+    return m == it->second.end() ? nullptr : &m->second;
+}
+
+static OverloadTable g_dunders;
 static inline void reg_dunder(const std::string& ty, const std::string& name,
                               const std::vector<std::string>& tags, FnPtr fp) {
-    g_dunders[ty][name].push_back({tags, fp});
+    register_overload(g_dunders, ty, name, tags, fp);
 }
 static inline std::string tyname(const Box& v);
 static inline bool typcontains(const std::string& container, const std::string& member);
@@ -1045,86 +1332,109 @@ static inline bool typcontains(const std::string& container, const std::string& 
 // объявленного в программе значения типа: typunion склеивает его в "i8 | i16 | ...",
 // и typcontains проверяет вхождение по этим же данным. Имён типов в рантайме
 // не зашито — алиас любого пользовательского union'а работает так же, как Numeric.
+// Встроенные union-псевдонимы разбираются один раз: иначе каждый кандидат
+// перегрузки заново парсил бы строковый литерал union'а.
+struct BuiltinUnionDef {
+    std::string name;
+    std::vector<std::string> canonical;
+};
+static const std::vector<BuiltinUnionDef>& builtin_unions() {
+    static const std::vector<BuiltinUnionDef> defs = []() {
+        std::vector<BuiltinUnionDef> out;
+        auto add = [&](const char* name, const char* spec) {
+            BuiltinUnionDef d;
+            d.name = name;
+            for (const auto& m : split_union_top(spec))
+                d.canonical.push_back(canonical_type_name(m));
+            out.push_back(std::move(d));
+        };
+        add("Numeric", "i8 | i16 | i32 | i64 | f16 | f32 | f64");
+        add("Integer", "i8 | i16 | i32 | i64");
+        add("Float", "f16 | f32 | f64");
+        return out;
+    }();
+    return defs;
+}
+
 static inline bool tag_accepts(Ctx& ctx, const std::string& pt, const std::string& at) {
     const Box* ty = ctx.find(pt);
     if (ty && ty->t == Box::T_TYPE) return typcontains(ty->s, at);
     // Встроенные union-псевдонимы доступны и без `std/Typing.lm`
     // (зеркало TypeSystem.cpp: Numeric / Integer / Float).
-    if (pt == "Numeric")
-        return typcontains("i8 | i16 | i32 | i64 | f16 | f32 | f64", at);
-    if (pt == "Integer")
-        return typcontains("i8 | i16 | i32 | i64", at);
-    if (pt == "Float")
-        return typcontains("f16 | f32 | f64", at);
+    for (const auto& d : builtin_unions()) {
+        if (pt != d.name) continue;
+        for (const auto& m : split_union_top(at)) {
+            const std::string mc = canonical_type_name(m);
+            bool found = false;
+            for (const auto& c : d.canonical) {
+                if (c == mc) { found = true; break; }
+            }
+            if (!found) return false;
+        }
+        return true;
+    }
     return false;
 }
 
-// выбор перегрузки по РАНТАЙМНЫМ типам аргументов; args[0] = self (тип = ключ таблицы).
-static inline FnPtr dunder_select(Ctx& ctx, const std::vector<DunderEntry>& v,
-                                  const std::vector<Box>& args) {
+// Выбор перегрузки по РАНТАЙМНЫМ типам аргументов. selfOffset = 1 для методов
+// (args[0] = self, тип = ключ таблицы), 0 для функций-значений без self.
+// Порядок обхода и строгое `>` сохраняют поведение при равных оценках.
+static inline FnPtr select_overload(Ctx& ctx, const std::vector<DunderEntry>& v,
+                                    const std::vector<Box>& args, size_t selfOffset) {
     FnPtr best = nullptr;
-    int bestScore = -1;
+    int bestScore = kNoScore;
+    // Имена фактических аргументов не зависят от кандидата: считаем их один раз
+    // (при первом же подходящем по арности) вместо M×N вызовов tyname().
+    std::vector<std::string> ats;
+    bool ats_ready = false;
     for (auto& e : v) {
         const std::vector<std::string>& pts = e.first;
-        if (pts.size() + 1 != args.size()) continue;   // +1 за self
-        int score = 0;
-        bool ok = true;
-        for (size_t i = 0; i < pts.size() && ok; ++i) {
-            std::string at = tyname(args[i + 1]);
-            const std::string& pt = pts[i];
-            if (pt == "generic" || pt == "unknown" || pt == "any") {
-                score += 1;   // wildcard: принимает любой тип
-            } else if (at == pt) {
-                score += 4;   // точное совпадение — наивысший приоритет
-            } else if (tag_accepts(ctx, pt, at)) {
-                score += 2;   // вхождение в объявленный union-тип параметра
-            } else {
-                ok = false;
-            }
+        if (pts.size() + selfOffset != args.size()) continue;
+        if (!ats_ready) {
+            ats.reserve(pts.size());
+            for (size_t i = 0; i < pts.size(); ++i)
+                ats.push_back(tyname(args[i + selfOffset]));
+            ats_ready = true;
         }
-        if (!ok) continue;
-        if (score > bestScore) { bestScore = score; best = e.second; }
-    }
-    return best;
-}
-static inline FnPtr dunder_select_noself(Ctx& ctx, const std::vector<DunderEntry>& v,
-                                         const std::vector<Box>& args) {
-    FnPtr best = nullptr;
-    int bestScore = -1;
-    for (auto& e : v) {
-        const std::vector<std::string>& pts = e.first;
-        if (pts.size() != args.size()) continue;
         int score = 0;
         bool ok = true;
         for (size_t i = 0; i < pts.size() && ok; ++i) {
-            std::string at = tyname(args[i]);
+            const std::string& at = ats[i];
             const std::string& pt = pts[i];
-            if (pt == "generic" || pt == "unknown" || pt == "any") score += 1;
-            else if (at == pt) score += 4;
-            else if (tag_accepts(ctx, pt, at)) score += 2;
+            if (pt == "generic" || pt == "unknown" || pt == "any") score += kWildcardScore;
+            else if (at == pt) score += kExactScore;
+            else if (tag_accepts(ctx, pt, at)) score += kUnionScore;
             else ok = false;
         }
         if (ok && score > bestScore) { bestScore = score; best = e.second; }
     }
     return best;
 }
+static inline FnPtr dunder_select(Ctx& ctx, const std::vector<DunderEntry>& v,
+                                  const std::vector<Box>& args) {
+    return select_overload(ctx, v, args, 1);
+}
+static inline FnPtr dunder_select_noself(Ctx& ctx, const std::vector<DunderEntry>& v,
+                                         const std::vector<Box>& args) {
+    return select_overload(ctx, v, args, 0);
+}
 // рекурсивный guard для __assign__: пока выполняется __assign__ (внутри его тела),
 // новые диспетчи __assign__ подавляются — вместо самовызова идёт почленное
 // «вливание» (struct_import). Иначе `self = value` внутри __assign__ бесконечно
 // вызывает сам себя (stack overflow, 0xC00000FD).
 static int g_assign_guard = 0;
+// Выбор дюндера из таблицы: нет записи или нет подходящей перегрузки -> nullptr.
+static inline FnPtr select_dunder(Ctx& ctx, const OverloadTable& table,
+                                  const std::string& ty, const std::string& d,
+                                  const std::vector<Box>& args) {
+    const std::vector<DunderEntry>* over = find_overloads(table, ty, d);
+    return over ? dunder_select(ctx, *over, args) : nullptr;
+}
 // попытка вызвать дюндер (с матчингом перегрузки); false => нет подходящей (fallback-семантика)
 static inline bool dunder_try(Ctx& ctx, const std::string& ty, const std::string& d, std::vector<Box> args, Box& out) {
-    auto it = g_dunders.find(ty);
-    if (it == g_dunders.end()) return false;
-    auto m = it->second.find(d);
-    if (m == it->second.end()) return false;
-    FnPtr f = dunder_select(ctx, m->second, args);
+    FnPtr f = select_dunder(ctx, g_dunders, ty, d, args);
     if (!f) return false;
-    // while выполняется __assign__ (его тело уже исполняется) вложенный диспетч
-    // __assign__ подавляется: вместо самовызова идёт почленное «вливание» ниже в
-    // assign_dispatch / setindex_dispatch. Иначе `self = value` внутри __assign__
-    // бесконечно вызывает сам себя (stack overflow, 0xC00000FD).
+    // Внутри __assign__ вложенный диспетч подавляется (cm. g_assign_guard выше).
     if (d == "__assign__") {
         if (g_assign_guard > 0) return false;
         ++g_assign_guard;
@@ -1135,100 +1445,103 @@ static inline bool dunder_try(Ctx& ctx, const std::string& ty, const std::string
     out = f(ctx, std::move(args));
     return true;
 }
-// __get__: автораспаковка значения при «чтении» (echo/out/outln). Если значение —
-// объект структуры с зарегистрированным дюндером __get__, вызываем его
-// (self = объект) и повторяем разворот (вложенные обёртки) с защитой от циклов.
-    // Обычные (не-дюндерные) методы: тип-структуры -> (имя метода -> перегрузки).
-    // Нужны для вызова `x.method(...)`, когда x — параметр типа-генерика
-    // (`fn show[T](x: T) -> str { ret x.to_str(); }`): на этапе кодогенерации
-    // конкретная структура неизвестна, поэтому метод ищется по типу значения
-    // в рантайме — ровно так же, как op_dispatch ищет операторы.
-    static std::map<std::string, std::map<std::string, std::vector<DunderEntry>>> g_methods;
-    static inline void reg_method(const std::string& ty, const std::string& name,
-                                  const std::vector<std::string>& tags, FnPtr fp) {
-        g_methods[ty][name].push_back({tags, fp});
-    }
-    // Вызов метода по типу значения-ресивера. args[0] = self.
-    // nparams — объявленное число параметров метода (без self): по нему выбирается
-    // перегрузка, чтобы скрытые generic-аргументы метода (идущие после них) не ломали
-    // сопоставление по арности. null — у типа нет такого метода.
-    static inline Box method_dispatch(Ctx& ctx, const std::string& name,
-                                      std::vector<Box> args, int nparams) {
-        if (args.empty()) return Box::null();
-        std::string ty = tyname(args[0]);
-        auto it = g_methods.find(ty);
-        if (it == g_methods.end()) return Box::null();
-        auto m = it->second.find(name);
-        if (m == it->second.end()) return Box::null();
-        size_t want = (size_t)nparams + 1;
-        if (want > args.size()) want = args.size();
-        std::vector<Box> sel(args.begin(), args.begin() + want);
-        FnPtr f = dunder_select(ctx, m->second, sel);
-        if (!f) return Box::null();
-        return f(ctx, std::move(args));
-    }
-    static std::map<std::string, std::map<std::string, std::vector<DunderEntry>>> g_static_methods;
-    static inline void reg_static_method(const std::string& ty, const std::string& name,
-                                         const std::vector<std::string>& tags, FnPtr fp) {
-        g_static_methods[ty][name].push_back({tags, fp});
-    }
-    static inline Box static_call(Ctx& ctx, const Box& owner, const std::string& name,
-                                  std::vector<Box> args) {
-        std::string ty;
-        if (owner.t == Box::T_TYPE || owner.t == Box::T_STRUCTTYPE) ty = owner.s;
-        else ty = tyname(owner);
-        // Assigned static callable (X::op = fn) overrides registered static methods.
-        if (!ty.empty()) {
-            if (const Box* v = ctx.find(ty + "::" + name)) {
-                if (v->t == Box::T_FN || v->t == Box::T_FN_OV || v->t == Box::T_CLOSURE || v->t == Box::T_STRUCT) {
+// --- диспетч методов и статических функций -------------------------------------
+
+
+// Обычные (не-дюндерные) методы: тип-структуры -> (имя метода -> перегрузки).
+// Нужны для вызова `x.method(...)`, когда x — параметр типа-генерика
+// (`fn show[T](x: T) -> str { ret x.to_str(); }`): на этапе кодогенерации
+// конкретная структура неизвестна, поэтому метод ищется по типу значения
+// в рантайме — ровно так же, как op_dispatch ищет операторы.
+static OverloadTable g_methods;
+static inline void reg_method(const std::string& ty, const std::string& name,
+                              const std::vector<std::string>& tags, FnPtr fp) {
+    register_overload(g_methods, ty, name, tags, fp);
+}
+// Вызов метода по типу значения-ресивера. args[0] = self.
+// nparams — объявленное число параметров метода (без self): по нему выбирается
+// перегрузка, чтобы скрытые generic-аргументы метода (идущие после них) не ломали
+// сопоставление по арности. null — у типа нет такого метода.
+static inline Box method_dispatch(Ctx& ctx, const std::string& name,
+                                  std::vector<Box> args, int nparams) {
+    if (args.empty()) return Box::null();
+    std::string ty = tyname(args[0]);
+    const std::vector<DunderEntry>* over = find_overloads(g_methods, ty, name);
+    if (!over) return Box::null();
+    size_t want = (size_t)nparams + 1;
+    if (want > args.size()) want = args.size();
+    std::vector<Box> sel(args.begin(), args.begin() + want);
+    FnPtr f = dunder_select(ctx, *over, sel);
+    if (!f) return Box::null();
+    return f(ctx, std::move(args));
+}
+static OverloadTable g_static_methods;
+static inline void reg_static_method(const std::string& ty, const std::string& name,
+                                     const std::vector<std::string>& tags, FnPtr fp) {
+    register_overload(g_static_methods, ty, name, tags, fp);
+}
+static inline Box static_call(Ctx& ctx, const Box& owner, const std::string& name,
+                              std::vector<Box> args) {
+    std::string ty;
+    if (is_type_box(owner)) ty = owner.s;
+    else ty = tyname(owner);
+    const std::string base = base_type_name(ty);
+    // Assigned static callable (X::op = fn) overrides registered static methods.
+    if (!ty.empty()) {
+        for (const std::string& key : {ty, base}) {
+            if (key.empty()) continue;
+            if (const Box* v = ctx.find(qualified_member(key, name))) {
+                if (is_callable(*v)) {
                     return call(*v, ctx, std::move(args));
                 }
             }
+            if (key == base) break;
         }
-        auto it = g_static_methods.find(ty);
-        if (it == g_static_methods.end()) return Box::null();
-        auto m = it->second.find(name);
-        if (m == it->second.end()) return Box::null();
-        std::vector<Box> sel;
-        sel.reserve(args.size() + 1);
-        sel.push_back(owner);
-        sel.insert(sel.end(), args.begin(), args.end());
-        FnPtr f = dunder_select(ctx, m->second, sel);
-        if (!f) return Box::null();
-        return f(ctx, std::move(args));
     }
-    static inline Box scope_field(Ctx& ctx, const Box& owner, const std::string& name) {
-        if (owner.t == Box::T_TYPE || owner.t == Box::T_STRUCTTYPE) {
-            if (const Box* v = ctx.find(owner.s + "::" + name)) return *v;
-            return Box::null();
-        }
-        return field(owner, name);
+    // Реифицированные типы (`Vec[i64]`) не имеют своих таблиц: методы
+    // регистрируются один раз под базовым именем `Vec`.
+    const std::vector<DunderEntry>* over = find_overloads(g_static_methods, ty, name);
+    if (!over && base != ty) over = find_overloads(g_static_methods, base, name);
+    if (!over) return Box::null();
+    std::vector<Box> sel;
+    sel.reserve(args.size() + 1);
+    sel.push_back(owner);
+    sel.insert(sel.end(), args.begin(), args.end());
+    FnPtr f = dunder_select(ctx, *over, sel);
+    if (!f) return Box::null();
+    return f(ctx, std::move(args));
+}
+static inline Box scope_field(Ctx& ctx, const Box& owner, const std::string& name) {
+    if (is_type_box(owner)) {
+        if (const Box* v = ctx.find(qualified_member(owner.s, name))) return *v;
+        return Box::null();
     }
-    // `p::op(args)`, где p — namespace-ЗНАЧЕНИЕ (в т.ч. возвращённое из функции).
-    // Раньше кодоген всегда уходил в static_call(Box::typ("p"), ...), который
-    // находил только заранее объявленные g_ctx.define("p::op", ...). Здесь сначала
-    // смотрим в само значение через scope_field(), поэтому works и для values.
-    static inline Box scope_call(Ctx& ctx, const Box& owner, const std::string& name,
-                                 std::vector<Box> args) {
-        if (owner.t == Box::T_TYPE || owner.t == Box::T_STRUCTTYPE)
-            return static_call(ctx, owner, name, std::move(args));
-        Box f = scope_field(ctx, owner, name);
-        auto is_callable = [](const Box& b) -> bool {
-            return b.t == Box::T_FN || b.t == Box::T_FN_OV
-                || b.t == Box::T_CLOSURE || b.t == Box::T_STRUCT;
-        };
-        if (is_callable(f)) return call(f, ctx, std::move(args));
-        // Совместимость со старой схемой `g_ctx.define("<type>::<name>", ...)`.
-        std::string tn = tyname(owner);
-        if (!tn.empty()) {
-            if (const Box* v = ctx.find(tn + "::" + name))
-                if (is_callable(*v)) return call(*v, ctx, std::move(args));
-        }
+    return field(owner, name);
+}
+// `p::op(args)` для namespace-ЗНАЧЕНИЯ (в том числе возвращённого из функции):
+// сначала ищем функцию в самом значении, затем — старую схему
+// g_ctx.define("<type>::<name>", ...), и только потом — зарегистрированные
+// статические методы.
+static inline Box scope_call(Ctx& ctx, const Box& owner, const std::string& name,
+                             std::vector<Box> args) {
+    if (is_type_box(owner))
         return static_call(ctx, owner, name, std::move(args));
+    Box f = scope_field(ctx, owner, name);
+    if (is_callable(f)) return call(f, ctx, std::move(args));
+    // Совместимость со старой схемой `g_ctx.define("<type>::<name>", ...)`.
+    std::string tn = tyname(owner);
+    if (!tn.empty()) {
+        if (const Box* v = ctx.find(qualified_member(tn, name)))
+            if (is_callable(*v)) return call(*v, ctx, std::move(args));
     }
-    static inline Box auto_get(Ctx& ctx, Box v) {
+    return static_call(ctx, owner, name, std::move(args));
+}
+// __get__: автораспаковка значения при «чтении» (echo/out/outln). Если значение —
+// объект структуры с зарегистрированным дюндером __get__, вызываем его
+// (self = объект) и повторяем разворот (вложенные обёртки) с защитой от циклов.
+static inline Box auto_get(Ctx& ctx, Box v) {
     int guard = 0;
-    while (v.t == Box::T_STRUCT && !v.tname.empty() && guard++ < 64) {
+    while (v.t == Box::T_STRUCT && !v.tname.empty() && guard++ < kMaxAliasDepth) {
         Box out;
         if (!dunder_try(ctx, v.tname, "__get__", {v}, out)) break;
         v = std::move(out);
@@ -1244,13 +1557,8 @@ static inline void struct_import(Box& tgt, const Box& val) {
         tgt = val;
     }
 }
-// Полная таблица «символ оператора -> имя dunder».
-// Символы берутся из CodeGenerator::binOf/cmpOf (CodeGenerator.cpp: binOf('+'),
-// '-', '*', '/', '%', '&', '^', '|', 'l', 'r'; cmpOf('e', 'n', '<', '>', 'L', 'G')).
-// Раньше здесь были только '+', 'e', 'n' — из-за чего остальные 13 dunder'ов
-// (например __truediv__) никогда не вызывались: op_dispatch получал пустое имя,
-// пропускал dunder_try и уходил в bin/cmp по двум структурам, отдавая null (или
-// false для сравнений) без диагностики.
+// Таблица «символ оператора -> имя dunder»: все операторы binOf/cmpOf.
+// Пустое имя отключает dunder: раньше из-за этого не вызывались 13 операторов.
 static inline std::string dname(char op) {
     switch (op) {
         case '+': return "__add__";
@@ -1356,7 +1664,8 @@ static inline std::string tyname(const Box& v) {
         case Box::T_STRUCTTYPE: return "StructType";
         case Box::T_STRUCT: return v.tname.empty() ? "struct" : v.tname;
         case Box::T_PTR: {
-            Box d = deref(v);
+            // P1-15: у литерала ptr(addr,T) heap — дескриптор типа, не живая ячейка.
+            Box d = (v.lit && v.heap) ? *v.heap : deref(v);
             if (d.t == Box::T_PTR) return "Null";
             return "*(" + tyname(d) + std::string(1, ')');
         }
@@ -1388,10 +1697,48 @@ static inline Box field_decltype(const Box& box, const std::string& name) {
     }
     return Box::typ(tyname(field(v, name)));
 }
+// Инстанс структуры по тип-значению: имя, объявленные типы полей, дефолты и
+// strict-биты наследуются от типа. Нужен литералам `t{...}`, где `t` —
+// специализированный тип, полученный из generic-фабрики в рантайме (`test_i`,
+// `test_f`): кодогенератор не знает конкретную специализацию статически.
+static inline Box strct_typed(const Box& ty, std::map<std::string, Box> f,
+                              const char* file = nullptr, int line = 0, int col = 0) {
+    Box d = derefval(ty);
+    if (d.t != Box::T_STRUCTTYPE && d.t != Box::T_STRUCT) {
+        Box v; v.t = Box::T_STRUCT;
+        v.sm = std::make_shared<std::map<std::string, Box>>(std::move(f));
+        return v;
+    }
+    const std::string nm = (d.t == Box::T_STRUCTTYPE) ? d.s : d.tname;
+    if (d.sm) {
+        for (const auto& kv : *d.sm)
+            if (!f.count(kv.first)) f[kv.first] = value_copy(kv.second);
+    }
+    if (d.strict_fields && d.fdecl) {
+        for (const auto& fn : *d.strict_fields) {
+            auto fit = f.find(fn);
+            if (fit == f.end()) continue;
+            auto dit = d.fdecl->find(fn);
+            if (dit == d.fdecl->end() || dit->second.empty()) continue;
+            const std::string actual = tyname(fit->second);
+            if (!type_name_eq(dit->second, actual)) {
+                std::string msg = "Type mismatch in 'strict' declaration: expected '"
+                                  + dit->second + "', found '" + actual + "'";
+                if (file && *file)
+                    msg += " (at " + std::string(file) + ":" + std::to_string(line)
+                           + ":" + std::to_string(col) + ")";
+                rt_fatal(msg);
+            }
+        }
+    }
+    Box v; v.t = Box::T_STRUCT; v.tname = nm;
+    v.sm = std::make_shared<std::map<std::string, Box>>(std::move(f));
+    if (d.fdecl) v.fdecl = d.fdecl;
+    return v;
+}
 // тип-значение (Box::typ / строка) -> имя типа
 static inline std::string typename_of(const Box& t) {
-    if (t.t == Box::T_TYPE) return t.s;
-    if (t.t == Box::T_STRUCTTYPE) return t.s;
+    if (is_type_box(t)) return t.s;
     if (t.t == Box::T_STR)  return t.s;
     return "";
 }
@@ -1399,10 +1746,8 @@ static inline std::string typename_of(const Box& t) {
 static inline Box typunion(const Box& a, const Box& b) {
     std::string na = typename_of(a);
     std::string nb = typename_of(b);
-    if ((na == "StructType" && !nb.empty()) || (nb == "StructType" && !na.empty())) {
-        // StructType <: Type in effect for unions
-    }
-    // �������� ������ ��� ������: ��������
+    // StructType <: Type для unions: явных действий не требуется.
+    // Дедупликация сохраняет порядок первого вхождения.
     std::vector<std::string> parts;
     if (!na.empty())
         for (const auto& p : split_union_top(na)) parts.push_back(p);
@@ -1418,7 +1763,7 @@ static inline Box typunion(const Box& a, const Box& b) {
         if (!dup) { unique_keys.push_back(key); unique.push_back(p); }
     }
     if (unique.empty()) return Box::typ("Null");
-    // If StructType appears together with Type/others, keep as union string; typeof checks by name
+    // Если StructType встречается вместе с Type/другими, это остаётся union-строкой; typeof сравнивает по имени.
     if (unique.size() == 1) {
         if (unique[0] == "StructType") return Box::struct_type("StructType");
         return Box::typ(unique[0]);
@@ -1440,11 +1785,16 @@ static inline std::vector<std::string> split_type(const std::string& s) {
 static inline bool typcontains(const std::string& container, const std::string& member) {
     auto cv = split_type(container);
     auto mv = split_type(member);
-    for (auto& m : mv) {
-        std::string mk = canonical_type_name(m);
+    // Канонизация чистая: для каждой части достаточно одного прохода, а не
+    // повторного разбора на каждую пару (как было при вызове type_name_eq в цикле).
+    std::vector<std::string> ccanon;
+    ccanon.reserve(cv.size());
+    for (const auto& c : cv) ccanon.push_back(canonical_type_name(c));
+    for (const auto& m : mv) {
+        std::string mc = canonical_type_name(m);
         bool found = false;
-        for (auto& c : cv) {
-            if (canonical_type_name(c) == mk) { found = true; break; }
+        for (const auto& c : ccanon) {
+            if (c == mc) { found = true; break; }
         }
         if (!found) return false;
     }
@@ -1465,6 +1815,7 @@ static inline Box cast_dispatch(Ctx& ctx, Box v, Box target) {
     if (v.t == Box::T_STRUCT) {
         Box out;
         if (dunder_try(ctx, v.tname, "__as__", {v, Box::typ(tn)}, out)) return out;
+        if (tn == "bool") return truthy_or_null(ctx, v);
         return v;
     }
     if (target.t == Box::T_STRUCTTYPE) {
@@ -1473,11 +1824,10 @@ static inline Box cast_dispatch(Ctx& ctx, Box v, Box target) {
         return v;
     }
     if (!tn.empty() && tyname(v) == tn) return v;
+    if (tn == "bool") return truthy_or_null(ctx, v);
     if (cast_primitive_name(tn)) return cast(v, tn);
     return v;
 }
-
-
 
 static inline Box typeof_dispatch(Ctx& ctx, Box v) {
     v = derefval(v);
@@ -1509,12 +1859,7 @@ static inline Box bnot(Box v) {
     return Box::null();
 }
 
-// Унарные операторы с диспетчеризацией дюндеров. Раньше эмиттер писал напрямую
-// rt::neg/rt::not_/rt::bnot, а unary plus просто отдавал операнд, — поэтому
-// __neg__/__pos__/__bool__/__invert__ компилировались и регистрировались
-// (reg_dunder), но никогда не вызывались: встроенные функции переключаются по
-// типу бокса и для T_STRUCT уходили в `return Box::null()`. Метод был мёртвым кодом.
-// Зеркалим op_dispatch: сначала дюндер, при его отсутствии — встроенное поведение.
+// Унарные операторы: сначала дюндер, затем встроенная семантика neg/not_/bnot.
 static inline std::string uname(char op) {
     switch (op) {
         case '-': return "__neg__";
@@ -1528,54 +1873,53 @@ static inline Box unary_dispatch(char op, Ctx& ctx, Box v) {
     // живые алиасы (T_REF/T_REFI) читаются по значению цели, как в op_dispatch
     v = derefval(v);
     std::string d = uname(op);
+    if (op == '!') {
+        if (v.t == Box::T_ARR) return Box::tup(v.items); // !{...} -> tuple
+        if (v.t == Box::T_STRUCT) {
+            Box out;
+            if (dunder_try(ctx, v.tname, "__bool__", {v}, out)) {
+                if (out.t != Box::T_BOOL) return Box::null();
+                return Box::boo(!out.b);
+            }
+        }
+        if (v.t == Box::T_BOOL || is_num(v)) return not_(v);
+        return Box::null();
+    }
     if (!d.empty() && v.t == Box::T_STRUCT) {
         Box out;
-        if (dunder_try(ctx, v.tname, d, {v}, out)) {
-            // __bool__ задаёт ИСТИННОСТЬ объекта (как bool(x) в Python) и потому
-            // обслуживает и условие, и `!`. Поэтому `!x` — это отрицание результата,
-            // а не сам результат: !a == not __bool__(a), !!a == __bool__(a).
-            // Остальные дюндеры (__neg__/__pos__/__invert__) уже возвращают значение
-            // выражения, инверсия им не нужна.
-            if (op == '!') return not_(out);
-            return out;
-        }
+        if (dunder_try(ctx, v.tname, d, {v}, out)) return out;
     }
     switch (op) {
         case '-': return neg(v);
         case '+': return v;
-        case '!': return not_(v);   // !{...} на массиве -> кортеж (не дюндер)
         case '~': return bnot(v);
         default:  return v;
     }
 }
 
-// Правдивость значения в УСЛОВИИ (if/while/for). Старая truthy(const Box&)
-// проверяла только bool и число, поэтому структура с __bool__ попадала в
-// always-false: `if (a)` компилировался в ветку, которая никогда не бралась.
-// Зеркалим unary_dispatch('!'): сначала дюндер, затем встроенное поведение —
-// и DeepAnalizer::truthyOf решает точно так же, поэтому статический анализ и
-// рантайм не расходятся.
+// Правдивость значения в УСЛОВИИ (if/while/for/assert).
+// Единая модель: bool | number!=0 | struct __bool__()->bool.
+// Неподходящее значение или __bool__ не-bool -> false.
 static inline bool truthy(Ctx& ctx, const Box& v0) {
-    Box v = derefval(v0);
-    if (v.t == Box::T_BOOL) return v.b;
-    if (is_num(v)) return num(v) != 0;
-    if (v.t == Box::T_STRUCT) {
-        Box out;
-        if (dunder_try(ctx, v.tname, "__bool__", {v}, out))
-            return out.t == Box::T_BOOL ? out.b : false;
-    }
-    return false;
+    bool out = false;
+    return truthyBool(ctx, v0, out) ? out : false;
 }
 
 // Индексация c диспетчеризацией __get_index__ для структур; fallback — встроенный index().
 static inline Box index_dispatch(Ctx& ctx, Box v, Box idx) {
-    v = deref(v);
-    if (v.t == Box::T_REF || v.t == Box::T_REFI) v = derefval(v);
-    if (v.t == Box::T_STRUCT) {
-        Box out;
-        if (dunder_try(ctx, v.tname, "__get_index__", {v, idx}, out)) return out;
+    // Ровно один deref и один разворот ref, как раньше; копия Box теперь нужна
+    // только если носитель — ref (в обычном пути читаем прямо из ячейки).
+    Box* c = ptr_cell(v);
+    const Box* u = c ? c : &v;
+    if (u->t == Box::T_REF || u->t == Box::T_REFI) {
+        v = derefval(*u);
+        u = &v;
     }
-    return index(v, idx);
+    if (u->t == Box::T_STRUCT) {
+        Box out;
+        if (dunder_try(ctx, u->tname, "__get_index__", {*u, idx}, out)) return out;
+    }
+    return index(*u, idx);
 }
 
 // запись `a[i] = v` — диспетчеризация на элементы-алиасы требует assign_dispatch,
@@ -1585,15 +1929,21 @@ static inline Box assign_dispatch(Ctx& ctx, Box& v, Box val);
 // Запись a[i] = v c диспетчеризацией __set_index__ (write-back). Принимает
 // живую ячейку по ссылке: элементы массива/кортежа меняются в-месте, а не в копии.
 static inline Box setindex_dispatch(Ctx& ctx, Box& v, Box idx, Box val) {
-    Box* target = derefcell(v);
-    if (!target) target = &v;
-    if (target->t == Box::T_PTR) { if (Box* c = ptr_cell(*target)) target = c; }
+    // Значение на границе: ссылки разворачиваются, структуры/массивы копируются.
+    val = value_of(std::move(val));
+    Box* target = lvalue_cell(v);
     if (target->t == Box::T_STRUCT) {
-        Box out;
-        if (dunder_try(ctx, target->tname, "__set_index__", {*target, idx, val}, out)) return out;
+        std::vector<Box> args{*target, idx, val};
+        if (FnPtr f = select_dunder(ctx, g_dunders, target->tname, "__set_index__", args)) {
+            Box out = f(ctx, args);
+            Box wb = args[0];
+            if (wb.t == Box::T_REF || wb.t == Box::T_REFI) wb = derefval(wb);
+            *target = std::move(wb); // write-back: __set_index__ может мутировать self
+            return out;
+        }
     }
-    if (is_int_t(idx) && (target->t == Box::T_ARR || target->t == Box::T_TUP)) {
-        long long i = inum(idx);
+    long long i;
+    if (to_index(idx, i) && is_sequence(*target)) {
         if (i >= 0 && i < (long long)target->items.size()) {
             Box& cell = target->items[(size_t)i];
             // элемент присваивается «по текущему значению»: если текущий элемент — struct
@@ -1608,11 +1958,7 @@ static inline Box setindex_dispatch(Ctx& ctx, Box& v, Box idx, Box val) {
             }
             // элемент — живой алиас (ref-массив: `{a_ref, b_ref}`): запись идёт
             // сквозь ссылку в общую ячейку, алиас в массиве сохраняется.
-            if (cell.t == Box::T_REF && cell.sp) return assign_dispatch(ctx, *cell.sp, std::move(val));
-            if (cell.t == Box::T_REFI) {
-                Box* c = refi_cell(cell);
-                if (c) return assign_dispatch(ctx, *c, std::move(val));
-            }
+            if (Box* c = ref_target_cell(cell)) return assign_dispatch(ctx, *c, std::move(val));
             cell = std::move(val);
         }
     }
@@ -1625,13 +1971,11 @@ static inline Box setindex_dispatch(Ctx& ctx, Box&& v, Box idx, Box val) {
 
 // Index chain write-back: a[i][j]... = v. Resolves each intermediate index as lvalue.
 static inline Box setindex_chain(Ctx& ctx, Box& base, const std::vector<Box>& idxs, Box val) {
-    Box* cur = derefcell(base);
-    if (!cur) cur = &base;
-    if (cur->t == Box::T_PTR) { if (Box* c = ptr_cell(*cur)) cur = c; }
+    Box* cur = lvalue_cell(base);
     for (size_t k = 0; k + 1 < idxs.size(); ++k) {
-        if (!is_int_t(idxs[k])) return *cur;
-        long long i = inum(idxs[k]);
-        if (cur->t != Box::T_ARR && cur->t != Box::T_TUP) return *cur;
+        long long i;
+        if (!to_index(idxs[k], i)) return *cur;
+        if (!is_sequence(*cur)) return *cur;
         if (i < 0 || i >= (long long)cur->items.size())
             rt_fatal("array index " + std::to_string(i) + " is out of range (size " + std::to_string(cur->items.size()) + ")");
         Box& cell = cur->items[(size_t)i];
@@ -1658,6 +2002,9 @@ static inline Box setindex_chain(Ctx& ctx, Box&& base, const std::vector<Box>& i
 // ПЕРЕПРИВЯЗЫВАТЬСЯ, а не писать сквозь себя (разворачивание выполняют
 // setptr_dispatch / setref_dispatch ДО вызова assign_dispatch).
 static inline Box assign_dispatch(Ctx& ctx, Box& v, Box val) {
+    // Значение на границе: верхняя ссылка разворачивается, структуры/массивы
+    // копируются, вложенные ref-поля остаются алиасами.
+    val = value_of(std::move(val));
     Box* target = &v;
     bool guarded = false;
     if (target->t == Box::T_STRUCT) {
@@ -1679,7 +2026,7 @@ static inline Box assign_dispatch(Ctx& ctx, Box& v, Box val) {
 static inline Box arr_plus_assign(Ctx& ctx, Box& cell, Box rhs) {
     if (cell.t == Box::T_ARR && rhs.t == Box::T_ARR) {
         cell.items.reserve(cell.items.size() + rhs.items.size());
-        for (auto& e : rhs.items) cell.items.push_back(std::move(e));
+        for (auto& e : rhs.items) cell.items.push_back(value_copy(std::move(e)));
         return cell;
     }
     return assign_dispatch(ctx, cell, op_dispatch('+', ctx, cell, std::move(rhs)));
@@ -1688,28 +2035,24 @@ static inline Box arr_plus_assign(Ctx& ctx, Box& cell, Box rhs) {
 // ptr принимается по значению: цель — это ячейка heap (общий shared_ptr), а выражения
 // вида `*field(...) = v` дают временный Box-указатель, который нельзя связать с Box&.
 static inline Box setptr_dispatch(Ctx& ctx, Box ptr, Box val) {
-    if (ptr.t == Box::T_PTR) { if (Box* c = ptr_cell(ptr)) return assign_dispatch(ctx, *c, std::move(val)); }
+    if (ptr.t == Box::T_PTR || ptr.t == Box::T_NULL) {
+        // P1-15: запись через null/неживой указатель — runtime error, как в -r.
+        Box* c = (ptr.t == Box::T_PTR) ? ptr_cell(ptr) : nullptr;
+        if (!c) rt_fatal("null pointer dereference");
+        return assign_dispatch(ctx, *c, std::move(val));
+    }
     return assign_dispatch(ctx, ptr, std::move(val));
 }
 static inline Box setref_dispatch(Ctx& ctx, Box& slot, Box val) {
-    if (slot.t == Box::T_REF && slot.sp) return assign_dispatch(ctx, *slot.sp, std::move(val));
-    if (slot.t == Box::T_REFI) {
-        Box* c = refi_cell(slot);
-        if (c) {
-            // Элемент контейнера сам может быть ссылкой (`ref let p` по кортежу/
-            // массиву из ссылок: `!{r1, r2}`). Тогда писать надо СКВОЗЬ неё —
-            // иначе мы затрём саму ссылку значением (как раньше). Разматываем
-            // цепочку ref-of-ref, ограничивая глубину.
-            Box* t = c;
-            for (int g = 0; g < 64 && t; ++g) {
-                if (t->t == Box::T_REF && t->sp) { t = t->sp.get(); continue; }
-                if (t->t == Box::T_REFI) { t = refi_cell(*t); continue; }
-                break;
-            }
-            if (t) return assign_dispatch(ctx, *t, std::move(val));
-            // размотать не удалось — пишем в элемент как есть
-            return assign_dispatch(ctx, *c, std::move(val));
+    if (Box* c = ref_target_cell(slot)) {
+        // Элемент контейнера сам может быть ссылкой (`ref let p` по кортежу/
+        // массиву из ссылок: `!{r1, r2}`). Для T_REFI пишем СКВОЗЬ неё,
+        // используя derefcell с уже встроенным ограничением глубины.
+        if (slot.t == Box::T_REFI) {
+            if (Box* t = derefcell(*c)) return assign_dispatch(ctx, *t, std::move(val));
         }
+        // размотать не удалось (или обычный T_REF) — пишем в цель как есть
+        return assign_dispatch(ctx, *c, std::move(val));
     }
     return assign_dispatch(ctx, slot, std::move(val));
 }
@@ -1718,20 +2061,52 @@ static inline void putf_dispatch(Ctx& ctx, const Box& v, const std::string& name
     std::map<std::string, Box>* m = smap(v);
     if (!m) return;
     auto it = m->find(name);
-    if (it == m->end()) { (*m)[name] = std::move(val); return; }
+    if (it == m->end()) { (*m)[name] = value_of(std::move(val)); return; }
     if (it->second.t == Box::T_REF || it->second.t == Box::T_REFI) { setref(it->second, std::move(val)); return; }
     assign_dispatch(ctx, it->second, std::move(val));
 }
 
-// ref let x = <массив/кортеж>[i] — живой алиас-индекс (T_REFI) на элемент.
+// `owner::name = val` для namespace-ЗНАЧЕНИЯ (namespace-литерала, в т.ч.
+// возвращённого из функции): пишем в собственное поле значения, иначе — в
+// захваченную область (ref-алиас пишется сквозь). Если owner не namespace-значение
+// (тип/структура/именованный namespace-var), откатываемся на плоский env-ключ
+// `key` — прежнее поведение static/ns членов.
+static inline void scope_put_or_set(Ctx& ctx, const Box& owner, const std::string& name,
+                                    const std::string& key, Box val) {
+    std::map<std::string, Box>* m = smap(owner);
+    if (m) {
+        auto it = m->find(name);
+        if (it != m->end()) {
+            if (it->second.t == Box::T_REF || it->second.t == Box::T_REFI)
+                setref(it->second, std::move(val));
+            else
+                assign_dispatch(ctx, it->second, std::move(val));
+            return;
+        }
+        if (const Box* ov = deref_view(owner)) {
+            if (ov->scope) {
+                if (Box* b = ov->scope->find_mut(name)) {
+                    if (b->t == Box::T_REF || b->t == Box::T_REFI)
+                        setref(*b, std::move(val));
+                    else
+                        assign_dispatch(ctx, *b, std::move(val));
+                    return;
+                }
+            }
+        }
+    }
+    ctx.set(key, value_of(std::move(val)));
+}
+
+
 // host_cell — ячейка-носитель контейнера (refcell_ptr(env.get(a)) / C++-локаль / sp ref).
 // Элемент резолвится на каждый доступ через текущий контейнер: алиасы безопасны при
 // переназначении/пересоздании контейнера (решает проблему повисающих shared_ptr-ов).
 static inline Box refindex_cell(const std::shared_ptr<Box>& host_cell, Box idx) {
-    if (!host_cell || !is_int_t(idx)) return Box::null();
-    long long i = inum(idx);
+    long long i;
+    if (!host_cell || !to_index(idx, i)) return Box::null();
     Box& h = *host_cell;
-    if (h.t != Box::T_ARR && h.t != Box::T_TUP) return Box::null();
+    if (!is_sequence(h)) return Box::null();
     if (i < 0 || i >= (long long)h.items.size()) return Box::null();
     Box v; v.t = Box::T_REFI; v.host = host_cell; v.refi = i;
     return v;
@@ -1740,13 +2115,9 @@ static inline Box refindex_cell(const std::shared_ptr<Box>& host_cell, Box idx) 
 // Путь и индекс резолвятся заново при каждом доступе (fieldpath + items), поэтому
 // алиас живёт, пока жив хозяин, и переживает переприсваивание контейнера.
 static inline Box refindex_path(Box& root, const std::vector<std::string>& path, Box idx) {
-    if (path.empty() || !is_int_t(idx)) return Box::null();
-    std::string joined;
-    for (auto& p : path) { if (!joined.empty()) joined += '\x1f'; joined += p; }
-    Box v; v.t = Box::T_REFI;
-    v.host = std::shared_ptr<Box>(&root, [](Box*){});
-    v.s = joined; v.refi = inum(idx);
-    return v;
+    long long i;
+    if (path.empty() || !to_index(idx, i)) return Box::null();
+    return make_path_ref(root, path, i);
 }
 
 // Источник итерирования для for-each: если контейнер — структура с дюндером

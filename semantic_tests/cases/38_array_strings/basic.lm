@@ -1,0 +1,8 @@
+// @name: array of strings
+// @run: both
+// @out_lines:
+// | a
+// | b
+let a: Array:[str] = {"a", "b"};
+echo a[0];
+echo a[1];

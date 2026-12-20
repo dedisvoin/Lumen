@@ -1,0 +1,6 @@
+// @name: :[...] on an ordinary function is still error[162]
+// @run: both
+// @error: error[162]
+
+fn one(x: i64) -> i64 : ret x;
+let f = one:[i64];

@@ -1,0 +1,8 @@
+// @name: string escapes
+// @run: both
+// @out_lines:
+// | a"b
+// | line1
+// | line2
+echo "a\"b";
+echo "line1\nline2";

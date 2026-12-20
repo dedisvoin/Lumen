@@ -1,0 +1,6 @@
+// @name: P2-14 typeof(function value) prints its signature
+// @run: both
+// @out_lines:
+// | (Function[](i64, i64) -> i64)
+fn sum(a: i64, b: i64) -> i64 : ret a + b;
+echo typeof(sum);

@@ -1,0 +1,15 @@
+// @name: P2-16 type comparisons on any and union values
+// @run: both
+// @out_lines:
+// | any
+// | false
+// | true
+// | true
+// | true
+let v: any = 3.14;
+echo typeis(v);
+echo typeis(v) == str;
+echo typeis(v) == any;
+echo typeof(v) == f64;
+let a: i64|f64 = 5;
+echo typeis(a) == (i64|f64);

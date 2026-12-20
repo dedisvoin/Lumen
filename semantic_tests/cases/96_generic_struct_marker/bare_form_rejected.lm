@@ -1,0 +1,9 @@
+// @name: generic struct bare [ ] form must require the : marker
+// @run: both
+// @error: error[192]
+
+struct[T, SIZE: i64 = -1] Vector {
+    strict let _array: Array:[T, SIZE];
+}
+
+let bad = Vector[i64, 10];

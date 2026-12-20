@@ -1,0 +1,6 @@
+// @name: many args
+// @run: both
+// @out_lines:
+// | 15
+fn sum5(a:i64,b:i64,c:i64,d:i64,e:i64) -> i64 : ret a+b+c+d+e;
+echo sum5(1,2,3,4,5);

@@ -1,0 +1,11 @@
+// @name: struct field declared in strict block
+// @run: both
+// @out_lines:
+// | 255
+struct Color {
+    strict {
+        let r: i64 = 255;
+    }
+}
+let c = Color{};
+echo c.r;

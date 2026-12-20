@@ -1,0 +1,29 @@
+// @name: user report - Color fields in strict block
+// @run: both
+// @out_lines:
+// | 255
+struct Color {
+    strict {
+        let r: i64 = 0;
+        let g: i64 = 0;
+        let b: i64 = 0;
+    }
+
+    static fn from_rgb(const r: i64,
+                       const g: i64,
+                       const b: i64) -> Color : {
+        ret Color{r, g, b};
+    }
+
+    fn __get_index__(ref self: Color, index: i64) -> i64 : {
+        if (index == 0) ret self.r;
+        else if (index == 1) ret self.g;
+        else if (index == 2) ret self.b;
+        assert false, "Invalid index";
+    }
+}
+
+strict let c1: ?Color;
+c1 = Color::from_rgb(255, 255, 128);
+
+echo c1.r;

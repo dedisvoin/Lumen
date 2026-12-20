@@ -1,0 +1,7 @@
+// @name: float literal
+// @run: both
+// @out_lines:
+// | 3.140000
+// | -0.500000
+echo 3.14;
+echo -0.5;

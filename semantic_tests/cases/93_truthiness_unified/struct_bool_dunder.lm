@@ -1,0 +1,21 @@
+// @name: struct __bool__ in all bool contexts
+// @run: both
+// @out_lines:
+// | 1
+// | 1
+// | false
+// | true
+// | true
+// | false
+// | true
+// | false
+struct A { fn __bool__(self) -> bool : ret true; }
+struct B { fn __bool__(self) -> bool : ret false; }
+if (A{}) { echo 1; }
+if (B{}) { echo 2; } else { echo 1; }
+echo !A{};
+echo !B{};
+echo (A{} && true);
+echo (A{} && false);
+echo (B{} || true);
+echo (B{} || false);

@@ -1,0 +1,8 @@
+// @name: function returns struct
+// @run: both
+// @out_lines:
+// | 3
+struct P { let x: i64 = 0; let y: i64 = 0; }
+fn make(x: i64, y: i64) -> P : ret P{x:x, y:y};
+let p = make(1,2);
+echo p.x + p.y;

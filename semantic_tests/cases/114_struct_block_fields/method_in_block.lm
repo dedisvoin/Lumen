@@ -1,0 +1,11 @@
+// @name: struct method declared in bare block
+// @run: both
+// @out_lines:
+// | 9
+struct S {
+    {
+        fn val(self) -> i64 : { ret 9; }
+    }
+}
+let s = S{};
+echo s.val();

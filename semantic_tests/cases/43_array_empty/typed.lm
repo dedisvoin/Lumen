@@ -1,0 +1,6 @@
+// @name: typed empty array
+// @run: both
+// @out_lines:
+// | 0
+let a: Array:[i64] = {};
+echo sizeof(a);

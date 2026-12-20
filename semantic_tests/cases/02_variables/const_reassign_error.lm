@@ -1,0 +1,5 @@
+// @name: const cannot be reassigned
+// @run: both
+// @error: Cannot reassign variable
+const let x = 1;
+x = 2;

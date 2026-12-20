@@ -1,0 +1,7 @@
+// @name: string concatenation
+// @run: both
+// @out_lines:
+// | hello world
+let a = "hello";
+let b = " world";
+echo a + b;

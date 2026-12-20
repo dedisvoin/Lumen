@@ -1,0 +1,9 @@
+// @name: :[...] still specializes generic functions
+// @run: both
+// @no_error
+// @out_lines:
+// | 7
+
+fn id[T](x: T) -> T : ret x;
+let f = id:[i64];
+echo f(7);

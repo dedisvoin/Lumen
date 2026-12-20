@@ -1,0 +1,21 @@
+// @name: 14 short-circuit, truthiness, assert, logical returns bool
+// @run: both
+// @out_lines:
+// | false
+// | false
+// | 0
+// | true
+// | ok
+
+let calls: i64 = 0;
+fn side() -> bool : {
+    calls = calls + 1;
+    ret true;
+}
+
+eval echo (false && side());
+eval echo (false && side());
+eval echo calls;
+eval echo (1 || side());
+eval assert(true);
+eval if (0) echo "bad"; else echo "ok";

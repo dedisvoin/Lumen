@@ -1,0 +1,10 @@
+// @name: D02 known divergence: Numeric index without std/Typing.lm (P2-17)
+// @run: both
+// @out_lines:
+// | 2
+struct W {
+    let b: Tuple:[i64, i64] = {1, 2};
+    fn __get_index__(ref self, index: Numeric) -> i64 : { ret self.b[index]; }
+}
+let w = W{};
+echo w[1];

@@ -1,0 +1,9 @@
+// @name: null comparison
+// @run: both
+// @out_lines:
+// | yes
+// | no
+let x: i64? = null;
+if (x == null) { echo "yes"; } else { echo "no"; }
+x = 1;
+if (x == null) { echo "yes"; } else { echo "no"; }

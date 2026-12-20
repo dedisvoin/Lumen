@@ -1,0 +1,17 @@
+// @name: generic fn returns optional reified generic struct
+// @run: both
+// @out_lines:
+// | 10
+// | null
+
+struct[T] Box { strict let v: T; }
+
+fn maybe_box[T](flag: bool, x: T) -> ?Box:[T] : {
+    if (flag) ret Box:[T]{v: x};
+    ret null;
+}
+
+let a = maybe_box:[i64](true, 10);
+echo a.v;
+let b = maybe_box:[i64](false, 10);
+echo b;

@@ -1,0 +1,7 @@
+// @name: struct bool field
+// @run: both
+// @out_lines:
+// | true
+struct F { let ok: bool = false; }
+let f = F{ok: true};
+echo f.ok;

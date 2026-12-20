@@ -1,18 +1,17 @@
 #include "../utils/Strings.cpp"
 #include "../utils/File.cpp"
 
-
 #pragma once
 
 typedef enum TokenTypes {
-    NUMBER,         // numbers like 3, 3.14, 0.343, .344
-    STRING,         // strings or chars like 'test', 'f', "dddf", "df"
-    LITERAL,        // literals
-    OPERATOR,       // like += -- + - \ || * &&
-    KEYWORD,        // like :
-                    //      static, const, final, let, for, while
-    DIRECTIVE,      // like :
-                    //      #include, #macro, #define
+    NUMBER,                 // numbers like 3, 3.14, 0.343, .344
+    STRING,                 // strings or chars like "test", 'f', "word", "little"
+    LITERAL,                // literals
+    OPERATOR,               // like + = - \ | * &
+    KEYWORD,                // like :
+                            //      static, const, final, let, for, while
+    DIRECTIVE,              // like :
+                            //      #include, #macro, #define
 
     BRACE_LEFT,             // brackets
     BRACE_RIGHT,            //

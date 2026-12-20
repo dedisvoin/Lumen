@@ -1,0 +1,7 @@
+// @name: pass struct to function
+// @run: both
+// @out_lines:
+// | 3
+struct P { let x: i64 = 0; let y: i64 = 0; }
+fn sum(p: P) -> i64 : ret p.x + p.y;
+echo sum(P{x:1,y:2});

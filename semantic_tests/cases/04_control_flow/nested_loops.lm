@@ -1,0 +1,12 @@
+// @name: nested loops
+// @run: both
+// @out_lines:
+// | 0
+// | 1
+// | 10
+// | 11
+for (let i = 0; i < 2; i += 1;) {
+    for (let j = 0; j < 2; j += 1;) {
+        echo i * 10 + j;
+    }
+}

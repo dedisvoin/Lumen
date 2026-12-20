@@ -1,0 +1,61 @@
+// @name: ref self, ref let, ref fields and pointers keep aliasing
+// @run: both
+// @out_lines:
+// | 1
+// | 11
+// | 7
+// | 7
+// | 0
+// | 3
+// | 4
+// | 11
+// | 11
+// | 11
+// | 9
+struct S {
+    let i: i64 = 1;
+    fn bump_ref(ref self) : { self.i = self.i + 10; }
+}
+
+struct R {
+    ref let x: i64;
+    let i: i64 = 0;
+}
+
+let a = S{};
+let r = a;
+r.bump_ref();
+echo a.i;
+echo r.i;
+
+// copying a struct keeps its ref field aliased to the original variable
+let v = 5;
+let x = R{x: v};
+let y = x;
+y.i = 3;
+y.x = 7;
+echo v;
+echo x.x;
+echo x.i;
+echo y.i;
+
+let n = 2;
+ref let alias = n;
+alias = 4;
+echo n;
+
+let p = new 10;
+let ptr_alias = p;
+*ptr_alias = 11;
+echo *p;
+echo *ptr_alias;
+
+let z = S{};
+fn bump_closure() : { z.bump_ref(); }
+bump_closure();
+echo z.i;
+
+let arr = {n, n + 1};
+ref let first = arr[0];
+first = 9;
+echo arr[0];

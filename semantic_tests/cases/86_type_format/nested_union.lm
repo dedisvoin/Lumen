@@ -1,0 +1,10 @@
+// @name: Nested unions use Array[...] / Tuple[...] and keep inner |
+// @run: both
+// @out_lines:
+// | Array[i64 | str]
+// | Tuple[i64 | str, bool]
+// | (Function[](i64 | f64) -> i64)
+echo typeof(Array:[i64 | str]);
+echo typeof(Tuple:[i64 | str, bool]);
+fn g(x: i64 | f64) -> i64 : ret 1;
+echo typeof(g);

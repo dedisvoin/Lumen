@@ -1,0 +1,35 @@
+// @name: 01 generics, static __call__, union/?T, ref writeback
+// @run: both
+// @out_lines:
+// | 5
+// | null
+// | 7
+// | 7
+
+struct[Ok_T] Ok {
+    strict let res: ?Ok_T;
+
+    static fn __call__[T](obj: T) -> Ok:[T] : {
+        ret Ok:[T]{res: obj};
+    }
+
+    static fn __call__[T]() -> Ok:[T] : {
+        ret Ok:[T]{res: null};
+    }
+}
+
+fn div(a: i64, b: i64) -> Ok:[i64] : {
+    if (b == 0) ret Ok:[i64]();
+    ret Ok(a / b);
+}
+
+fn bump(ref x: i64) -> ref i64 : {
+    x = x + 1;
+    ret x;
+}
+
+echo div(10, 2).res;
+echo div(10, 0).res;
+let v: i64 = 6;
+echo bump(v);
+echo v;

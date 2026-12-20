@@ -1,0 +1,11 @@
+// @name: ref let alias captured in namespace literal can be written through
+// @run: both
+// @out_lines:
+// | 100
+// | 100
+let a = 10;
+ref let r = a;
+let n = namespace {};
+n::r = 100;
+echo a;
+echo n::r;

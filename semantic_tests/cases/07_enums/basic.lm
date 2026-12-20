@@ -1,0 +1,10 @@
+// @name: enum basic
+// @run: both
+// @out_lines:
+// | 0
+// | 1
+// | 2
+enum Color { Red, Green, Blue }
+echo Color::Red;
+echo Color::Green;
+echo Color::Blue;

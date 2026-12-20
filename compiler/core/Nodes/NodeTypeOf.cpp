@@ -11,6 +11,7 @@ struct NodeTypeOf final: Node {
     bool has_static_elem = false;
     bool is_static = false;   // typeis(...) — статический тип (Type), иначе typeof(...) — рантайм
     bool dynamic = false;     // typeis(refParam): объявленный тип приходит от аргумента вызова
+    bool declared_static_type = false; // typeis: static_type взят из явной аннотации объявления
     NodeTypeOf(Node* expr, Token token) :
         Node(NodeTypes::NodeTypeOf, EX),
         expr(expr), token(token) {}

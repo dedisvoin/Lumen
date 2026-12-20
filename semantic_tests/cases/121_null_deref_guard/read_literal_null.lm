@@ -1,0 +1,6 @@
+// @name: dereference null pointer literal (read)
+// @run: both
+// @error: null pointer
+let p = ptr(0, i64);
+echo *p;
+echo "after";

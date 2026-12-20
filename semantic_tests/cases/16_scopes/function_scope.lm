@@ -1,0 +1,12 @@
+// @name: function local scope
+// @run: both
+// @out_lines:
+// | 5
+// | 1
+let x = 1;
+fn f() -> i64 : {
+    let x = 5;
+    ret x;
+}
+echo f();
+echo x;

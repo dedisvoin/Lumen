@@ -1,0 +1,8 @@
+// @name: ambiguous generic overload in value position without :<...>
+// @run: both
+// @error: error[184]
+fn pair[T](x: T, y: T) -> T : ret x;
+fn pair[T](x: T) -> T : ret x;
+
+let f = pair:[i64];
+echo f(7, 13);

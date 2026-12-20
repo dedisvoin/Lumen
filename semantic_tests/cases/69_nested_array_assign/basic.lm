@@ -1,0 +1,7 @@
+// @name: nested array assign
+// @run: both
+// @out_lines:
+// | 9
+let a: Array:[Array:[i64]] = {{1,2},{3,4}};
+a[1][0] = 9;
+echo a[1][0];

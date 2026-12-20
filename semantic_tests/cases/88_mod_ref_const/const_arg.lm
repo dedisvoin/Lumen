@@ -1,0 +1,12 @@
+// @name: mod(refParam, const) reflects the const argument declaration
+// @run: both
+// @out_lines:
+// | true
+// | false
+fn is_const(ref val: auto) -> bool : ret mod(val, const);
+
+const let a = 10;
+let b = 20;
+
+echo is_const(a);
+echo is_const(b);

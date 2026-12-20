@@ -1,0 +1,10 @@
+// @name: 12 namespace literal, callable field, direct call
+// @run: both
+// @out_lines:
+// | 30
+// | 7
+
+fn sum(a: i64, b: i64) -> i64 : ret a + b;
+let p = namespace { let op = sum; let x: i64 = 7; };
+echo p::op(10, 20);
+echo p::x;

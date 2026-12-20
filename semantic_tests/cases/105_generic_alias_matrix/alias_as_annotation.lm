@@ -1,0 +1,16 @@
+// @name: generic struct alias usable as annotation and constructor
+// @run: both
+// @out_lines:
+// | 1
+// | 2
+
+struct[T] Vec {
+    strict let x: T;
+    strict let y: T;
+    static fn __call__(x: T, y: T) -> Vec:[T] : { ret Vec:[T]{x, y}; }
+}
+
+let VecI = Vec:[i64];
+let v: VecI = VecI(1, 2);
+echo v.x;
+echo v.y;

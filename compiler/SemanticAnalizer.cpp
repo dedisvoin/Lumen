@@ -852,6 +852,12 @@ struct ASTAnalizer {
                 for (auto g : n->generics) semanticVisit(g);
                 break;
             }
+            case NodeTypes::NodeGenericFnValue: {
+                auto n = static_cast<struct NodeGenericFnValue*>(node);
+                semanticVisit(n->callee);
+                for (auto g : n->generics) semanticVisit(g);
+                break;
+            }
             case NodeTypes::NodeNamedArgument: {
                 auto n = static_cast<struct NodeNamedArgument*>(node);
                 if (n->value) semanticVisit(n->value);

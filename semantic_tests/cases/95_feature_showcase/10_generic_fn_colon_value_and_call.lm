@@ -1,0 +1,14 @@
+// @name: 10 generic colon marker: value vs call, explicit type args
+// @run: both
+// @out_lines:
+// | 1
+// | hello
+// | 3
+
+fn id[T](x: T) -> T : ret x;
+fn add[T](a: T, b: T) -> T : ret a + b;
+
+let f = id:[i64];
+echo f(1);
+echo id:[str]("hello");
+echo add:[i64](1, 2);

@@ -1,0 +1,9 @@
+// @name: mutate struct via ref param
+// @run: both
+// @out_lines:
+// | 10
+struct S { let x: i64 = 0; }
+fn set(ref s: S, v: i64) : { s.x = v; }
+let s = S{};
+set(s, 10);
+echo s.x;

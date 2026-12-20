@@ -1,0 +1,12 @@
+// @name: break and continue
+// @run: both
+// @out_lines:
+// | 1
+// | 2
+// | 4
+for (let i = 0; i < 6; i += 1;) {
+    if (i == 0) { continue; }
+    if (i == 3) { break; }
+    echo i;
+}
+echo 4;

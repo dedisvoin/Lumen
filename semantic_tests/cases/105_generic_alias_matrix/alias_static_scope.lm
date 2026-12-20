@@ -1,0 +1,13 @@
+// @name: static scope call through generic alias
+// @run: both
+// @out_lines:
+// | 8
+
+struct[T] Box {
+    strict let v: T;
+    static fn make(v: T) -> Box:[T] : { ret Box:[T]{v: v}; }
+}
+
+let BoxI = Box:[i64];
+let b = BoxI::make(8);
+echo b.v;

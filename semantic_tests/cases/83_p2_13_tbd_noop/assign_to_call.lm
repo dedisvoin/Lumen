@@ -1,0 +1,5 @@
+// @name: P2-13 assignment to non-ref call result must be diagnosed
+// @run: both
+// @error: Cannot assign to 'expr'[]: the target is not a variable
+fn f() -> i64 : ret 1;
+f() = 5;

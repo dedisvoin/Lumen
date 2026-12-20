@@ -1,0 +1,16 @@
+// @name: mod() sees modifiers of static struct fields
+// @run: both
+// @out_lines:
+// | true
+// | true
+// | false
+// | true
+struct Test {
+    const static let in_a = 10;
+    static let m = 5;
+}
+
+echo mod(Test::in_a, const);
+echo mod(Test::in_a, static);
+echo mod(Test::m, const);
+echo mod(Test::m, static);

@@ -28,6 +28,7 @@
 #include "core/Nodes/NodeDelete.cpp"
 #include "core/Nodes/NodeFunctionDeclaration.cpp"
 #include "core/Nodes/NodeFunctionCall.cpp"
+#include "core/Nodes/NodeGenericFnValue.cpp"
 #include "core/Nodes/NodeNamedArgument.cpp"
 #include "core/Nodes/NodeReturn.cpp"
 #include "core/Nodes/NodeExit.cpp"
@@ -66,35 +67,38 @@ const String PRELUDE = "#include \"lumen_rt.h\"\n";
 struct CodeGenUnit {
     AbstractTreeT tree;
 
-    // СЂРµРµСЃС‚СЂ С„СѓРЅРєС†РёР№: РёРјСЏ -> [РїРµСЂРµРіСЂСѓР·РєРё]
+
     struct FnSig {
         struct NodeFunctionDeclaration* node = nullptr;
-        String cpp;        // C++-РёРјСЏ С„СѓРЅРєС†РёРё
-        String ns;         // namespace (РґР»СЏ РЅРµР№РјРёРЅРіР° ns-С„РµРЅРѕРІ Рё СЂР°Р·СЂРµС€РµРЅРёСЏ ns-РїРµСЂРµРјРµРЅРЅС‹С…)
-        String owner;      // РёРјСЏ СЃС‚СЂСѓРєС‚СѓСЂС‹-РІР»Р°РґРµР»СЊС†Р° (instance-РјРµС‚РѕРґС‹), "" вЂ” СЃРІРѕР±РѕРґРЅР°СЏ С„СѓРЅРєС†РёСЏ
+        String cpp;
+        String ns;
+        String owner;
+        String label;
     };
     std::map<String, std::vector<FnSig>> fnRegistry;
-    std::map<String, std::vector<FnSig>> instanceRegistry; // instance-РјРµС‚РѕРґС‹: РёРјСЏ РјРµС‚РѕРґР° -> [РїРµСЂРµРіСЂСѓР·РєРё]
-    std::map<String, std::vector<String>> enumMap;  // РёРјСЏ enum -> РІР°СЂРёР°РЅС‚С‹
-    std::map<String, Node*> nsVars;                 // "Ns::var" -> РёРЅРёС†РёР°Р»РёР·РёСЂСѓСЋС‰Р°СЏ РЅРѕРґР°
-    std::map<Node*, FnSig> lambdaMap;        // Р»СЏРјР±РґР°-РЅРѕРґР° -> С„СѓРЅРєС†РёСЏ
-    std::vector<String> curParms;      // РёРјРµРЅР° РїР°СЂР°РјРµС‚СЂРѕРІ С‚РµРєСѓС‰РµР№ С„СѓРЅРєС†РёРё (C++-Р»РѕРєР°Р»СЊРЅС‹Рµ)
-    std::vector<String> curRefs;       // ref-РїР°СЂР°РјРµС‚СЂС‹ С‚РµРєСѓС‰РµР№ С„СѓРЅРєС†РёРё (C++-Р»РѕРєР°Р»СЊРЅС‹Рµ СЃСЃС‹Р»РєРё)
+    std::map<String, std::vector<FnSig>> instanceRegistry;
+    std::map<String, std::vector<String>> enumMap;
+    std::map<String, Node*> nsVars;
+    std::map<Node*, FnSig> lambdaMap;
+    std::vector<String> curParms;
+    std::vector<String> curRefs;
     std::vector<String> refVars;
-    std::map<String, long long> varModBits; // MOD_* bits of variable declarations
-    std::map<String, String> varTypeNames;  // variable -> declared/inferred struct name
-    std::map<String, std::map<String, long long>> fieldModBits; // struct -> field -> MOD_*
-       // Р°РєС‚РёРІРЅС‹Рµ `ref let` (Р¶РёРІСѓС‚ РІ env; РёРјРµРЅР°)
-    bool inFn = false;                 // СЌРјРёСЃСЃРёСЏ С‚РµР»Р° С„СѓРЅРєС†РёРё
-    bool curReturnsRef = false;        // С‚РµРєСѓС‰Р°СЏ С„СѓРЅРєС†РёСЏ РёРјРµРµС‚ `-> ref T`
+    std::map<String, long long> varModBits;
+    std::map<String, String> varTypeNames;
+    std::map<String, String> typeAliasStructNames;
+    std::map<String, std::map<String, long long>> fieldModBits;
+
+    bool inFn = false;
+    bool curReturnsRef = false;
     int lambdaSeq = 0;
-    int foreachSeq = 0;                // счётчик уникальных имён внутренних переменных for-each
-    int capSeq = 0;                  // СЃС‡С‘С‚С‡РёРє СѓРЅРёРєР°Р»СЊРЅС‹С… РёРјС‘РЅ СЃРЅРёРјРєРѕРІ-Р·Р°С…РІР°С‚РѕРІ Р·Р°РјС‹РєР°РЅРёР№
-    std::map<String, int> fnCounts;    // СЃС‡С‘С‚С‡РёРє РїРµСЂРµРіСЂСѓР·РѕРє РїРѕ РєР»СЋС‡Сѓ (СЃРІРѕР±РѕРґРЅС‹Рµ С„СѓРЅРєС†РёРё)
-    std::map<String, int> methodSeq;   // СЃС‡С‘С‚С‡РёРє РїРµСЂРµРіСЂСѓР·РѕРє РјРµС‚РѕРґРѕРІ: "<Struct>::<РёРјСЏ>" -> idx
-    String curNs;                      // namespace С‚РµРєСѓС‰РµР№ СЌРјРёС‚РёСЂСѓРµРјРѕР№ С„СѓРЅРєС†РёРё (РґР»СЏ ns-РїРµСЂРµРјРµРЅРЅС‹С…)
-    // РґСЋРЅРґРµСЂС‹: struct -> [(dunder-РёРјСЏ, cpp, С‚РµРіРё РїР°СЂР°РјРµС‚СЂРѕРІ РїРѕСЃР»Рµ self)]. РЎРїРёСЃРѕРє: РїРµСЂРµРіСЂСѓР·РєРё;
-    // С‚РµРіРё РЅСѓР¶РЅС‹ СЂР°РЅС‚Р°Р№РјСѓ, С‡С‚РѕР±С‹ РІС‹Р±СЂР°С‚СЊ РїСЂР°РІРёР»СЊРЅСѓСЋ РїРѕ С‚РёРїР°Рј Р°СЂРіСѓРјРµРЅС‚РѕРІ.
+    int gspecSeq = 0;
+    int foreachSeq = 0;
+    int capSeq = 0;
+    std::map<String, int> fnCounts;
+    std::map<String, int> methodSeq;
+    String curNs;
+
+
     struct DunderReg {
         String name;
         String cpp;
@@ -117,6 +121,8 @@ struct CodeGenUnit {
 
     // generic-РїР°СЂР°РјРµС‚СЂС‹ СЃС‚СЂСѓРєС‚СѓСЂС‹: РёРјСЏ СЃС‚СЂСѓРєС‚СѓСЂС‹ -> [РёРјРµРЅР° РїР°СЂР°РјРµС‚СЂРѕРІ] (РїРѕСЂСЏРґРѕРє РѕР±СЉСЏРІР»РµРЅРёСЏ).
     std::map<String, std::vector<String>> structGenerics;
+    std::map<String, std::vector<Node*>> structGenericDefaults; // для `S:[T]` с дефолтом N
+    std::map<String, std::vector<bool>> structGenericIsType;    // T против SIZE: i64
     std::map<String, std::vector<String>> structRefFields;
     // СЃРІСЏР·С‹РІР°РЅРёРµ СЃС‚СЂСѓРєС‚СѓСЂРЅРѕРіРѕ generic-РїР°СЂР°РјРµС‚СЂР° СЃ РїРѕР»РµРј, С‚РёРїРёР·РёСЂРѕРІР°РЅРЅС‹Рј РёРј:
     // struct -> (genericName -> РїРµСЂРІРѕРµ РїРѕР»Рµ СЃ С‚Р°РєРёРј С‚РёРїРѕРј). РќСѓР¶РЅРѕ, С‡С‚РѕР±С‹ СЂР°РЅС‚Р°Р№Рј
@@ -141,6 +147,49 @@ struct CodeGenUnit {
     bool isParam(const String& n) const {
         for (const String& p : curParms) if (p == n) return true;
         return false;
+    }
+
+    static bool isBuiltinTypeName(const String& nm) {
+        static const char* names[] = {
+            "i8","i16","i32","i64","f16","f32","f64","bool","char","str",
+            "Array","Tuple","any","auto","Type","TypeStruct","StructType",
+            "Null","Namespace","Func"
+        };
+        for (const char* n : names)
+            if (nm == String(n)) return true;
+        return false;
+    }
+
+    // Можно ли вычислить тип-выражение в текущем кадре: все имена должны быть
+    // доступны как значения (параметры-типы, generic-привязки, встроенные или
+    // объявленные типы). Собственные generic-параметры локальной структуры в
+    // рантайме не существуют, поэтому такие поля пропускаются.
+    bool typeExprResolvable(Node* n, const String& structFull) {
+        if (!n) return false;
+        bool ok = true;
+        std::set<String> own;
+        auto git = structGenerics.find(structFull);
+        if (git != structGenerics.end())
+            for (const String& g : git->second) own.insert(g);
+        collectGenericTypeNames(n, [&](const String& nm) {
+            if (!ok) return;
+            if (own.count(nm)) { ok = false; return; }
+            if (isParam(nm) || curGenericVars.count(nm) || isBuiltinTypeName(nm)) return;
+            if (structFields.count(nm) || structGenerics.count(nm)
+                || staticFields.count(nm) || nsVars.count(nm)) return;
+            ok = false;
+        });
+        if (!ok) return false;
+        Node* u = n;
+        while (u && (u->type == NodeTypes::NodeScope || u->type == NodeTypes::NodeModifier))
+            u = (u->type == NodeTypes::NodeScope)
+                    ? static_cast<struct NodeScope*>(u)->node
+                    : static_cast<struct NodeModifier*>(u)->node;
+        // Array/Tuple с generic-именами: emitExpr строит текст типа статически
+        // ("Array[T]"), подстановки конкретного аргумента здесь нет.
+        if (u && (u->type == NodeTypes::NodeArrayType || u->type == NodeTypes::NodeTupleType))
+            return false;
+        return true;
     }
 
     // C++-РІС‹СЂР°Р¶РµРЅРёРµ: rt::Box СЃРѕ Р·РЅР°С‡РµРЅРёРµРј Type (typ-Р±РѕРєСЃ) РґР»СЏ generic-РїР°СЂР°РјРµС‚СЂР° g
@@ -192,11 +241,138 @@ struct CodeGenUnit {
         return false;
     }
 
-    // Биты модификаторов поля для ref-аргумента вида `obj.field` / `self.field`.
+    // Bare `T` and `T: Type` are type params; `N: i64` is a value param.
+    static bool genericParamIsTypeNode(const GenericParam& gp) {
+        if (!gp.type) return true;
+        if (gp.type->type != NodeTypes::NodeVariable) return false;
+        return static_cast<struct NodeVariable*>(gp.type)->name == String("Type");
+    }
+
+    // Текст generic-аргумента для имени реифицированного типа.
+    // Числа (включая `-1`) печатаются как целые, типы — через declaredTypeName.
+    static String genericArgText(Node* g, bool is_type) {
+        while (g && g->type == NodeTypes::NodeModifier)
+            g = static_cast<struct NodeModifier*>(g)->node;
+        while (g && g->type == NodeTypes::NodeScope)
+            g = static_cast<struct NodeScope*>(g)->node;
+        if (is_type) return declaredTypeName(g);
+        if (!g) return String();
+        if (g->type == NodeTypes::NodeNumber) {
+            auto* num = static_cast<struct NodeNumber*>(g);
+            if (num->is_integer) return std::to_string(num->int_value);
+        }
+        if (g->type == NodeTypes::NodeUnaryMinus) {
+            auto* u = static_cast<struct NodeUnaryMinus*>(g);
+            Node* inner = u->node;
+            while (inner && inner->type == NodeTypes::NodeScope)
+                inner = static_cast<struct NodeScope*>(inner)->node;
+            if (inner && inner->type == NodeTypes::NodeNumber) {
+                auto* num = static_cast<struct NodeNumber*>(inner);
+                if (num->is_integer) return std::to_string(-num->int_value);
+            }
+        }
+        return declaredTypeName(g);
+    }
+
+    // `S:[T, N]` — имя реифицированного типа, когда 'S' — generic-структура.
+    String genericStructTypeName(struct NodeGenericFnValue* gv, const String& name) {
+        auto git = structGenerics.find(name);
+        if (git == structGenerics.end() || git->second.empty()) return String();
+        const auto& params = git->second;
+        if (gv->generics.size() > params.size()) return String();
+        auto dit = structGenericDefaults.find(name);
+        auto tit = structGenericIsType.find(name);
+        String s = name + String("[");
+        for (size_t i = 0; i < params.size(); ++i) {
+            if (i) s += ", ";
+            Node* arg = i < gv->generics.size() ? gv->generics[i] : nullptr;
+            if (!arg && dit != structGenericDefaults.end() && i < dit->second.size())
+                arg = dit->second[i];
+            bool is_type = tit == structGenericIsType.end() || i >= tit->second.size()
+                           || tit->second[i];
+            s += genericArgText(arg, is_type);
+        }
+        return s + "]";
+    }
+
+    String emitGenericStructType(struct NodeGenericFnValue* gv, const String& name) {
+        String s = genericStructTypeName(gv, name);
+        if (s.empty()) return String();
+        return "rt::Box::struct_type(" + quote(s) + ")";
+    }
+
+    // `let V = S:[T, N]` запоминает каноническое имя реифицированного типа,
+    // чтобы `V{...}` в -build не превращался в структуру с именем `V`.
+    void rememberTypeAlias(const String& var, Node* value) {
+        if (!value || value->type != NodeTypes::NodeGenericFnValue) return;
+        auto* gv = static_cast<struct NodeGenericFnValue*>(value);
+        Node* base = gv->callee;
+        while (base && base->type == NodeTypes::NodeScope)
+            base = static_cast<struct NodeScope*>(base)->node;
+        while (base && base->type == NodeTypes::NodeModifier)
+            base = static_cast<struct NodeModifier*>(base)->node;
+        if (!base || base->type != NodeTypes::NodeVariable) return;
+        String canonical = genericStructTypeName(
+            gv, static_cast<struct NodeVariable*>(base)->name);
+        if (!canonical.empty()) typeAliasStructNames[var] = canonical;
+    }
+
+    String resolveStructTypeAlias(const String& name) const {
+        auto it = typeAliasStructNames.find(name);
+        return it == typeAliasStructNames.end() ? name : it->second;
+    }
+
+    // Полное имя `A::B` из левой части scope resolution (для статик-полей).
+    String scopePathName(Node* n) const {
+        while (n && n->type == NodeTypes::NodeScope)
+            n = static_cast<struct NodeScope*>(n)->node;
+        if (!n) return String();
+        if (n->type == NodeTypes::NodeVariable)
+            return static_cast<struct NodeVariable*>(n)->name;
+        if (n->type == NodeTypes::NodeBinaryScopeResolution) {
+            auto* sr = static_cast<struct NodeBinaryScopeResolution*>(n);
+            String l = scopePathName(sr->l_node);
+            Node* r = sr->r_node;
+            while (r && r->type == NodeTypes::NodeScope)
+                r = static_cast<struct NodeScope*>(r)->node;
+            if (!r || r->type != NodeTypes::NodeVariable) return String();
+            String rn = static_cast<struct NodeVariable*>(r)->name;
+            return l.empty() ? rn : l + String("::") + rn;
+        }
+        return String();
+    }
+
+    // "Struct::field" для `S::x` / `Ns::S::x`; "" для прочих узлов.
+    String scopeStaticKey(Node* a) const {
+        while (a && a->type == NodeTypes::NodeScope)
+            a = static_cast<struct NodeScope*>(a)->node;
+        if (!a || a->type != NodeTypes::NodeBinaryScopeResolution) return String();
+        auto* sr = static_cast<struct NodeBinaryScopeResolution*>(a);
+        String prefix = scopePathName(sr->l_node);
+        Node* r = sr->r_node;
+        while (r && r->type == NodeTypes::NodeScope)
+            r = static_cast<struct NodeScope*>(r)->node;
+        if (prefix.empty() || !r || r->type != NodeTypes::NodeVariable) return String();
+        return prefix + String("::") + static_cast<struct NodeVariable*>(r)->name;
+    }
+
+    // Биты модификаторов поля для ref-аргумента вида `obj.field` / `self.field`
+    // / `Struct::static`.
     long long memberArgModBits(Node* a) const {
         while (a && a->type == NodeTypes::NodeScope)
             a = static_cast<struct NodeScope*>(a)->node;
-        if (!a || a->type != NodeTypes::NodeMemberAccess) return 0;
+        if (!a) return 0;
+        if (a->type == NodeTypes::NodeBinaryScopeResolution) {
+            String key = scopeStaticKey(a);
+            if (key.empty()) return 0;
+            size_t p = key.rfind(String(U"::"));
+            if (p == std::u32string::npos) return 0;
+            auto fit = fieldModBits.find(key.substr(0, p));
+            if (fit == fieldModBits.end()) return 0;
+            auto mit = fit->second.find(key.substr(p + 2));
+            return mit == fit->second.end() ? 0 : mit->second;
+        }
+        if (a->type != NodeTypes::NodeMemberAccess) return 0;
         auto* ma = static_cast<struct NodeMemberAccess*>(a);
         Node* rf = ma->r_node;
         while (rf && rf->type == NodeTypes::NodeScope)
@@ -337,7 +513,15 @@ struct CodeGenUnit {
                 }
             }
             return String();
-        }        if (src->type == NodeTypes::NodeVariable) {
+        }
+        if (src->type == NodeTypes::NodeBinaryScopeResolution) {
+            // `Struct::static` — живой алиас на ячейку в g_ctx/ctx.
+            String key = scopeStaticKey(src);
+            if (!key.empty() && isStructStatic(key))
+                return "rt::env_ref(" + envVar() + ", " + quote(key) + ")";
+            return String();
+        }
+        if (src->type == NodeTypes::NodeVariable) {
             auto* v = static_cast<struct NodeVariable*>(src);
             if (isCurRef(v->name) && isParam(v->name)) return "rt::refalias(" + v->name + ")";
             if (isRefVar(v->name)) return "rt::refalias(" + envVar() + ".get(" + quote(v->name) + "))";
@@ -468,6 +652,122 @@ struct CodeGenUnit {
         return "rt::fieldptr(" + base + ", {" + list + "})";
     }
 
+    // Имя поля из правой части MemberAccess.
+    String memberNameOf(Node* r) {
+        while (r && r->type == NodeTypes::NodeScope)
+            r = static_cast<struct NodeScope*>(r)->node;
+        if (r && r->type == NodeTypes::NodeVariable)
+            return static_cast<struct NodeVariable*>(r)->name;
+        return String();
+    }
+
+    // Запись значения в не-переменную lvalue-цель ++/--. Повторяет пути
+    // NodeBinaryAssignment: поле -> putf_dispatch (сквозь ref-поля и __assign__),
+    // a[i] -> setindex_dispatch/setindex_chain (сквозь __set_index__ и ref-элементы),
+    // *p -> setptr_dispatch, вызов -> setref_call (живая ссылка),
+    // ns::x -> ячейка контекста / scope_put_or_set. Пусто — форма не поддержана.
+    String emitIncDecStore(Node* op, const String& val) {
+        if (!op) return String();
+        if (op->type == NodeTypes::NodeMemberAccess) {
+            auto* ma = static_cast<struct NodeMemberAccess*>(op);
+            String member = memberNameOf(ma->r_node);
+            if (member.empty()) return String();
+            return "rt::putf_dispatch(" + envVar() + ", " + emitExpr(ma->l_node) + ", "
+                 + quote(member) + ", " + val + ");";
+        }
+        if (op->type == NodeTypes::NodeUnaryDereference) {
+            Node* p = static_cast<struct NodeUnaryDereference*>(op)->node;
+            return "rt::setptr_dispatch(" + envVar() + ", " + emitExpr(p) + ", " + val + ");";
+        }
+        if (op->type == NodeTypes::NodeFunctionCall) {
+            // ++/-- через вызов, возвращающий живую ссылку (`fn get() -> ref T`):
+            // пишем в цель ссылки, как это делает `get() = v`.
+            return "rt::setref_call("
+                 + buildCall(static_cast<struct NodeFunctionCall*>(op)) + ", " + val + ");";
+        }
+        if (op->type == NodeTypes::NodeBinaryScopeResolution) {
+            auto* sr = static_cast<struct NodeBinaryScopeResolution*>(op);
+            Node* ll = sr->l_node;
+            while (ll && ll->type == NodeTypes::NodeScope)
+                ll = static_cast<struct NodeScope*>(ll)->node;
+            Node* rr = sr->r_node;
+            while (rr && rr->type == NodeTypes::NodeScope)
+                rr = static_cast<struct NodeScope*>(rr)->node;
+            if (ll && ll->type == NodeTypes::NodeVariable
+                && rr && rr->type == NodeTypes::NodeVariable) {
+                String key = static_cast<struct NodeVariable*>(ll)->name + "::"
+                           + static_cast<struct NodeVariable*>(rr)->name;
+                // Известный на этапе компиляции Ns::x / Struct::static — пишем в
+                // ячейку контекста; динамический namespace-значение (`n::x`, где
+                // n получен из функции) — в его собственную область.
+                if (nsVars.find(key) != nsVars.end() || isStructStatic(key))
+                    return "rt::setref_dispatch(" + envVar() + ", " + envVar() + ".get("
+                         + quote(key) + "), " + val + ");";
+                return "rt::scope_put_or_set(" + envVar() + ", " + emitExpr(ll) + ", "
+                     + quote(static_cast<struct NodeVariable*>(rr)->name) + ", "
+                     + quote(key) + ", " + val + ");";
+            }
+            return String();
+        }
+        if (op->type == NodeTypes::NodeArrayAccess) {
+            std::vector<Node*> allIdx;
+            Node* cur = op;
+            while (cur && cur->type == NodeTypes::NodeArrayAccess) {
+                auto* a2 = static_cast<struct NodeArrayAccess*>(cur);
+                for (auto it = a2->indices.rbegin(); it != a2->indices.rend(); ++it)
+                    allIdx.push_back(*it);
+                cur = a2->base;
+            }
+            std::reverse(allIdx.begin(), allIdx.end());
+            if (allIdx.empty()) return String();
+            String baseRef = appendLvalueRef(cur);
+            String base = baseRef.empty() ? emitExpr(cur) : baseRef;
+            if (allIdx.size() == 1)
+                return "rt::setindex_dispatch(" + envVar() + ", " + base + ", "
+                     + emitExpr(allIdx[0]) + ", " + val + ");";
+            String idxs = "std::vector<rt::Box>{";
+            for (size_t i = 0; i < allIdx.size(); ++i) {
+                if (i) idxs += ", ";
+                idxs += emitExpr(allIdx[i]);
+            }
+            idxs += "}";
+            return "rt::setindex_chain(" + envVar() + ", " + base + ", " + idxs + ", " + val + ");";
+        }
+        return String();
+    }
+
+    // Полный эмит ++/-- для не-переменной цели. want_value=false — statement.
+    // Постфикс возвращает старое значение, префикс — перечитанное новое
+    // (как интерпретатор: execute(operand) до записи / после).
+    bool emitIncDecWriteback(Node* op, bool is_inc, bool is_prefix, bool want_value, String& out) {
+        if (!op) return false;
+        // Читаем значение цели: для живого алиаса (`-> ref`-вызов, ref-поле,
+        // ref-элемент) derefval даёт значение ДО записи, иначе постфикс вернул бы
+        // новое значение. Для обычных значений это no-op (копия самой ячейки).
+        String read = "rt::derefval(" + emitExpr(op) + ")";
+        String opChar = is_inc ? String("+") : String("-");
+        auto delta = [&](const String& cur) {
+            return String("rt::op_dispatch('") + opChar + "', " + envVar() + ", " + cur
+                 + ", rt::Box::i64(1))";
+        };
+        if (!want_value) {
+            String store = emitIncDecStore(op, delta(read));
+            if (store.empty()) return false;
+            out = store;
+            return true;
+        }
+        if (is_prefix) {
+            String store = emitIncDecStore(op, delta(read));
+            if (store.empty()) return false;
+            out = "([&]() -> rt::Box { " + store + " return " + read + "; }())";
+            return true;
+        }
+        String store = emitIncDecStore(op, delta("__lo"));
+        if (store.empty()) return false;
+        out = "([&]() -> rt::Box { rt::Box __lo = " + read + "; " + store + " return __lo; }())";
+        return true;
+    }
+
 CodeGenUnit(AbstractTreeT tree, bool dbg = false,
             const std::vector<String>& cpp_includes = std::vector<String>(),
             const std::map<Node*, Node*>* resolved_calls = nullptr,
@@ -521,7 +821,56 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
         if (u->type == NodeTypes::NodeStructDeclaration) {
             auto* st = static_cast<struct NodeStructDeclaration*>(u);
             String full = nsPrefix.empty() ? st->name : nsPrefix + String("::") + st->name;
-            String s = envVar() + ".define(" + quote(full) + ", rt::Box::struct_type(" + quote(full) + "));\n";
+            // Метаданные типа для локальных структур: объявленные типы полей,
+            // дефолты и strict-биты. Конкретная специализация может зависеть от
+            // type-параметров объемлющей функции (`fn f(T)` + `struct S { let x: T; }`),
+            // поэтому выражения вычисляются в рантайме в текущем кадре.
+            String meta;
+            if (inFn) {
+                String decls, defs, stricts;
+                auto ftit = structFieldTypes.find(full);
+                if (ftit != structFieldTypes.end()) {
+                    for (auto& fp : ftit->second) {
+                        if (!fp.second || !typeExprResolvable(fp.second, full)) continue;
+                        String v = emitExpr(fp.second);
+                        if (v.find(String(U"/* TBD")) != std::u32string::npos) continue;
+                        if (!decls.empty()) decls += ", ";
+                        decls += "{ " + quote(fp.first) + ", rt::typename_of(" + v + ") }";
+                    }
+                }
+                auto fit = structFields.find(full);
+                if (fit != structFields.end()) {
+                    for (auto& fp : fit->second) {
+                        if (!fp.second) continue;
+                        String v = emitExpr(fp.second);
+                        if (v.find(String(U"/* TBD")) != std::u32string::npos) continue;
+                        if (!defs.empty()) defs += ", ";
+                        defs += "{ " + quote(fp.first) + ", " + v + " }";
+                    }
+                }
+                auto mit = fieldModBits.find(full);
+                if (mit != fieldModBits.end()) {
+                    for (auto& km : mit->second) {
+                        if (!(km.second & modBit(String(U"strict")))) continue;
+                        if (!stricts.empty()) stricts += ", ";
+                        stricts += quote(km.first);
+                    }
+                }
+                if (!decls.empty())
+                    meta += ", std::map<std::string, std::string>{" + decls + "}";
+                if (!defs.empty() || !stricts.empty()) {
+                    if (defs.empty())
+                        meta += ", std::map<std::string, rt::Box>{}";
+                    else
+                        meta += ", std::map<std::string, rt::Box>{" + defs + "}";
+                    if (stricts.empty())
+                        meta += ", std::set<std::string>{}";
+                    else
+                        meta += ", std::set<std::string>{" + stricts + "}";
+                }
+            }
+            String s = envVar() + ".define(" + quote(full) + ", rt::Box::struct_type("
+                     + quote(full) + meta + "));\n";
             auto it = staticFields.find(full);
             if (it != staticFields.end()) {
                 for (size_t i = 0; i < it->second.size(); ++i) {
@@ -702,6 +1051,7 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                 // в транспилере эмитятся как тип-значения (Box::typ).
                 static const char* builtinTypes[] = {
                     "i8","i16","i32","i64","f16","f32","f64","bool","char","str",
+                    "Array","Tuple",
                     "any","auto","Type","TypeStruct","StructType","Null","Namespace","Func"
                 };
                 String uname = v->name;
@@ -716,6 +1066,23 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                 return r;
             }
             case NodeTypes::NodeLambda: {
+                auto it = lambdaMap.find(node);
+                if (it == lambdaMap.end()) return "rt::Box::null()";
+                return "rt::Box::fn(&" + it->second.cpp + ", "
+                     + quote(functionSignature(it->second.node)) + ")";
+            }
+            case NodeTypes::NodeGenericFnValue: {
+                auto* gv = static_cast<struct NodeGenericFnValue*>(node);
+                Node* base = gv->callee;
+                while (base && base->type == NodeTypes::NodeScope)
+                    base = static_cast<struct NodeScope*>(base)->node;
+                while (base && base->type == NodeTypes::NodeModifier)
+                    base = static_cast<struct NodeModifier*>(base)->node;
+                if (base && base->type == NodeTypes::NodeVariable) {
+                    String structType = emitGenericStructType(
+                        gv, static_cast<struct NodeVariable*>(base)->name);
+                    if (!structType.empty()) return structType;
+                }
                 auto it = lambdaMap.find(node);
                 if (it == lambdaMap.end()) return "rt::Box::null()";
                 return "rt::Box::fn(&" + it->second.cpp + ", "
@@ -763,11 +1130,11 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                 return cmpOf('G', static_cast<struct NodeBinaryGreaterEqual*>(node)->l_node,
                                     static_cast<struct NodeBinaryGreaterEqual*>(node)->r_node);
             case NodeTypes::NodeBinaryLogicalAnd:
-                return "rt::land(" + emitExpr(static_cast<struct NodeBinaryLogicalAnd*>(node)->l_node)
+                return "rt::land(" + envVar() + ", " + emitExpr(static_cast<struct NodeBinaryLogicalAnd*>(node)->l_node)
                      + ", [&]() -> rt::Box { return "
                      + emitExpr(static_cast<struct NodeBinaryLogicalAnd*>(node)->r_node) + "; })";
             case NodeTypes::NodeBinaryLogicalOr:
-                return "rt::lor(" + emitExpr(static_cast<struct NodeBinaryLogicalOr*>(node)->l_node)
+                return "rt::lor(" + envVar() + ", " + emitExpr(static_cast<struct NodeBinaryLogicalOr*>(node)->l_node)
                      + ", [&]() -> rt::Box { return "
                      + emitExpr(static_cast<struct NodeBinaryLogicalOr*>(node)->r_node) + "; })";
             case NodeTypes::NodeBinaryNullCoalesce:
@@ -782,7 +1149,7 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                 return "rt::unary_dispatch('!', " + envVar() + ", " + emitExpr(un->node) + ")";
             }
             case NodeTypes::NodeUnaryDereference:
-                return "rt::deref(" + emitExpr(static_cast<struct NodeUnaryDereference*>(node)->node) + ")";
+                return "rt::deref_checked(" + emitExpr(static_cast<struct NodeUnaryDereference*>(node)->node) + ")";
             case NodeTypes::NodeUnaryAddressOf: {
                 // &var → указатель на живой ячейку. Для ref-параметра (C++-локальная
                 // T_REF Box) и ref-переменной (`ref let x = t;`) целевой является *sp той
@@ -847,6 +1214,11 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                 }
                 // РќР•-РїРµСЂРµРјРµРЅРЅР°СЏ (member-access Рё РїСЂ.): Р·РЅР°С‡РµРЅРёРµ-РґРѕРІРµСЃРѕРє РѕС‚Р±СЂР°СЃС‹РІР°РµРј
                 // (СЃРµРјР°РЅС‚РёРєР° Р·РЅР°С‡РµРЅРёСЏ РїРѕСЃС‚С„РёРєСЃР° РґР»СЏ С‡Р»РµРЅРѕРІ РЅРµ РіР°СЂР°РЅС‚РёСЂСѓРµС‚СЃСЏ)
+                // НЕ-переменная цель (поле, a[i], *p): emitExpr даёт значение-копию,
+                // поэтому присваивание терялось. Пишем обратно путями присваивания.
+                String wb;
+                if (emitIncDecWriteback(operand, is_inc, is_prefix, true, wb))
+                    return wb;
                 String lval = emitExpr(n->node);
                 return String("(") + lval + " = " + delta + ")";
             }
@@ -901,7 +1273,9 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                 // типа) — интерпретатор возвращает хранимый тип (i64, Null, ...),
                 // поэтому здесь нужен runtime-dispatch, а не константа "Type".
                 if (n->has_static_type && !n->static_type_ambiguous
-                        && n->static_type != "Type") {
+                        && n->static_type != "Type"
+                        && !(n->is_static && n->static_type == "any"
+                             && !n->declared_static_type)) {
                     // typeof/typeis оба дают type-значение (T_TYPE): так `typeof(x) == i64`
                     // сравнивается с типовым литералом (Box::typ), а не со строкой.
                     if (n->static_type == "StructType") {
@@ -954,6 +1328,14 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                 Node* tgt = n->r_node;
                 while (tgt && tgt->type == NodeTypes::NodeScope)
                     tgt = static_cast<struct NodeScope*>(tgt)->node;
+                if (tgt && tgt->type == NodeTypes::NodeUnaryDereference) {
+                    // `expr as *T`: парсер строит правую часть как NodeUnaryDereference.
+                    // Интерпретатор (DeepAnalizer::evalTypeExpr) получает тип-указатель
+                    // `*(T)`; эмиттер должен передать то же тип-значение, иначе
+                    // cast_dispatch видит пустую цель и возвращает null (-r/-build расхождение).
+                    String targetExpr = "rt::Box::typ(" + quote(declaredTypeName(tgt)) + ")";
+                    return "rt::cast_dispatch(" + envVar() + ", " + emitExpr(n->l_node) + ", " + targetExpr + ")";
+                }
                 if (tgt && tgt->type == NodeTypes::NodeVariable) {
                     String tn = static_cast<struct NodeVariable*>(tgt)->name;
                     // Р¦РµР»СЊ: 1) generic-РїСЂРёРІСЏР·РєР° С‚РµРєСѓС‰РµР№ С„СѓРЅРєС†РёРё/СЃС‚СЂСѓРєС‚СѓСЂС‹ (`as T`);
@@ -973,13 +1355,16 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
             }
             case NodeTypes::NodeIf: {
                 auto* n = static_cast<struct NodeIf*>(node);
+                String tb = branchValue(n->then_body);
+                String eb = branchValue(n->else_body);
                 String s = "[&]() -> rt::Box {";
                 s += "\n    if (rt::truthy(" + envVar() + ", " + emitExpr(n->condition) + ")) {";
-                s += "\n        " + branchValue(n->then_body);
+                s += "\n        " + tb;
                 s += "\n    } else {";
-                s += "\n        " + branchValue(n->else_body);
+                s += "\n        " + eb;
                 s += "\n    }";
-                s += "\n    return rt::Box::null();";
+                // Обе ветки уже возвращают значение — выход из лямбды после if недостижим.
+                if (!endsWithReturn(tb) || !endsWithReturn(eb)) s += "\n    return rt::Box::null();";
                 s += "\n}()";
                 return s;
             }
@@ -1068,7 +1453,22 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                 // `get_struct(i64){…}` и структуры, объявленные в функции
                 // (в type_expr там не имя, а выражение-вызов).
                 if (!n->struct_name.empty()) tn = n->struct_name;
-                String s = "rt::Box::strct(" + quote(tn) + ", std::map<std::string, rt::Box>{";
+                tn = resolveStructTypeAlias(tn);
+                // Литерал по значению-типу, а не по имени: `test_i{…}`, где
+                // `test_i` — специализированный тип из generic-фабрики. Имя,
+                // специализация и объявленные типы полей известны только в
+                // рантайме, поэтому strct("test_i", …) дал бы неверный тип.
+                bool typed_literal = n->struct_name.empty() && n->generics.empty()
+                                     && n->type_expr != nullptr;
+                if (typed_literal) {
+                    bool known = structFields.count(tn) || structGenerics.count(tn)
+                                 || staticFields.count(tn) || structRefFields.count(tn);
+                    if (known) typed_literal = false;
+                }
+                String s = typed_literal
+                    ? "rt::strct_typed(" + emitExpr(n->type_expr)
+                          + ", std::map<std::string, rt::Box>{"
+                    : "rt::Box::strct(" + quote(tn) + ", std::map<std::string, rt::Box>{";
                 // СѓР¶Рµ Р·Р°РґР°РЅРЅС‹Рµ РёРЅРёС†РёР°Р»РёР·Р°С‚РѕСЂР°РјРё РїРѕР»СЏ
                 std::map<String, String> inited;
                 auto rfit = structRefFields.find(tn);
@@ -1125,7 +1525,7 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                 // реифицированный тип поля в момент создания инстанса (curGenericVars
                 // уже содержит тип-аргументы литерала) и сохраняем его в структуре.
                 String decls;
-                {
+                if (!typed_literal) {
                     std::vector<String> stg;
                     auto sgit2 = structGenerics.find(tn);
                     if (sgit2 != structGenerics.end()) stg = sgit2->second;
@@ -1149,6 +1549,12 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                 s += "}";
                 if (!decls.empty())
                     s += ", std::map<std::string, std::string>{" + decls + "}";
+                // Позиция литерала для runtime-диагностики strict-полей.
+                if (typed_literal && !n->open_token.position.file_path.empty()) {
+                    s += ", " + quote(n->open_token.position.file_path)
+                       + ", " + String(std::to_string(n->open_token.position.line + 1))
+                       + ", " + String(std::to_string(n->open_token.position.index));
+                }
                 s += ")";
                 if (!refInits.empty()) {
                     String wrap = String(U"([&](){ auto __s=") + s + ";";
@@ -1203,8 +1609,10 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                 bool cfirst = true;
                 for (const String& p : curParms) {
                     if (!cfirst) s += ", ";
-                    s += "{ " + quote(p) + ", "
-                       + (isCurRef(p) ? "rt::derefval(" + p + ")" : p) + " }";
+                    // ref-параметр захватывается ЖИВЫМ алиасом (T_REF): namespace
+                    // сохраняет связь с ячейкой вызывающего и после return. value-
+                    // параметр уже развёрнут преамбулой и копируется по значению.
+                    s += "{ " + quote(p) + ", " + p + " }";
                     cfirst = false;
                 }
                 s += "})";
@@ -1212,13 +1620,32 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
             }
             case NodeTypes::NodeTupleType: {
                 auto* n = static_cast<struct NodeTupleType*>(node);
-                String s = "rt::Box::typ(std::string(\"Tuple[\")";
-                for (size_t i = 0; i < n->types.size(); ++i) {
-                    s += " + " + typeText(n->types[i]);
-                    if (i + 1 == n->types.size()) s += " + \"]\"";
-                    else s += " + \", \"";
+                if (!n->has_body) {
+                    String s = "rt::Box::typ(std::string(\"Tuple[\")";
+                    for (size_t i = 0; i < n->types.size(); ++i) {
+                        s += " + " + typeText(n->types[i]);
+                        if (i + 1 == n->types.size()) s += " + \"]\"";
+                        else s += " + \", \"";
+                    }
+                    s += ")";
+                    return s;
                 }
-                s += ")";
+                // Typed tuple constructor: Tuple[T,U]{a,b}
+                String s = "rt::Box::tup(std::vector<rt::Box>{";
+                for (size_t i = 0; i < n->items.size(); ++i) {
+                    if (i) s += ", ";
+                    String el = emitArrayElement(n->items[i]);
+                    if (i < n->types.size()) {
+                        String lit_tag = numericTagOf(n->types[i]);
+                        if (!lit_tag.empty() && isNumericLiteralNode(n->items[i])
+                            && isFloatLiteral(n->items[i]))
+                            el = "rt::make_f(rt::" + lit_tag + ", " + el + ".f)";
+                        else if (!lit_tag.empty() && isNumericLiteralNode(n->items[i]))
+                            el = "rt::make_i(rt::" + lit_tag + ", (long long)(" + el + ").i)";
+                    }
+                    s += el;
+                }
+                s += "})";
                 return s;
             }
             case NodeTypes::NodeArrayType: {
@@ -1324,6 +1751,7 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
             case NodeTypes::NodeCast:
             case NodeTypes::NodeFunctionCall:
             case NodeTypes::NodeLambda:
+            case NodeTypes::NodeGenericFnValue:
             case NodeTypes::NodeIf:
             case NodeTypes::NodeScope:
             case NodeTypes::NodeMemberAccess:
@@ -1338,12 +1766,12 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
 
     // Р·РЅР°С‡РµРЅРёРµ РІРµС‚РєРё (РїРѕСЃР»РµРґРЅСЏСЏ РЅРѕРґР° СЃРєРѕСѓРїР° вЂ” РІС‹СЂР°Р¶РµРЅРёРµ): `return <expr>;`
     String branchValue(Node* node) {
-        if (!node) return "return rt::Box::null(); // РІРѕР·РІСЂР°С‚ Р±РµР· Р·РЅР°С‡РµРЅРёСЏ";
+        if (!node) return "return rt::Box::null(); // возврат без значения";
         if (node->type == NodeTypes::NodeScope)
             return branchValue(static_cast<struct NodeScope*>(node)->node);
         if (node->type == NodeTypes::NodeStatementsScope) {
             auto* sc = static_cast<struct NodeStatementsScope*>(node);
-            if (sc->nodes.empty()) return "return rt::Box::null(); // РІРѕР·РІСЂР°С‚ Р±РµР· Р·РЅР°С‡РµРЅРёСЏ";
+            if (sc->nodes.empty()) return "return rt::Box::null(); // возврат без значения";
             String s;
             for (size_t i = 0; i + 1 < sc->nodes.size(); ++i) {
                 String st = emitStmt(sc->nodes[i]);
@@ -1351,22 +1779,23 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
             }
             Node* last = sc->nodes.back();
             if (isValueNode(last)) {
-                s += "return ";
+                s += "return rt::value_of(";
                 s += emitExpr(last);
-                s += ";";
+                s += ");";
             } else {
                 String st = emitStmt(last);
                 if (!st.empty()) { s += st; s += "\n"; }
-                s += "return rt::Box::null();";
+                // Явный `ret` уже завершает ветку: повторный null-return мёртвый.
+                if (last->type != NodeTypes::NodeReturn) s += "return rt::Box::null();";
             }
             return s;
         }
         if (isValueNode(node)) {
-            return "return " + emitExpr(node) + ";";
+            return "return rt::value_of(" + emitExpr(node) + ");";
         }
         String st = emitStmt(node);
         if (!st.empty()) st += "\n";
-        return st + "return rt::Box::null();";
+        return st + (node->type == NodeTypes::NodeReturn ? String() : String("return rt::Box::null();"));
     }
 
     // init/step РІ for: СѓР·РµР»-РґРµРєР»Р°СЂР°С†РёСЋ РёР»Рё РїСЂРёСЃРІР°РёРІР°РЅРёРµ РїСЂРµРІСЂР°С‰Р°РµРј РІ C++-РІС‹СЂР°Р¶РµРЅРёРµ
@@ -1379,7 +1808,8 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
         if (n->type == NodeTypes::NodeVariableDeclaration) {
             auto* v = static_cast<struct NodeVariableDeclaration*>(n);
             return envVar() + ".define(" + quote(v->name) + ", "
-                 + (v->value_node ? emitExpr(v->value_node) : "rt::Box::null()") + ")";
+                 + (v->value_node ? "rt::value_of(" + emitExpr(v->value_node) + ")"
+                                  : "rt::Box::null()") + ")";
         }
         if (n->type == NodeTypes::NodeBinaryAssignment) {
             auto* a = static_cast<struct NodeBinaryAssignment*>(n);
@@ -1388,7 +1818,7 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                 l = static_cast<struct NodeScope*>(l)->node;
             if (l && l->type == NodeTypes::NodeVariable)
                 return envVar() + ".get(" + quote(static_cast<struct NodeVariable*>(l)->name)
-                     + ") = " + emitExpr(a->r_node);
+                     + ") = rt::value_of(" + emitExpr(a->r_node) + ")";
             return "/* TBD forstep */ rt::Box::null()";
         }
         String s = emitStmt(n);
@@ -1421,7 +1851,7 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                 if (u->type == NodeTypes::NodeVariableDeclaration) {
                     auto* vd = static_cast<struct NodeVariableDeclaration*>(u);
                     s += envVar() + ".define(" + quote(full + "::" + vd->name) + ", "
-                       + (vd->value_node ? emitExpr(vd->value_node) : "rt::Box::null()")
+                       + (vd->value_node ? "rt::value_of(" + emitExpr(vd->value_node) + ")" : "rt::Box::null()")
                        + ");\n";
                 } else if (u->type == NodeTypes::NodeStructDeclaration) {
                     // структура внутри namespace: static-поля живут
@@ -1519,6 +1949,7 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                 while (nv && nv->type == NodeTypes::NodeScope)
                     nv = static_cast<struct NodeScope*>(nv)->node;
                 nv = unwrapMod(nv);
+                rememberTypeAlias(n->name, nv);
                 if (nv && nv->type == NodeTypes::NodeNamespace) {
                     Node* nsb = unwrapMod(static_cast<struct NodeNamespace*>(nv)->body);
                     if (nsb && nsb->type == NodeTypes::NodeStatementsScope) {
@@ -1531,7 +1962,7 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                             auto* inner = static_cast<struct NodeVariableDeclaration*>(u);
                             String key = n->name + "::" + inner->name;
                             s += envVar() + ".define(" + quote(key) + ", "
-                               + (inner->value_node ? emitExpr(inner->value_node) : "rt::Box::null()")
+                               + (inner->value_node ? "rt::value_of(" + emitExpr(inner->value_node) + ")" : "rt::Box::null()")
                                + "); // ns-переменная namespace-значения\n";
                         }
                     }
@@ -1548,6 +1979,7 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                         if (te && te->type == NodeTypes::NodeVariable)
                             tn = static_cast<struct NodeVariable*>(te)->name;
                     }
+                    tn = resolveStructTypeAlias(tn);
                     if (!tn.empty()) varTypeNames[n->name] = tn;
                 } else if (n->type_node) {
                     varTypeNames[n->name] = declaredTypeName(n->type_node);
@@ -1564,7 +1996,8 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                 s += envVar() + ".define(";
                 s += quote(n->name);
                 s += ", ";
-                s += n->value_node ? emitExpr(n->value_node) : "rt::Box::null()";
+                if (n->value_node) s += "rt::value_of(" + emitExpr(n->value_node) + ")";
+                else s += "rt::Box::null()";
                 s += "); // объявление переменной " + n->name;
                 if (dbg) envDefineCount++;
                 return s;
@@ -1647,8 +2080,14 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                         if (isStructStatic(key))
                             return "rt::assign_dispatch(" + envVar() + ", " + envVar() + ".get("
                                  + quote(key) + "), " + rhs + ");";
-                        // Allow assigning/replacing static methods and other struct-scope symbols.
-                        return envVar() + ".set(" + quote(key) + ", " + rhs + ");";
+                        // Динамическое namespace-значение (`var::member = ...`, в т.ч.
+                        // namespace, возвращённый из функции): пишем в собственное
+                        // поле/захваченную область значения. Для типа/именованного
+                        // namespace-var helper откатывается на прежний env.set(key).
+                        return "rt::scope_put_or_set(" + envVar() + ", "
+                             + emitExpr(ll) + ", "
+                             + quote(static_cast<struct NodeVariable*>(rr)->name) + ", "
+                             + quote(key) + ", " + rhs + ");";
                     }
                     return "/* TBD scope-res lhs */(void)(0);";
                 }
@@ -1662,17 +2101,26 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                         cur = a2->base;
                     }
                     std::reverse(allIdx.begin(), allIdx.end());
-                    String base = emitExpr(cur);
-                    if (allIdx.size() == 1)
-                        return "rt::setindex_dispatch(" + envVar() + ", " + base + ", "
-                             + emitExpr(allIdx[0]) + ", " + rhs + "); // index writeback";
+                    String baseRef = appendLvalueRef(cur);
+                    String base = baseRef.empty() ? emitExpr(cur) : baseRef;
+                    if (allIdx.size() == 1) {
+                        if (!baseRef.empty())
+                            return "rt::setindex_dispatch(" + envVar() + ", " + base + ", "
+                                 + emitExpr(allIdx[0]) + ", " + rhs + "); // index writeback";
+                        return "([&]() -> rt::Box { rt::Box __bi = " + base + "; "
+                             + "rt::setindex_dispatch(" + envVar() + ", __bi, "
+                             + emitExpr(allIdx[0]) + ", " + rhs + "); return __bi; }()); // index writeback via temp";
+                    }
                     String idxs = "std::vector<rt::Box>{";
                     for (size_t i = 0; i < allIdx.size(); ++i) {
                         if (i) idxs += ", ";
                         idxs += emitExpr(allIdx[i]);
                     }
                     idxs += "}";
-                    return "rt::setindex_chain(" + envVar() + ", " + base + ", " + idxs + ", " + rhs + "); // nested index writeback";
+                    if (!baseRef.empty())
+                        return "rt::setindex_chain(" + envVar() + ", " + base + ", " + idxs + ", " + rhs + "); // nested index writeback";
+                    return "([&]() -> rt::Box { rt::Box __bi = " + base + "; "
+                         + "rt::setindex_chain(" + envVar() + ", __bi, " + idxs + ", " + rhs + "); return __bi; }()); // nested index writeback via temp";
                 }
                 return "/* TBD lhs " + typeName(n->l_node->type) + " */";
             }
@@ -1778,8 +2226,8 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                               + host_cell + ", rt::Box::i64((long long)" + ivar + ")));";
                     refVars.push_back(name);
                 } else {
-                    elem_bind = envVar() + ".define(" + quote(name) + ", rt::index(rt::derefval("
-                              + container + "), rt::Box::i64((long long)" + ivar + ")));";
+                    elem_bind = envVar() + ".define(" + quote(name) + ", rt::value_of(rt::index(rt::derefval("
+                              + container + "), rt::Box::i64((long long)" + ivar + "))));";
                 }
                 s += "\n" + elem_bind;
                 String body = emitStmt(n->body);
@@ -1809,7 +2257,7 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                     return "return rt::retpromote(" + emitExpr(n->expr) + "); // ref return (стабильная ячейка)";
                 }
                 if (n->expr)
-                    return "return rt::derefval(" + emitExpr(n->expr) + "); // возврат значения (live-ref -> значение)";
+                    return "return rt::value_of(" + emitExpr(n->expr) + "); // возврат значения (глубокая копия)";
                 return "return rt::Box::null(); // возврат без значения";
             }
             case NodeTypes::NodeAssert: {
@@ -1913,6 +2361,11 @@ case NodeTypes::NodeStructDeclaration:
                          + quote(nm) + "), " + delta + ");";
                 }
                 // member access / Р·Р°РїРёСЃСЊ С‡РµСЂРµР· СѓРєР°Р·Р°С‚РµР»СЊ
+                // НЕ-переменная цель (поле, a[i], *p): пишем обратно в реальную
+                // ячейку путями присваивания, а не в значение-копию.
+                String wb;
+                if (emitIncDecWriteback(operand, is_inc, false, false, wb))
+                    return wb;
                 String lval = emitExpr(n->node);
                 return lval + " = " + delta + ";";
             }
@@ -1993,6 +2446,7 @@ case NodeTypes::NodeStructDeclaration:
             case NodeTypes::NodeArray: return "Array";
             case NodeTypes::NodeArrayAccess: return "ArrayAccess";
             case NodeTypes::NodeLambda: return "Lambda";
+            case NodeTypes::NodeGenericFnValue: return "GenericFnValue";
             case NodeTypes::NodeNew: return "New";
             case NodeTypes::NodeTypeOf: return "TypeOf";
             case NodeTypes::NodeMod: return "Mod";
@@ -2197,6 +2651,12 @@ case NodeTypes::NodeStructDeclaration:
             std::vector<String> pnames;
             pnames.reserve(fn->params.size());
             for (const FuncArg& p : fn->params) pnames.push_back(p.name);
+            // `:<name, ...>` жёстко выбирает перегрузку. Синтезированная
+            // обёртка value-позиции несёт тот же селектор.
+            auto* callNode = (call && call->type == NodeTypes::NodeFunctionCall)
+                ? static_cast<struct NodeFunctionCall*>(call) : nullptr;
+            if (callNode && !callNode->param_names.empty()
+                && pnames != callNode->param_names) continue;
             std::vector<int> afp;
             if (!placeCallArgs(pnames, metas, afp)) continue;
             bool missingOk = true;
@@ -2335,6 +2795,33 @@ case NodeTypes::NodeStructDeclaration:
                         String tal = targs.empty() ? tgh : (tgh.empty() ? targs : targs + ", " + tgh);
                         return tsig->cpp + "(rt::Ctx(&rt::g_ctx), std::vector<rt::Box>{" + tal + "})";
                     }
+                }
+            }
+            // Имя структуры, вызванное как функция: `Ok(...)` / `Ok:[T](...)` —
+            // статический __call__. Без этого попадаем в ветку "переменная хранит
+            // функцию" и эмитим rt::call(ctx.get("Ok"),...), а T_STRUCTTYPE не
+            // вызываем в rt::call => null.
+            if (!isParam) {
+                String structKey = name;
+                if (structStaticMethods.count(structKey) == 0 && structFields.count(structKey) == 0
+                    && structGenerics.count(structKey) == 0 && !curNs.empty()) {
+                    String q = curNs + "::" + name;
+                    if (structStaticMethods.count(q) || structFields.count(q) || structGenerics.count(q))
+                        structKey = q;
+                }
+                bool knownStruct = structStaticMethods.count(structKey) || structFields.count(structKey)
+                                || structGenerics.count(structKey);
+                if (knownStruct) {
+                    FnSig* csig = resolveForCall(structKey + "::__call__", n->args, n);
+                    if (csig) {
+                        String cargs = argVectorText(n->args, csig->node);
+                        String cgh = genericHiddenArgs(csig->node, n);
+                        String cal = cargs.empty() ? cgh : (cgh.empty() ? cargs : cargs + ", " + cgh);
+                        return csig->cpp + "(rt::Ctx(&rt::g_ctx), std::vector<rt::Box>{" + cal + "})";
+                    }
+                    String cargs = argVectorText(n->args);
+                    return "rt::static_call(" + envVar() + ", rt::Box::typ(" + quote(structKey) + "), "
+                         + quote("__call__") + ", std::vector<rt::Box>{" + cargs + "})";
                 }
             }
             // РІС‹Р·РѕРІ С‡РµСЂРµР· РїРµСЂРµРјРµРЅРЅСѓСЋ, С…СЂР°РЅСЏС‰СѓСЋ С„СѓРЅРєС†РёСЋ-Р·РЅР°С‡РµРЅРёРµ (let f = fn_name)
@@ -2626,9 +3113,9 @@ case NodeTypes::NodeStructDeclaration:
         return s;
     }
 
-    // Р»СЏРјР±РґР° РєР°Рє Р°РЅРѕРЅРёРјРЅР°СЏ С„СѓРЅРєС†РёСЏ (С„РёРєСЃРёСЂРѕРІР°РЅРЅС‹Р№, РЅРѕ СѓРЅРёРєР°Р»СЊРЅС‹Р№ cpp-РёРјСЏ)
+    // лямбда РєР°Рє Р°РЅРѕРЅРёРјРЅР°СЏ С„СѓРЅРєС†РёСЏ (С„РёРєСЃРёСЂРѕРІР°РЅРЅС‹Р№, РЅРѕ СѓРЅРёРєР°Р»СЊРЅС‹Р№ cpp-РёРјСЏ)
     struct NodeFunctionDeclaration* makeLambdaAsFunction(struct NodeLambda* n, const String& cpp) {
-        String name = cpp;   // РёРјСЏ РЅРµ РєРѕРЅС„Р»РёРєС‚СѓРµС‚: СЂРµРіРёСЃС‚СЂ СЃ Р»СЏРјР±РґР°РјРё РѕС‚РґРµР»СЊРЅС‹Р№
+        String name = cpp;   // РёРјСЏ РЅРµ РєРѕРЅС„Р»РёРєС‚СѓРµС‚: СЂРµРіРёСЃС‚СЂ СЃ лямбдаРјРё РѕС‚РґРµР»СЊРЅС‹Р№
         struct NodeFunctionDeclaration* f = new struct NodeFunctionDeclaration(name, {}, n->params, n->return_type, n->body);
         (void)cpp;
         return f;
@@ -2655,6 +3142,338 @@ case NodeTypes::NodeStructDeclaration:
 
     // СЂРµРіРёСЃС‚СЂРёСЂСѓРµРј С„СѓРЅРєС†РёРё (РїСЂРµРїР°СЃСЃ): top-level, static-РјРµС‚РѕРґС‹ СЃС‚СЂСѓРєС‚СѓСЂ, С„СѓРЅРєС†РёРё namespace,
     // Р° С‚Р°РєР¶Рµ instance-РјРµС‚РѕРґС‹ РІ instanceRegistry, enum'С‹ РІ enumMap, ns-РїРµСЂРµРјРµРЅРЅС‹Рµ РІ nsVars
+    // Подстановка generic-имён в дереве типа: T -> i64, Array[T] -> Array[i64].
+    Node* substituteGenericType(Node* tn, const std::map<String, Node*>& sub) {
+        if (!tn) return nullptr;
+        switch (tn->type) {
+            case NodeTypes::NodeVariable: {
+                auto* v = static_cast<struct NodeVariable*>(tn);
+                auto it = sub.find(v->name);
+                return it != sub.end() ? it->second : tn;
+            }
+            case NodeTypes::NodeScope:
+                return substituteGenericType(static_cast<struct NodeScope*>(tn)->node, sub);
+            case NodeTypes::NodeArrayType: {
+                auto* a = static_cast<struct NodeArrayType*>(tn);
+                Node* el = substituteGenericType(a->element_type, sub);
+                if (el == a->element_type) return tn;
+                auto* out = new struct NodeArrayType(el, a->count, a->count_token);
+                out->items = a->items;
+                out->has_body = a->has_body;
+                return out;
+            }
+            case NodeTypes::NodeTupleType: {
+                auto* t = static_cast<struct NodeTupleType*>(tn);
+                bool changed = false;
+                std::vector<Node*> ts;
+                for (auto* e : t->types) {
+                    Node* s = substituteGenericType(e, sub);
+                    changed |= (s != e);
+                    ts.push_back(s);
+                }
+                return changed ? static_cast<struct Node*>(new struct NodeTupleType(ts)) : tn;
+            }
+            case NodeTypes::NodeFunctionType: {
+                auto* f = static_cast<struct NodeFunctionType*>(tn);
+                bool changed = false;
+                std::vector<Node*> ps;
+                for (auto* p : f->params) {
+                    Node* s = substituteGenericType(p, sub);
+                    changed |= (s != p);
+                    ps.push_back(s);
+                }
+                Node* rt = substituteGenericType(f->return_type, sub);
+                changed |= (rt != f->return_type);
+                return changed ? static_cast<struct Node*>(new struct NodeFunctionType(f->generics, ps, rt)) : tn;
+            }
+            default: return tn;
+        }
+    }
+
+    // `id:[i64]` в value-позиции: синтезируем функцию-обёртку с конкретными
+    // типами и телом `ret id:[i64](x);`, кладём её в lambdaMap — generate()
+    // сам эмитит forward declaration и definition.
+    void registerGenericFnValue(struct NodeGenericFnValue* gv) {
+        if (lambdaMap.count(gv)) return;
+        Node* base = gv->callee;
+        while (base && base->type == NodeTypes::NodeScope)
+            base = static_cast<struct NodeScope*>(base)->node;
+        if (!base || base->type != NodeTypes::NodeVariable) return;
+        String name = static_cast<struct NodeVariable*>(base)->name;
+        auto fit = fnRegistry.find(name);
+        if (fit == fnRegistry.end() || fit->second.empty()) return;
+
+        FnSig* chosen = nullptr;
+        for (auto& sig : fit->second) {
+            if (!sig.node || sig.node->generics.size() != gv->generics.size()) continue;
+            if (!gv->param_names.empty()) {
+                if (sig.node->params.size() != gv->param_names.size()) continue;
+                bool match = true;
+                for (size_t i = 0; i < gv->param_names.size(); ++i)
+                    if (sig.node->params[i].name != gv->param_names[i]) { match = false; break; }
+                if (!match) continue;
+            }
+            chosen = &sig;
+            break;
+        }
+        if (!chosen) return;
+
+        std::map<String, Node*> sub;
+        for (size_t gi = 0; gi < gv->generics.size()
+                && gi < chosen->node->generics.size(); ++gi)
+            sub[chosen->node->generics[gi].name] = gv->generics[gi];
+
+        std::vector<FuncArg> wparams;
+        for (const auto& p : chosen->node->params)
+            wparams.push_back(FuncArg(p.name, p.modifiers,
+                                      substituteGenericType(p.type, sub),
+                                      p.default_value));
+        Node* wret = substituteGenericType(chosen->node->return_type, sub);
+
+        std::vector<Node*> wargs;
+        for (const auto& p : wparams)
+            wargs.push_back(new struct NodeVariable(p.name, Token()));
+        auto* call = new struct NodeFunctionCall(gv->callee, wargs, gv->generics,
+                                                 Token(), Token(), Token(), Token(), Token(),
+                                                 gv->param_names, gv->names_open);
+        auto* ret = new struct NodeReturn(Token(), call);
+        auto* body = new struct NodeStatementsScope({ret});
+
+        String cpp = "lf_gspec_" + cppName(name) + "_" + std::to_string(gspecSeq++);
+        auto* wrapper = new struct NodeFunctionDeclaration(cpp, {}, wparams, wret, body);
+        String label = "специализация " + name;
+        if (!gv->param_names.empty()) {
+            label += ":<";
+            for (size_t i = 0; i < gv->param_names.size(); ++i) {
+                if (i) label += ", ";
+                label += gv->param_names[i];
+            }
+            label += ">";
+        }
+        label += "[";
+        for (size_t i = 0; i < gv->generics.size(); ++i) {
+            if (i) label += ", ";
+            label += declaredTypeName(gv->generics[i]);
+        }
+        label += "]";
+        lambdaMap[gv] = FnSig{wrapper, cpp, "", "", label};
+    }
+
+    // Дочерние узлы выражений: помимо «STRUCTURED» узлов (вызов, return, echo…)
+    // специализация может быть спрятана внутри бинарного/унарного выражения —
+    // без обхода этих узлов обёртка не регистрируется и emitExpr даёт null.
+    template <typename T>
+    static void pushBinaryChildren(std::vector<Node*>& out, Node* node) {
+        auto* b = static_cast<T*>(node);
+        out.push_back(b->l_node);
+        out.push_back(b->r_node);
+    }
+
+    template <typename T>
+    static void pushUnaryChild(std::vector<Node*>& out, Node* node) {
+        out.push_back(static_cast<T*>(node)->node);
+    }
+
+    // Обход дерева в поисках value-позиционных специализаций.
+    void scanGenericFnValues(Node* node) {
+        if (!node) return;
+        std::vector<Node*> children;
+        switch (node->type) {
+            case NodeTypes::NodeGenericFnValue: {
+                registerGenericFnValue(static_cast<struct NodeGenericFnValue*>(node));
+                auto* gv = static_cast<struct NodeGenericFnValue*>(node);
+                children.push_back(gv->callee);
+                for (auto* g : gv->generics) children.push_back(g);
+                break;
+            }
+            case NodeTypes::NodeScope:
+                children.push_back(static_cast<struct NodeScope*>(node)->node); break;
+            case NodeTypes::NodeStatementsScope:
+                for (auto* c : static_cast<struct NodeStatementsScope*>(node)->nodes) children.push_back(c);
+                break;
+            case NodeTypes::NodeNamespace:
+                children.push_back(static_cast<struct NodeNamespace*>(node)->body); break;
+            case NodeTypes::NodeStructDeclaration:
+                children.push_back(static_cast<struct NodeStructDeclaration*>(node)->body); break;
+            case NodeTypes::NodeModifier:
+                children.push_back(static_cast<struct NodeModifier*>(node)->node); break;
+            case NodeTypes::NodeVariableDeclaration: {
+                auto* v = static_cast<struct NodeVariableDeclaration*>(node);
+                children.push_back(v->type_node);
+                children.push_back(v->value_node);
+                break;
+            }
+            case NodeTypes::NodeFunctionDeclaration: {
+                auto* f = static_cast<struct NodeFunctionDeclaration*>(node);
+                for (auto& p : f->params) { children.push_back(p.type); children.push_back(p.default_value); }
+                for (auto& g : f->generics) { children.push_back(g.type); children.push_back(g.default_value); }
+                children.push_back(f->return_type);
+                children.push_back(f->body);
+                break;
+            }
+            case NodeTypes::NodeFunctionCall: {
+                auto* c = static_cast<struct NodeFunctionCall*>(node);
+                children.push_back(c->callee);
+                for (auto* a : c->args) children.push_back(a);
+                for (auto* g : c->generics) children.push_back(g);
+                break;
+            }
+            case NodeTypes::NodeArrayAccess: {
+                auto* a = static_cast<struct NodeArrayAccess*>(node);
+                children.push_back(a->base);
+                for (auto* i : a->indices) children.push_back(i);
+                break;
+            }
+            case NodeTypes::NodeArray:
+                for (auto* e : static_cast<struct NodeArray*>(node)->elements) children.push_back(e);
+                break;
+            case NodeTypes::NodeStructLiteral: {
+                auto* s = static_cast<struct NodeStructLiteral*>(node);
+                children.push_back(s->type_expr);
+                for (auto* g : s->generics) children.push_back(g);
+                for (auto& in : s->inits) children.push_back(in.value);
+                break;
+            }
+            case NodeTypes::NodeLambda: {
+                auto* l = static_cast<struct NodeLambda*>(node);
+                for (auto& p : l->params) { children.push_back(p.type); children.push_back(p.default_value); }
+                children.push_back(l->return_type);
+                children.push_back(l->body);
+                break;
+            }
+            case NodeTypes::NodeIf: {
+                auto* i = static_cast<struct NodeIf*>(node);
+                children.push_back(i->condition);
+                children.push_back(i->then_body);
+                children.push_back(i->else_body);
+                break;
+            }
+            case NodeTypes::NodeWhile: {
+                auto* w = static_cast<struct NodeWhile*>(node);
+                children.push_back(w->condition);
+                children.push_back(w->body);
+                break;
+            }
+            case NodeTypes::NodeFor: {
+                auto* f = static_cast<struct NodeFor*>(node);
+                children.push_back(f->init);
+                children.push_back(f->check);
+                children.push_back(f->update);
+                children.push_back(f->body);
+                break;
+            }
+            case NodeTypes::NodeForEach: {
+                auto* f = static_cast<struct NodeForEach*>(node);
+                children.push_back(f->decl);
+                children.push_back(f->source);
+                children.push_back(f->body);
+                break;
+            }
+            case NodeTypes::NodeReturn:
+                children.push_back(static_cast<struct NodeReturn*>(node)->expr); break;
+            case NodeTypes::NodeOut:
+                for (auto* e : static_cast<struct NodeOut*>(node)->exprs) children.push_back(e);
+                break;
+            case NodeTypes::NodeOutln:
+                for (auto* e : static_cast<struct NodeOutln*>(node)->exprs) children.push_back(e);
+                break;
+            case NodeTypes::NodeEcho:
+                children.push_back(static_cast<struct NodeEcho*>(node)->expr); break;
+            case NodeTypes::NodeCast: {
+                auto* c = static_cast<struct NodeCast*>(node);
+                children.push_back(c->l_node);
+                children.push_back(c->r_node);
+                break;
+            }
+            case NodeTypes::NodeMemberAccess: {
+                auto* m = static_cast<struct NodeMemberAccess*>(node);
+                children.push_back(m->l_node);
+                children.push_back(m->r_node);
+                break;
+            }
+            case NodeTypes::NodeBinaryScopeResolution: {
+                auto* b = static_cast<struct NodeBinaryScopeResolution*>(node);
+                children.push_back(b->l_node);
+                children.push_back(b->r_node);
+                break;
+            }
+            case NodeTypes::NodeBinaryAssignment: {
+                auto* b = static_cast<struct NodeBinaryAssignment*>(node);
+                children.push_back(b->l_node);
+                children.push_back(b->r_node);
+                break;
+            }
+            // Бинарные выражения: оба операнда могут содержать `:[...]`.
+            case NodeTypes::NodeBinaryMultiplicative:
+                pushBinaryChildren<struct NodeBinaryMultiplicative>(children, node); break;
+            case NodeTypes::NodeBinaryDivision:
+                pushBinaryChildren<struct NodeBinaryDivision>(children, node); break;
+            case NodeTypes::NodeBinaryRemainder:
+                pushBinaryChildren<struct NodeBinaryRemainder>(children, node); break;
+            case NodeTypes::NodeBinaryAdditive:
+                pushBinaryChildren<struct NodeBinaryAdditive>(children, node); break;
+            case NodeTypes::NodeBinarySubtraction:
+                pushBinaryChildren<struct NodeBinarySubtraction>(children, node); break;
+            case NodeTypes::NodeBinaryShiftLeft:
+                pushBinaryChildren<struct NodeBinaryShiftLeft>(children, node); break;
+            case NodeTypes::NodeBinaryShiftRight:
+                pushBinaryChildren<struct NodeBinaryShiftRight>(children, node); break;
+            case NodeTypes::NodeBinaryEqual:
+                pushBinaryChildren<struct NodeBinaryEqual>(children, node); break;
+            case NodeTypes::NodeBinaryNotEqual:
+                pushBinaryChildren<struct NodeBinaryNotEqual>(children, node); break;
+            case NodeTypes::NodeBinaryLess:
+                pushBinaryChildren<struct NodeBinaryLess>(children, node); break;
+            case NodeTypes::NodeBinaryGreater:
+                pushBinaryChildren<struct NodeBinaryGreater>(children, node); break;
+            case NodeTypes::NodeBinaryLessEqual:
+                pushBinaryChildren<struct NodeBinaryLessEqual>(children, node); break;
+            case NodeTypes::NodeBinaryGreaterEqual:
+                pushBinaryChildren<struct NodeBinaryGreaterEqual>(children, node); break;
+            case NodeTypes::NodeBinaryBitwiseAnd:
+                pushBinaryChildren<struct NodeBinaryBitwiseAnd>(children, node); break;
+            case NodeTypes::NodeBinaryBitwiseXor:
+                pushBinaryChildren<struct NodeBinaryBitwiseXor>(children, node); break;
+            case NodeTypes::NodeBinaryBitwiseOr:
+                pushBinaryChildren<struct NodeBinaryBitwiseOr>(children, node); break;
+            case NodeTypes::NodeBinaryLogicalAnd:
+                pushBinaryChildren<struct NodeBinaryLogicalAnd>(children, node); break;
+            case NodeTypes::NodeBinaryLogicalOr:
+                pushBinaryChildren<struct NodeBinaryLogicalOr>(children, node); break;
+            case NodeTypes::NodeBinaryNullCoalesce:
+                pushBinaryChildren<struct NodeBinaryNullCoalesce>(children, node); break;
+            // Унарные выражения: один дочерний узел.
+            case NodeTypes::NodeUnaryMinus:
+                pushUnaryChild<struct NodeUnaryMinus>(children, node); break;
+            case NodeTypes::NodeUnaryPlus:
+                pushUnaryChild<struct NodeUnaryPlus>(children, node); break;
+            case NodeTypes::NodeUnaryNegation:
+                pushUnaryChild<struct NodeUnaryNegation>(children, node); break;
+            case NodeTypes::NodeUnaryDereference:
+                pushUnaryChild<struct NodeUnaryDereference>(children, node); break;
+            case NodeTypes::NodeUnaryBitwiseNot:
+                pushUnaryChild<struct NodeUnaryBitwiseNot>(children, node); break;
+            case NodeTypes::NodeUnaryAddressOf:
+                pushUnaryChild<struct NodeUnaryAddressOf>(children, node); break;
+            case NodeTypes::NodeUnaryPostfixIncrement:
+                pushUnaryChild<struct NodeUnaryPostfixIncrement>(children, node); break;
+            case NodeTypes::NodeUnaryPostfixDecrement:
+                pushUnaryChild<struct NodeUnaryPostfixDecrement>(children, node); break;
+            case NodeTypes::NodePostfixUnwrap:
+                pushUnaryChild<struct NodePostfixUnwrap>(children, node); break;
+            case NodeTypes::NodeUnaryPrefixIncrement:
+                pushUnaryChild<struct NodeUnaryPrefixIncrement>(children, node); break;
+            case NodeTypes::NodeUnaryPrefixDecrement:
+                pushUnaryChild<struct NodeUnaryPrefixDecrement>(children, node); break;
+            default: break;
+        }
+        for (auto* c : children) scanGenericFnValues(c);
+    }
+
+    void collectGenericFnValues() {
+        for (auto* node : tree) scanGenericFnValues(node);
+    }
+
     void collectFunctions() {
         for (auto* node : tree)
             collectFrom(node, String());
@@ -2836,17 +3655,25 @@ case NodeTypes::NodeStructDeclaration:
                 std::vector<String>& stg = structGenerics[full];
                 if (stg.empty() && !st->generics.empty())
                     for (auto& gp : st->generics) stg.push_back(gp.name);
+                std::vector<Node*>& gdefaults = structGenericDefaults[full];
+                if (gdefaults.empty() && !st->generics.empty())
+                    for (auto& gp : st->generics) gdefaults.push_back(gp.default_value);
+                std::vector<bool>& gisType = structGenericIsType[full];
+                if (gisType.empty() && !st->generics.empty())
+                    for (auto& gp : st->generics) gisType.push_back(genericParamIsTypeNode(gp));
                 auto& gfm = structGenericField[full];
                 collectStructMembers(body, [&](Node* m, const String& mod) {
                     if (m->type != NodeTypes::NodeVariableDeclaration) return;
                     auto* vd = static_cast<struct NodeVariableDeclaration*>(m);
+                    // Биты модификаторов нужны и для static-полей: ref-аргумент
+                    // `Struct::field` передаёт их в callee (`mod(param, const)`).
+                    fieldModBits[full][vd->name] = modListBits(mod);
                     if (hasStaticMod(mod)) {
                         staticFields[full].push_back({vd->name, vd->value_node});
                         return;
                     }
                     if (mod.find(String(U"ref")) != std::u32string::npos) structRefFields[full].push_back(vd->name);
                     fields.push_back({vd->name, vd->value_node});
-                    fieldModBits[full][vd->name] = modListBits(mod);
                     if (vd->type_node) structFieldTypes[full].push_back({vd->name, vd->type_node});
                     // generic-поле: тип поля содержит generic-имя структуры →
                     // запоминаем первое поле, типизированное этим параметром.
@@ -2952,12 +3779,17 @@ case NodeTypes::NodeStructDeclaration:
             curParms.push_back(fn->params[i].name);
             if (argIsRef(fn->params[i])) {
                 curRefs.push_back(fn->params[i].name);
-            } else {
-                // value-параметр: динамический вызов передаёт переменные как живые rref;
-                // снимаем их — параметр работает с копией значения (зеркало интерпретатора).
+            } else if (i == 0 && !owner.empty()) {
+                // self по значению: снимаем верхнюю ссылку, но НЕ клонируем поля —
+                // мутации self видны получателю (copy-in/copy-out через общую sm-карту).
                 s += "\n    if (" + fn->params[i].name + ".t == rt::Box::T_REF || "
                      + fn->params[i].name + ".t == rt::Box::T_REFI) "
                      + fn->params[i].name + " = rt::derefval(" + fn->params[i].name + ");";
+            } else {
+                // value-параметр: динамический вызов передаёт переменные как живые rref;
+                // снимаем их и глубоко копируем значение (зеркало интерпретатора).
+                s += "\n    " + fn->params[i].name + " = rt::value_of(std::move("
+                     + fn->params[i].name + "));";
             }
         }
         // РїСЂРёРІСЏР·РєРё generic-РїР°СЂР°РјРµС‚СЂРѕРІ (`as T` РІРЅСѓС‚СЂРё generic-РјРµС‚РѕРґРѕРІ): РєРѕРЅРєСЂРµС‚РЅС‹Р№ С‚РёРї
@@ -3012,7 +3844,7 @@ case NodeTypes::NodeStructDeclaration:
             String fall;
             if (!ld.empty()) fall = ld;
             else if (!underived.empty() && underived[0] == gname) fall = untypedDerive;
-            String v = "gen_h" + String(std::to_string(genericSeq++));
+            String v = "gen_" + cppName(gname) + "_" + String(std::to_string(genericSeq++));
             if (fall.empty())
                 s += "\n    rt::Box " + v + " = " + cond + " ? args_[" + idx + "] : rt::Box::null();";
             else
@@ -3042,13 +3874,82 @@ case NodeTypes::NodeStructDeclaration:
         return s;
     }
 
+    // Последняя непустая строка блока уже является `return ...;` — fallback не нужен.
+    static bool endsWithReturn(const String& s) {
+        if (s.empty()) return false;
+        size_t end = s.size();
+        while (end > 0) {
+            char32_t c = s[end - 1];
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') --end;
+            else break;
+        }
+        if (end == 0) return false;
+        size_t lineStart = end;
+        while (lineStart > 0 && s[lineStart - 1] != '\n') --lineStart;
+        while (lineStart < end && (s[lineStart] == ' ' || s[lineStart] == '\t')) ++lineStart;
+        if (end - lineStart < 7) return false;
+        return s.substr(lineStart, 7) == String("return ");
+    }
+
+    // Единый стиль отступов: 4 пробела на уровень. Скобки внутри строк,
+    // символьных литералов и //-комментариев не влияют на глубину.
+    static String formatCpp(const String& code) {
+        String out;
+        int depth = 0;
+        size_t pos = 0;
+        while (pos < code.size()) {
+            size_t e = code.find('\n', pos);
+            size_t lineEnd = (e == std::u32string::npos) ? code.size() : e;
+            String line = code.substr(pos, lineEnd - pos);
+            size_t f = 0;
+            while (f < line.size() && (line[f] == ' ' || line[f] == '\t' || line[f] == '\r')) ++f;
+            String trimmed = (f == line.size()) ? String() : line.substr(f);
+            int open = 0, close = 0;
+            if (!trimmed.empty()) {
+                bool in_str = false, esc = false;
+                char32_t quote = 0;
+                for (size_t i = 0; i < trimmed.size(); ++i) {
+                    char32_t c = trimmed[i];
+                    if (in_str) {
+                        if (esc) esc = false;
+                        else if (c == '\\') esc = true;
+                        else if (c == quote) in_str = false;
+                        continue;
+                    }
+                    if (c == '/' && i + 1 < trimmed.size() && trimmed[i + 1] == '/') break;
+                    if (c == '"' || c == '\'') { in_str = true; quote = c; continue; }
+                    if (c == '{') ++open;
+                    else if (c == '}') ++close;
+                }
+                int leadClose = 0;
+                for (size_t i = 0; i < trimmed.size(); ++i) {
+                    char32_t lc = trimmed[i];
+                    if (lc == '}') ++leadClose;
+                    else if (lc == ' ' || lc == '\t' || lc == '\r') continue;
+                    else break;
+                }
+                int lead = depth - leadClose;
+                if (lead < 0) lead = 0;
+                if (lead > 0) out += String::RepeatFrom(' ', (size_t)lead * 4);
+                out += trimmed;
+            }
+            out += '\n';
+            depth += open - close;
+            if (depth < 0) depth = 0;
+            if (e == std::u32string::npos) break;
+            pos = e + 1;
+        }
+        return out;
+    }
+
     String emitFn(struct NodeFunctionDeclaration* fn, const String& cpp,
                   const String& ns = String(), const String& owner = String()) {
-        if (dbg) std::cout << "         " << Style("+ ", TerminalStyle::BRIGHT_GREEN) 
+        if (dbg) std::cout << "         " << Style("+ ", TerminalStyle::BRIGHT_GREEN)
         << "[cg::fn] " << cpp << " (owner=" << (owner.empty() ? "top" : owner) << ")" << std::endl;
         String s = "static rt::Box " + cpp + "(rt::Ctx ctx, const std::vector<rt::Box>& args_) {";
         s += fnBody(fn, ns, owner);
-        s += "\n    return rt::Box::null();\n}";
+        if (!endsWithReturn(s)) s += "\n    return rt::Box::null();";
+        s += "\n}";
         return s;
     }
 
@@ -3065,7 +3966,8 @@ case NodeTypes::NodeStructDeclaration:
            + "](rt::Ctx, const std::vector<rt::Box>& args_) -> rt::Box {";
         s += "\n        rt::Ctx ctx(" + cap + ");";
         s += fnBody(fn, curNs);
-        s += "\n        return rt::Box::null();\n    }, " + quote(functionSignature(fn)) + "));";
+        if (!endsWithReturn(s)) s += "\n        return rt::Box::null();";
+        s += "\n    }, " + quote(functionSignature(fn)) + "));";
         return s;
     }
 
@@ -3082,6 +3984,7 @@ case NodeTypes::NodeStructDeclaration:
                 code += "#include \"" + inc + "\"\n";
         collectFunctions();
         collectLambdas();
+        collectGenericFnValues();
         // РіР»РѕР±Р°Р»СЊРЅС‹Р№ РєРѕРЅС‚РµРєСЃС‚ (СЂРѕРґРёС‚РµР»СЊ РІСЃРµС… call-РєРѕРЅС‚РµРєСЃС‚РѕРІ)
         code += "\nnamespace rt { Ctx g_ctx; } // глобальный контекст программы (родитель всех call-контекстов)\n";
         // forward-РѕР±СЉСЏРІР»РµРЅРёСЏ РІСЃРµС… С„СѓРЅРєС†РёР№ (РІР·Р°РёРјРЅР°СЏ СЂРµРєСѓСЂСЃРёСЏ)
@@ -3104,7 +4007,7 @@ for (auto& kv : fnRegistry)
                 code += "\n";
             }
         for (auto& kv : lambdaMap) {
-            code += "// Р»СЏРјР±РґР°\n";
+            code += "// " + (kv.second.label.empty() ? String("лямбда") : kv.second.label) + "\n";
             code += emitFn(kv.second.node, kv.second.cpp);
             code += "\n";
         }
@@ -3166,6 +4069,7 @@ for (auto& kv : fnRegistry)
         }
         code += "    return 0;\n";
         code += "}\n";
+        code = formatCpp(code);
         codeBytes = (long long)code.size();
         saveFile(out_path, code);
         if (dbg) printDebugSummary(out_path);

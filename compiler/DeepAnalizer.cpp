@@ -77,6 +77,7 @@ struct StructFieldDef {
     Node* type_node = nullptr;      // тип поля (nullptr = auto)
     Node* default_node = nullptr;   // дефолт-значение (nullptr = обязательное поле)
     ContextObject::Modifiers mods;
+    String doc_comment;
 };
 
 struct StructSymbol {
@@ -94,6 +95,14 @@ struct StructSymbol {
     Node* decl_node = nullptr;
     // `final struct X {}` — передекларация такой структуры запрещена
     bool final = false;
+
+    // Локальная структура внутри generic-функции получает неявные
+    // type-параметры объемлющего кадра (`fn f(T) { struct X { let v: T; } }`).
+    // Они не пишутся в тексте `X`, но несут конкретную специализацию в типе.
+    bool is_implicit_generic(const GenericParam& gp) const {
+        return std::find(gp.modifiers.begin(), gp.modifiers.end(), String(U"implicit"))
+               != gp.modifiers.end();
+    }
 
     // голый 'T' и 'T: Type' — тип-параметр; 'N: i64' — value-параметр
     bool is_type_generic(const GenericParam& gp) const {
@@ -253,6 +262,34 @@ struct EnumSymbol {
         return String();
     }
 
+    // `:<x, y>` selects an overload by the names of its formal parameters.
+    static bool genericParamNamesMatch(const std::vector<FuncArg>& args,
+                                       const std::vector<String>& wanted) {
+        if (args.size() != wanted.size()) return false;
+        for (size_t i = 0; i < wanted.size(); ++i)
+            if (args[i].name != wanted[i]) return false;
+        return true;
+    }
+
+    static String joinNames(const std::vector<String>& names) {
+        String out;
+        for (size_t i = 0; i < names.size(); ++i) {
+            if (i) out += ", ";
+            out += names[i];
+        }
+        return out;
+    }
+
+    static String describeFunctions(const std::vector<Function>& funcs, const String& name) {
+        std::vector<String> items;
+        for (const auto& f : funcs) {
+            std::vector<String> pn;
+            for (const auto& a : f.arguments) pn.push_back(a.name);
+            items.push_back(name + "(" + joinNames(pn) + ")");
+        }
+        return joinNames(items);
+    }
+
 struct ASTDeepAnalyzer {
     AbstractTreeT ast;
     ErrorContainer& error_container;
@@ -374,6 +411,10 @@ struct ASTDeepAnalyzer {
     // возврат реф-значения (VALUE_RETURNS_REF).
     std::set<String> current_ref_params;
 
+    // Currently executing function: its generic params become implicit params
+    // of local structs declared in the body (generic factory specialization).
+    const Function* current_fn = nullptr;
+
     // РёРЅР»Р°Р№РЅ-С…РёРЅС‚С‹ (РЅР°РїСЂ. РІС‹РІРµРґРµРЅРЅС‹Р№ С‚РёРї РґР»СЏ auto)
     std::vector<InlayHintData> inlay_hints;
     // P8: декл-позиция локальной (line<<32|index) -> полный реифицированный тип.
@@ -445,6 +486,23 @@ struct ASTDeepAnalyzer {
     std::unordered_map<uint64_t, std::pair<ContextObject*, String>> field_slots;
     std::map<std::pair<ContextObject*, String>, uint64_t> field_slot_rev;
     uint64_t field_slot_next = (uint64_t(1) << 60);
+
+    // Слоты элементов `&a[i]` / `&obj.field[i]`: адрес -> владелец контейнера,
+    // имя поля (пустое, если контейнер — сама переменная), вычисленные индексы
+    // и объявленный тип элемента. Индексы сохраняются значениями, чтобы указатель
+    // пережил смерть локальной переменной-индекса.
+    struct ElementSlot {
+        ContextObject* owner = nullptr;
+        String field;
+        std::vector<Value> indices;
+        Type elem_type = Ty::Any;
+        bool has_elem_type = false;
+        bool is_const = false;
+        bool is_final = false;
+        bool is_strict = false;
+    };
+    std::unordered_map<uint64_t, ElementSlot> element_slots;
+    uint64_t element_slot_next = 0x3000000000000000ULL;
 
     // Символ структуры по инстанс-типу (nullptr для не-структур/неизвестных).
     const StructSymbol* structSymForType(const Type& t) const {
@@ -625,6 +683,13 @@ struct ASTDeepAnalyzer {
                 }
             }
         }
+        if (e->type == NodeTypes::NodeBinaryScopeResolution) {
+            // `Test::field`: модификаторы живут в ячейке static-поля типа.
+            if (ContextObject* co = resolveScopeMember(e, context)) {
+                nm->resolved = true;
+                nm->value = modifierFlag(co->modifiers, nm->modifier);
+            }
+        }
     }
 
     static bool typeMayBe(const Type& S, const Type& T) {
@@ -770,6 +835,26 @@ struct ASTDeepAnalyzer {
                 for (auto* t : static_cast<struct NodeTupleType*>(n)->types)
                     validateReturnTypeNames(t, f, ctx);
                 return;
+            case NodeTypes::NodeArrayAccess: {
+                // Bare `Name[...]` in a type position is indexing, not a generic
+                // instantiation. Parameterized types require `Name:[...]` (error[192]).
+                auto* aa = static_cast<struct NodeArrayAccess*>(n);
+                Node* base = aa->base;
+                while (base && base->type == NodeTypes::NodeScope)
+                    base = static_cast<struct NodeScope*>(base)->node;
+                if (base && base->type == NodeTypes::NodeVariable) {
+                    const String& nm = static_cast<struct NodeVariable*>(base)->name;
+                    auto sit = structs.find(nm);
+                    if (nm == String("Array") || nm == String("Tuple")
+                        || (sit != structs.end() && !sit->second.generics.empty())) {
+                        error_container.addError(DEEP_ERRORS::GENERIC_STRUCT_MARKER_REQUIRED(aa->token, nm));
+                        return;
+                    }
+                }
+                validateReturnTypeNames(aa->base, f, ctx);
+                for (auto* ix : aa->indices) validateReturnTypeNames(ix, f, ctx);
+                return;
+            }
             default:
                 return;
         }
@@ -789,6 +874,14 @@ struct ASTDeepAnalyzer {
             ContextObject co(String(b.n), new_type(b.t), Ty::Type_);
             co.is_type_decl = true;
             global_context.add_variable(String(b.n), co);
+        }
+        // Bare `Array[...]` / `Tuple[...]` stay index expressions, but the
+        // names must resolve to types first so NodeArrayAccess can report
+        // error[192] (marker required) instead of "Undefined variable".
+        for (const char* n : {"Array", "Tuple"}) {
+            ContextObject co(String(n), new_type(Type(TypeType::BASE, n)), Ty::Type_);
+            co.is_type_decl = true;
+            global_context.add_variable(String(n), co);
         }
     }
 
@@ -1507,8 +1600,11 @@ struct ASTDeepAnalyzer {
                     fv.T = Type::ArrayType(ft.container_1[0], keep_size);
                 }
                 if (fd.mods.Strict && !ft.is_auto && !ft.is_any && !(ft << fv.T)) {
+                    // Ошибка вины инициализатора: если значение задано в литерале,
+                    // каретка на нём, а не на объявлении поля (где T ещё абстрактен).
+                    const Token& bad_tok = (pit != provided.end()) ? pit->second->token : fd.token;
                     error_container.addError(DEEP_ERRORS::STRICT_TYPE_MISMATCH(
-                        fd.token, ft.toString(), fv.T.toString()));
+                        bad_tok, ft.toString(), fv.T.toString()));
                 }
                 else if (!arrayAnnotationOk(ft, fv.T)) {
                     error_container.addError(DEEP_ERRORS::ASSIGNMENT_TYPE_MISMATCH(
@@ -1559,6 +1655,30 @@ struct ASTDeepAnalyzer {
         return nullptr;
     }
 
+    // Разрешение ref-возвращающего вызова ДО его исполнения: `ref let r = f();`
+    // проверяет адресуемость initializer'а раньше, чем execute() успеет
+    // записать resolved_calls. Для статически известной функции по имени
+    // смотрим декларацию напрямую; резолв по overload-таблице остаётся
+    // основным путём для вызовов, уже разобранных execute().
+    bool callNodeReturnsRef(Node* target, Context& ctx) {
+        if (!target) return false;
+        while (target->type == NodeTypes::NodeScope)
+            target = static_cast<struct NodeScope*>(target)->node;
+        if (target->type != NodeTypes::NodeFunctionCall) return false;
+        auto rit = resolved_calls.find(target);
+        if (rit != resolved_calls.end() && rit->second
+                && rit->second->type == NodeTypes::NodeFunctionDeclaration)
+            return static_cast<struct NodeFunctionDeclaration*>(rit->second)->returns_ref;
+        auto* call = static_cast<struct NodeFunctionCall*>(target);
+        if (!call->callee || call->callee->type != NodeTypes::NodeVariable) return false;
+        const String& name = static_cast<struct NodeVariable*>(call->callee)->name;
+        if (!ctx.has_function_container(name)) return false;
+        const FunctionContainer& fc = ctx.get_function_container(name);
+        for (const Function& f : fc.functions)
+            if (f.returns_ref) return true;
+        return false;
+    }
+
     // Является ли узел «адресатом» (l-value), в который можно писать/читать
     // как в ссылку: переменная, поле структуры, элемент массива, разыменование,
     // scope-резолв. ref-параметры и `ref let`-алиасы требуют именно l-value.
@@ -1584,13 +1704,8 @@ struct ASTDeepAnalyzer {
                 auto* aa = static_cast<struct NodeArrayAccess*>(target);
                 return isAssignablePath(aa->base, ctx);
             }
-            case NodeTypes::NodeFunctionCall: {
-                auto rit = resolved_calls.find(target);
-                if (rit != resolved_calls.end() && rit->second
-                        && rit->second->type == NodeTypes::NodeFunctionDeclaration)
-                    return static_cast<struct NodeFunctionDeclaration*>(rit->second)->returns_ref;
-                return false;
-            }
+            case NodeTypes::NodeFunctionCall:
+                return callNodeReturnsRef(target, ctx);
             case NodeTypes::NodeBinaryScopeResolution:
                 return true;
             default:
@@ -1617,13 +1732,8 @@ struct ASTDeepAnalyzer {
             }
             case NodeTypes::NodeArrayAccess:
                 return isAddressablePath(static_cast<struct NodeArrayAccess*>(target)->base, ctx);
-            case NodeTypes::NodeFunctionCall: {
-                auto rit = resolved_calls.find(target);
-                if (rit != resolved_calls.end() && rit->second
-                        && rit->second->type == NodeTypes::NodeFunctionDeclaration)
-                    return static_cast<struct NodeFunctionDeclaration*>(rit->second)->returns_ref;
-                return false;
-            }
+            case NodeTypes::NodeFunctionCall:
+                return callNodeReturnsRef(target, ctx);
             case NodeTypes::NodeBinaryScopeResolution:
                 return true;
             default:
@@ -1649,6 +1759,52 @@ struct ASTDeepAnalyzer {
             case NodeTypes::NodeArrayAccess:
                 return pathRootIsConst(static_cast<struct NodeArrayAccess*>(target)->base,
                                        ctx, include_final);
+            case NodeTypes::NodeBinaryScopeResolution: {
+                // Quiet const/final probe for static fields / namespace members.
+                // Avoid resolveScopeMember() here because it emits diagnostics.
+                auto* sr = static_cast<struct NodeBinaryScopeResolution*>(target);
+                Node* l = sr->l_node;
+                while (l && l->type == NodeTypes::NodeScope)
+                    l = static_cast<struct NodeScope*>(l)->node;
+                Node* r = sr->r_node;
+                while (r && r->type == NodeTypes::NodeScope)
+                    r = static_cast<struct NodeScope*>(r)->node;
+                if (r && r->type == NodeTypes::NodeVariable) {
+                    String member = static_cast<struct NodeVariable*>(r)->name;
+                    if (l && l->type == NodeTypes::NodeVariable) {
+                        String root = static_cast<struct NodeVariable*>(l)->name;
+                        if (ctx.has_variable(root)) {
+                            ContextObject& obj = ctx.get_variable(root);
+                            if (obj.value.T == Ty::Type_) {
+                                try {
+                                    Type tt = obj.value.get<Type>();
+                                    if (tt.isStruct()) {
+                                        auto sit = structs.find(tt.name);
+                                        if (sit != structs.end()
+                                            && sit->second.decl_context.has_variable_local(member)) {
+                                            const auto& m = sit->second.decl_context
+                                                .get_variable_local(member).modifiers;
+                                            return m.Const || (include_final && m.Final);
+                                        }
+                                    }
+                                } catch (...) {}
+                            }
+                            if (obj.value.T == Ty::Namespace) {
+                                Namespace& ns = obj.value.get_ref<Namespace>();
+                                if (ns.context.has_variable_local(member)) {
+                                    const auto& m = ns.context.get_variable_local(member).modifiers;
+                                    return m.Const || (include_final && m.Final);
+                                }
+                            }
+                        }
+                    } else if (l && l->type == NodeTypes::NodeBinaryScopeResolution) {
+                        // Nested scope roots (rare): fall back to resolver result only
+                        // when it can be resolved from existing objects.
+                        // Best effort: no quiet deep resolver available.
+                    }
+                }
+                return false;
+            }
             default:
                 return false;
         }
@@ -1911,6 +2067,18 @@ struct ASTDeepAnalyzer {
                 if (co->modifiers.Const) {
                     error_container.addError(DEEP_ERRORS::CONST_REASSIGNED(tok, co->identifier));
                     return false;
+                }
+                // ref-алиас: `n::a = v` пишет в живую ячейку цели (аналогично
+                // `ref let` — write-through), а не в копию внутри namespace.
+                if (co->ref_alias_node) {
+                    if (++ref_chain_depth > REF_CHAIN_LIMIT) {
+                        --ref_chain_depth;
+                        refCycleError(tok, co->identifier);
+                        return false;
+                    }
+                    bool ok = writePathValue(co->ref_alias_node, ctx, v, tok);
+                    --ref_chain_depth;
+                    return ok;
                 }
                 if (tryAssignDunder(target, ctx, co->value, v, tok)) return true;
                 {
@@ -2237,6 +2405,231 @@ struct ASTDeepAnalyzer {
         return true;
     }
 
+    // Контейнер, на который ссылается слот элемента (`&a[i]` / `&obj.f[i]`).
+    Value* elementSlotContainer(ElementSlot& slot, const Token& tok) {
+        if (!slot.owner) return nullptr;
+        if (slot.field.empty()) {
+            if (!(slot.owner->value.T.isArray() || slot.owner->value.T.isTuple())) {
+                error_container.addError(DEEP_ERRORS::CANNOT_INDEX(
+                    tok, slot.owner->value.T.toString()));
+                return nullptr;
+            }
+            return &slot.owner->value;
+        }
+        if (!slot.owner->value.T.isStruct()) {
+            error_container.addError(DEEP_ERRORS::MEMBER_OF_NON_STRUCT(
+                tok, slot.owner->value.T.toString(), slot.field));
+            return nullptr;
+        }
+        RuntimeStruct& rs = slot.owner->value.get_ref<RuntimeStruct>();
+        auto& fields = rs.mut();
+        auto it = fields.find(slot.field);
+        if (it == fields.end()) {
+            error_container.addError(DEEP_ERRORS::NO_SUCH_FIELD(
+                tok, slot.owner->value.T.name, slot.field));
+            return nullptr;
+        }
+        if (!(it->second.T.isArray() || it->second.T.isTuple())) {
+            error_container.addError(DEEP_ERRORS::CANNOT_INDEX(tok, it->second.T.toString()));
+            return nullptr;
+        }
+        return &it->second;
+    }
+
+    bool readElementSlot(ElementSlot& slot, const Token& tok, Context& ctx, Value& out) {
+        Value* cp = elementSlotContainer(slot, tok);
+        if (!cp) return false;
+        Value cur = *cp;
+        for (const Value& iv : slot.indices) {
+            if (!(cur.T.isArray() || cur.T.isTuple())) {
+                error_container.addError(DEEP_ERRORS::CANNOT_INDEX(tok, cur.T.toString()));
+                return false;
+            }
+            if (!isIntegerType(iv.T)) {
+                error_container.addError(DEEP_ERRORS::ARRAY_INDEX_NOT_INTEGER(tok, iv.T.toString()));
+                return false;
+            }
+            long long idx = static_cast<long long>(getNumberFromType<>(iv));
+            const RuntimeArray& arr = cur.get<RuntimeArray>();
+            if (idx < 0 || idx >= static_cast<long long>(arr.size())) {
+                error_container.addError(DEEP_ERRORS::ARRAY_INDEX_OUT_OF_RANGE(
+                    tok, idx, static_cast<long long>(arr.size())));
+                return false;
+            }
+            auto ait = arr.refs.find(static_cast<size_t>(idx));
+            if (ait != arr.refs.end()) {
+                Node* an = ait->second.first;
+                Context* actx = ait->second.second ? ait->second.second : &ctx;
+                if (++ref_chain_depth > REF_CHAIN_LIMIT) {
+                    --ref_chain_depth;
+                    refCycleError(tok, "ref-array element");
+                    return false;
+                }
+                cur = execute(an, *actx);
+                --ref_chain_depth;
+            } else {
+                cur = arr.view()[static_cast<size_t>(idx)];
+            }
+        }
+        out = cur;
+        return true;
+    }
+
+    bool writeElementSlot(ElementSlot& slot, const Value& v, const Token& tok, Context& ctx) {
+        // Проверяем границы/живые алиасы и тип до const/final: неверный тип
+        // обязан сообщить именно Type mismatch (семантика `*p = value`).
+        Value probe = new_null();
+        if (!readElementSlot(slot, tok, ctx, probe)) return false;
+        const String slot_name = slot.field.empty() ? String("element") : slot.field;
+        if (slot.has_elem_type && !slot.elem_type.is_any && !slot.elem_type.is_auto
+                && !(slot.elem_type >> v.T)) {
+            error_container.addError(DEEP_ERRORS::ASSIGNMENT_TYPE_MISMATCH(
+                tok, slot_name, slot.elem_type.toString(), v.T.toString()));
+            return false;
+        }
+        if (slot.is_strict && slot.has_elem_type && !slot.elem_type.is_any
+                && !slot.elem_type.is_auto && !(slot.elem_type << v.T)) {
+            error_container.addError(DEEP_ERRORS::STRICT_TYPE_MISMATCH(
+                tok, slot.elem_type.toString(), v.T.toString()));
+            return false;
+        }
+        if (slot.is_final) {
+            error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(tok, slot_name));
+            return false;
+        }
+        if (slot.is_const) {
+            error_container.addError(DEEP_ERRORS::CONST_REASSIGNED(tok, slot_name));
+            return false;
+        }
+        if (const_receiver && slot.owner == const_receiver) {
+            error_container.addError(DEEP_ERRORS::CONST_FN_MUTATION(tok, slot_name));
+            return false;
+        }
+        Value* cp = elementSlotContainer(slot, tok);
+        if (!cp) return false;
+        Value* cur = cp;
+        for (size_t k = 0; k < slot.indices.size(); ++k) {
+            if (!(cur->T.isArray() || cur->T.isTuple())) {
+                error_container.addError(DEEP_ERRORS::CANNOT_INDEX(tok, cur->T.toString()));
+                return false;
+            }
+            const Value& iv = slot.indices[k];
+            if (!isIntegerType(iv.T)) {
+                error_container.addError(DEEP_ERRORS::ARRAY_INDEX_NOT_INTEGER(tok, iv.T.toString()));
+                return false;
+            }
+            long long idx = static_cast<long long>(getNumberFromType<>(iv));
+            RuntimeArray& arr = cur->get_ref<RuntimeArray>();
+            if (idx < 0 || idx >= static_cast<long long>(arr.size())) {
+                error_container.addError(DEEP_ERRORS::ARRAY_INDEX_OUT_OF_RANGE(
+                    tok, idx, static_cast<long long>(arr.size())));
+                return false;
+            }
+            auto ait = arr.refs.find(static_cast<size_t>(idx));
+            if (ait != arr.refs.end()) {
+                Node* an = ait->second.first;
+                Context* actx = ait->second.second ? ait->second.second : &ctx;
+                return writePathValue(an, *actx, v, tok);
+            }
+            if (k + 1 == slot.indices.size()) {
+                arr.mut()[static_cast<size_t>(idx)] = v;
+                return true;
+            }
+            cur = &arr.mut()[static_cast<size_t>(idx)];
+        }
+        return true;
+    }
+
+    Type elementTypeByIndices(Type t, const std::vector<Value>& idxs,
+                              const std::vector<Node*>& idx_nodes, size_t k) {
+        if (!(t.isArray() || t.isTuple())) return Ty::Any;
+        if (k >= idxs.size()) return t;
+        if (t.isArray()) {
+            if (t.container_1.empty()) return Ty::Any;
+            return elementTypeByIndices(t.container_1[0], idxs, idx_nodes, k + 1);
+        }
+        if (t.container_1.empty()) return Ty::Any;
+        if (isNumericLiteralNode(idx_nodes[k])) {
+            long long idx = static_cast<long long>(getNumberFromType<long long>(idxs[k]));
+            if (idx < 0 || idx >= static_cast<long long>(t.container_1.size())) return Ty::Any;
+            return elementTypeByIndices(t.container_1[static_cast<size_t>(idx)],
+                                        idxs, idx_nodes, k + 1);
+        }
+        // Индекс неизвестен статически: адрес кортежа имеет тип «указатель на
+        // объединение элементов» — `*A | *B` в нотации языка.
+        Type u = t.container_1[0];
+        for (size_t i = 1; i < t.container_1.size(); ++i) u = u | t.container_1[i];
+        return u;
+    }
+
+    bool makeElementSlot(struct NodeArrayAccess* aa, Context& ctx, const Token& tok,
+                         ElementSlot& out, Type& pointee) {
+        out = ElementSlot();
+        Node* base = aa->base;
+        while (base && base->type == NodeTypes::NodeScope)
+            base = static_cast<struct NodeScope*>(base)->node;
+        if (!base || aa->indices.empty()) {
+            error_container.addError(DEEP_ERRORS::ADDRESS_OF_INVALID(tok, "array element"));
+            return false;
+        }
+
+        ContextObject* owner = nullptr;
+        String field;
+        if (base->type == NodeTypes::NodeMemberAccess) {
+            auto* ma = static_cast<struct NodeMemberAccess*>(base);
+            field = memberNameNode(ma->r_node);
+            owner = structOwnerFor(ma->l_node, ctx);
+        } else {
+            owner = structOwnerFor(base, ctx);
+        }
+        if (!owner) {
+            Value operand = execute(base, ctx);
+            error_container.addError(DEEP_ERRORS::ADDRESS_OF_INVALID(tok, operand.T.toString()));
+            return false;
+        }
+        if (!field.empty()) {
+            const StructSymbol* osym = structSymForType(owner->value.T);
+            const StructFieldDef* ofd = osym ? osym->field_def(field) : nullptr;
+            if (ofd && ofd->mods.Private && active_struct != osym) {
+                error_container.addError(DEEP_ERRORS::PRIVATE_FIELD(tok, owner->value.T.name, field));
+                return false;
+            }
+            if (ofd && ofd->mods.Const) out.is_const = true;
+            if (ofd && ofd->mods.Final) out.is_final = true;
+            if (ofd && ofd->mods.Strict) out.is_strict = true;
+        }
+        out.owner = owner;
+        out.field = field;
+        out.is_const = out.is_const || pathRootIsConst(aa->base, ctx) || owner->modifiers.Const;
+        out.is_final = out.is_final || owner->modifiers.Final;
+        out.is_strict = out.is_strict || owner->modifiers.Strict;
+
+        for (Node* ix : aa->indices) {
+            Value iv = execute(ix, ctx);
+            if (!isIntegerType(iv.T)) {
+                error_container.addError(DEEP_ERRORS::ARRAY_INDEX_NOT_INTEGER(tok, iv.T.toString()));
+                return false;
+            }
+            out.indices.push_back(iv);
+        }
+        Value probe = new_null();
+        if (!readElementSlot(out, tok, ctx, probe)) return false;
+
+        Value* cp = elementSlotContainer(out, tok);
+        if (!cp) return false;
+        Type declared = cp->T;
+        Type et = elementTypeByIndices(declared, out.indices, aa->indices, 0);
+        if (et.is_auto || et.is_any) et = probe.T;
+        out.elem_type = et;
+        out.has_elem_type = !et.is_any && !et.is_auto;
+        // Для кортежа с динамическим индексом `et` уже объединение элементов.
+        // Тип указателя должен быть `*(A | B)`: operator>> разрешает такой
+        // pointer-to-union в объявленный `*A | *B` (см. TypeSystem.cpp).
+        // Лишний `*et` дал бы `*(*(A | B))` и ложный return mismatch.
+        pointee = et.isUnion() ? et : *et;
+        return true;
+    }
+
     // Печать значения с учётом «живых» ref-элементов внутри контейнеров.
     // Кортеж/массив может хранить алиасы (`{a_ref, b_ref}`) в RuntimeArray::refs;
     // formatValue берёт снимок values, поэтому `echo t` показывал старое значение.
@@ -2426,6 +2819,9 @@ struct ASTDeepAnalyzer {
                     return false;
                 }
                 Pointer p = ptr.get<Pointer>();
+                auto eit = element_slots.find(p.addr);
+                if (eit != element_slots.end())
+                    return writeElementSlot(eit->second, v, tok, ctx);
                 if (p.addr == 0 || !heap.contains(p.addr)) {
                     error_container.addError(DEEP_ERRORS::NULL_DEREFERENCE(dn->token));
                     return false;
@@ -2894,6 +3290,36 @@ struct ASTDeepAnalyzer {
                 sym.name_token = sn->name_token;
                 sym.final = active_mods.Final;
                 sym.generics = sn->generics;
+                // Локальная структура внутри generic-функции: параметры
+                // объемлющего кадра становятся НЕЯВНЫМИ параметрами структуры.
+                // Каждый вызов функции создаёт свой реифицированный тип
+                // `Test[i64]` / `Test[f64]` (в тексте — просто `Test`).
+                if (current_fn && !current_fn->arguments.empty()) {
+                    for (const FuncArg& fa : current_fn->arguments) {
+                        auto vit = context.variables.find(fa.name);
+                        if (vit == context.variables.end()) continue;
+                        const Value& pv = vit->second.value;
+                        // Параметр-тип (`fn get_struct(T)` вызван как
+                        // `get_struct(i64)`) — неявный type-параметр структуры.
+                        // Числовой параметр (`mk(3)`) — неявный value-параметр.
+                        const bool type_val = pv.T == Ty::Type_ && pv.value.has_value();
+                        const bool value_val = isIntegerType(pv.T);
+                        if (!type_val && !value_val) continue;
+                        bool shadowed = false;
+                        for (const GenericParam& egp : sym.generics)
+                            if (egp.name == fa.name) { shadowed = true; break; }
+                        if (shadowed) continue;
+                        GenericParam ig;
+                        ig.name = fa.name;
+                        ig.modifiers.push_back(String(U"implicit"));
+                        if (type_val)
+                            ig.type = new struct NodeVariable(String(U"Type"));
+                        else
+                            ig.type = new struct NodeVariable(String(U"i64"));
+                        ig.default_value = new struct NodeVariable(fa.name);
+                        sym.generics.push_back(std::move(ig));
+                    }
+                }
                 sym.decl_token = sn->name_token;
                 sym.decl_context = (context.type == ContextType::FunctionT) ? context : target;
                 // Снимок-копия официрования сделан ДО регистрации имени самой
@@ -2961,6 +3387,7 @@ struct ASTDeepAnalyzer {
                         fd.type_node = vd->type_node;
                         fd.default_node = vd->value_node;
                         fd.mods = mods;
+                        fd.doc_comment = vd->doc_comment;
                         sym.fields.push_back(std::move(fd));
                         return;
                     }
@@ -3047,6 +3474,8 @@ struct ASTDeepAnalyzer {
                         func.generic_constraints.push_back(
                             cn ? declTypeNode(cn, func, bind, eval, sym_fctx) : Ty::Type_);
                     }
+                    if (func.return_type)
+                        validateReturnTypeNames(func.return_type, func, sym_fctx);
 
                     auto mit = sym.methods.find(fnd->name);
                     if (mit == sym.methods.end())
@@ -3064,7 +3493,38 @@ struct ASTDeepAnalyzer {
                 // Имя структуры регистрируем в текущем контексте на каждом проходе:
                 // `ret Test;` внутри функции требует переменную в свежем call_ctx.
                 {
-                    ContextObject co0(sn->name, new_type(Type::StructType(sn->name)), Ty::Type_);
+                    Type st = Type::StructType(sn->name);
+                    if (current_fn && !current_fn->arguments.empty()) {
+                        // Реифицируем параметры-типы объемлющего вызова:
+                        // `ret Test;` вернёт `Test[f64]` (скрыто в тексте),
+                        // а литерал `test_f{...}` достанёт T=f64 из типа.
+                        std::vector<Type> targs;
+                        std::vector<long long> vargs;
+                        uint32_t mask = 0;
+                        for (const FuncArg& fa : current_fn->arguments) {
+                            bool implicit_binding = false;
+                            for (const GenericParam& gp : structs.at(sn->name).generics)
+                                if (gp.name == fa.name && structs.at(sn->name).is_implicit_generic(gp)) {
+                                    implicit_binding = true; break;
+                                }
+                            if (!implicit_binding) continue;
+                            auto vit = context.variables.find(fa.name);
+                            if (vit == context.variables.end()) continue;
+                            const Value& bv = vit->second.value;
+                            size_t idx = targs.size() + vargs.size();
+                            if (bv.T == Ty::Type_ && bv.value.has_value()) {
+                                targs.push_back(bv.get<Type>());
+                                mask |= (1u << static_cast<unsigned>(idx));
+                            } else if (isIntegerType(bv.T)) {
+                                vargs.push_back(static_cast<long long>(getNumberFromType<>(bv)));
+                            }
+                        }
+                        if (!targs.empty() || !vargs.empty()) {
+                            st = Type::StructType(sn->name, targs, vargs, mask);
+                            st.hide_struct_args = true;
+                        }
+                    }
+                    ContextObject co0(sn->name, new_type(st), Ty::Type_);
                     co0.is_type_decl = true;
                     co0.modifiers.Final = active_mods.Final;
                     target.add_variable(sn->name, co0);
@@ -3204,6 +3664,7 @@ ContextObject::Modifiers saved_mods = active_mods;
                 // РїСЂРёРјРµРЅСЏРµРј РјРѕРґРёС„РёРєР°С‚РѕСЂС‹, РЅР°РєРѕРїР»РµРЅРЅС‹Рµ РїРѕ С†РµРїРѕС‡РєРµ/Р±Р»РѕРєСѓ
                 context_object.modifiers = active_mods;
                 context_object.modifiers.order = modifier_order;
+                context_object.doc_comment = var_decl->doc_comment;
                 if (is_ref)
                     context_object.ref_alias_node = ref_target_node;
 
@@ -3352,22 +3813,40 @@ ContextObject::Modifiers saved_mods = active_mods;
                 // Reified-С‚РёРїС‹ РїР°СЂР°РјРµС‚СЂРѕРІ Рё РІРѕР·РІСЂР°С‚Р° РґР»СЏ typeof(РёРјСЏ):
                 // РіРµРЅРµСЂРёРє-РёРјСЏ -> Type(BASE, РёРјСЏ), РєРѕРЅРєСЂРµС‚РЅС‹Р№ С‚РёРї -> reified, auto/any -> Ty::Any.
                 {
+                    // Symbolic context: generic names (A/B/T) must resolve inside
+                    // signature type nodes just as they do in struct methods.
+                    Context sym_fctx(ContextType::FunctionT);
+                    sym_fctx.parent = &func.context;
+                    for (size_t gi = 0; gi < func.generics.size(); ++gi) {
+                        bool tp = true;
+                        Node* cn = func.generics[gi].type;
+                        if (cn) {
+                            Type ct = evalTypeExpr(cn, func.context);
+                            tp = !(ct == Ty::i64 || ct == Ty::f64 || ct == Ty::Bool || ct == Ty::Str);
+                        }
+                        ContextObject gco(func.generics[gi].name,
+                                          new_type(Type(TypeType::BASE, func.generics[gi].name)),
+                                          tp ? Ty::Type_ : Ty::Any);
+                        gco.is_type_decl = tp;
+                        sym_fctx.add_variable(func.generics[gi].name, gco);
+                    }
+
                     GenericBindings bind;
                     NodeEvaluator eval = [this](Node* n, Context& c) { return execute(n, c); };
                     for (size_t pi = 0; pi < func.arguments.size(); ++pi) {
-                        func.reified_params.push_back(declTypeNode(func.arguments[pi].type, func, bind, eval, func.context));
-                        validateReturnTypeNames(func.arguments[pi].type, func, func.context);
+                        func.reified_params.push_back(declTypeNode(func.arguments[pi].type, func, bind, eval, sym_fctx));
+                        validateReturnTypeNames(func.arguments[pi].type, func, sym_fctx);
                     }
                     if (func.return_type)
-                        func.reified_ret = declTypeNode(func.return_type, func, bind, eval, func.context);
+                        func.reified_ret = declTypeNode(func.return_type, func, bind, eval, sym_fctx);
                     if (func.return_type)
-                        validateReturnTypeNames(func.return_type, func, func.context);
+                        validateReturnTypeNames(func.return_type, func, sym_fctx);
                     // ограничения generic-параметров (`A: Type` -> Type_, `N: i64` -> i64;
                     // без ограничения — тип-параметр) для слотов typeof(имя)
                     for (size_t gi = 0; gi < func.generics.size(); ++gi) {
                         Node* cn = func.generics[gi].type;
                         func.generic_constraints.push_back(
-                            cn ? declTypeNode(cn, func, bind, eval, func.context) : Ty::Type_);
+                            cn ? declTypeNode(cn, func, bind, eval, sym_fctx) : Ty::Type_);
                     }
                 }
 
@@ -3462,6 +3941,144 @@ ContextObject::Modifiers saved_mods = active_mods;
                 }
             }
 
+            case NodeTypes::NodeGenericFnValue: {
+                // `id:[i64]` in value position: a callable container with the
+                // generic argument fixed, or `Vec:[i64]` — a reified struct type.
+                // Without this case the node fell through to `default` and
+                // produced Null, cascading into bogus return/overload errors.
+                auto* gv = static_cast<struct NodeGenericFnValue*>(node);
+                Node* base = gv->callee;
+                while (base && base->type == NodeTypes::NodeScope)
+                    base = static_cast<struct NodeScope*>(base)->node;
+                if (!base || base->type != NodeTypes::NodeVariable) {
+                    error_container.addError(DEEP_ERRORS::FUNCTION_NOT_FOUND(
+                        gv->token, gv->token.value));
+                    return new_null();
+                }
+                const String& name = static_cast<struct NodeVariable*>(base)->name;
+                // A generic struct wins over a function of the same name.
+                auto sit = structs.find(name);
+                if (sit != structs.end() && !sit->second.generics.empty()) {
+                    std::vector<Value> bindings;
+                    Type inst = Ty::Any;
+                    if (!buildStructInstance(sit->second, gv->generics, gv->token,
+                                             context, bindings, inst))
+                        return new_null();
+                    return new_type(inst);
+                }
+                if (!context.has_variable(name)) {
+                    error_container.addError(DEEP_ERRORS::UNDEFINED_VARIABLE(
+                        static_cast<struct NodeVariable*>(base)->token, name));
+                    return new_null();
+                }
+                ContextObject& co = context.get_variable(name);
+                bool callable = co.value.T.isCallable()
+                    || (co.value.T.isUnion() && [&co]() {
+                        for (const auto& m : co.value.T.container_1)
+                            if (m.isCallable()) return true;
+                        return false;
+                    }());
+                if (!callable || !co.value.value.has_value()) {
+                    error_container.addError(DEEP_ERRORS::FUNCTION_NOT_FOUND(gv->token, name));
+                    return new_null();
+                }
+                FunctionContainer src = co.value.get<FunctionContainer>();
+
+                std::vector<Value> gargs;
+                gargs.reserve(gv->generics.size());
+                for (auto* g : gv->generics) gargs.push_back(execute(g, context));
+
+                auto joinNames = [](const std::vector<String>& names) {
+                    String s;
+                    for (size_t i = 0; i < names.size(); ++i) {
+                        if (i) s += ", ";
+                        s += names[i];
+                    }
+                    return s;
+                };
+                auto paramNamesMatch = [](const Function& f, const std::vector<String>& wanted) {
+                    if (f.arguments.size() != wanted.size()) return false;
+                    for (size_t i = 0; i < wanted.size(); ++i)
+                        if (f.arguments[i].name != wanted[i]) return false;
+                    return true;
+                };
+                auto describeFunctions = [&](const std::vector<Function>& fs) {
+                    std::vector<String> items;
+                    for (const auto& f : fs) {
+                        std::vector<String> pn;
+                        for (const auto& a : f.arguments) pn.push_back(a.name);
+                        items.push_back(name + "(" + joinNames(pn) + ")");
+                    }
+                    return joinNames(items);
+                };
+
+                Function* chosen = nullptr;
+                if (!gv->param_names.empty()) {
+                    Token tok = gv->names_open.type != TypeOfToken::DUMMY
+                        ? gv->names_open : gv->token;
+                    for (auto& f : src.functions)
+                        if (f.generics.size() == gargs.size() && paramNamesMatch(f, gv->param_names)) {
+                            chosen = &f;
+                            break;
+                        }
+                    if (!chosen) {
+                        error_container.addError(DEEP_ERRORS::GENERIC_OVERLOAD_NOT_FOUND(
+                            tok, name, joinNames(gv->param_names),
+                            describeFunctions(src.functions)));
+                        return new_null();
+                    }
+                } else {
+                    for (auto& f : src.functions) {
+                        if (f.generics.size() != gargs.size()) continue;
+                        if (chosen) {
+                            error_container.addError(DEEP_ERRORS::AMBIGUOUS_GENERIC_OVERLOAD(
+                                gv->token, name, describeFunctions(src.functions)));
+                            return new_null();
+                        }
+                        chosen = &f;
+                    }
+                    if (!chosen && !src.functions.empty()) chosen = &src.functions.front();
+                }
+                if (!chosen) {
+                    error_container.addError(DEEP_ERRORS::FUNCTION_NOT_FOUND(gv->token, name));
+                    return new_null();
+                }
+                if (chosen->generics.empty()) {
+                    error_container.addError(DEEP_ERRORS::NOT_GENERIC_FUNCTION(gv->token, name));
+                    return new_null();
+                }
+
+                Function spec = *chosen;
+                Context bindCtx(ContextType::FunctionT);
+                bindCtx.parent = &context;
+                for (size_t gi = 0; gi < gargs.size() && gi < spec.generics.size(); ++gi) {
+                    Value bound = gargs[gi];
+                    if (bound.T == Ty::Type_) {
+                        ContextObject bco(spec.generics[gi].name, bound, Ty::Type_);
+                        bco.is_type_decl = true;
+                        bindCtx.add_variable(spec.generics[gi].name, bco);
+                    } else {
+                        bindCtx.add_variable(spec.generics[gi].name,
+                                             ContextObject(spec.generics[gi].name, bound));
+                    }
+                    spec.generics[gi].default_value = gv->generics[gi];
+                }
+                auto reified = [&](Node* tn) -> Type {
+                    if (!tn) return Ty::Any;
+                    Value v = execute(tn, bindCtx);
+                    return v.T == Ty::Type_ ? v.get<Type>() : Ty::Any;
+                };
+                spec.reified_params.clear();
+                for (const auto& pa : spec.arguments)
+                    spec.reified_params.push_back(reified(pa.type));
+                spec.reified_ret = reified(spec.return_type);
+                spec.locked_types = true;
+
+                FunctionContainer out(String(name + String("[spec]")));
+                out.add_function(spec);
+                return Value(out.callableType(), std::move(out));
+            }
+
             case NodeTypes::NodeVariable: {
                 auto var_node = static_cast<struct NodeVariable*>(node);
                 if (!context.has_variable(var_node->name)) {
@@ -3514,10 +4131,34 @@ ContextObject::Modifiers saved_mods = active_mods;
             }
 
             case NodeTypes::NodeTupleType: {
+                auto* tt = static_cast<struct NodeTupleType*>(node);
                 std::vector<Type> ts;
-                for (auto* t : static_cast<struct NodeTupleType*>(node)->types)
+                ts.reserve(tt->types.size());
+                for (auto* t : tt->types)
                     ts.push_back(evalTypeExpr(t, context));
-                return new_type(Type::TupleType(std::move(ts)));
+                Type tuple_t = Type::TupleType(std::move(ts));
+                if (!tt->has_body) return new_type(tuple_t);
+
+                std::vector<Value> items;
+                items.reserve(tt->items.size());
+                for (Node* item : tt->items) items.push_back(execute(item, context));
+
+                if (static_cast<int>(items.size()) != static_cast<int>(tuple_t.container_1.size())) {
+                    // size mismatch: keep simple diagnostic via existing array-size style? fallback to element mismatch path
+                    // emit a type mismatch-like error by reporting expected tuple arity through return/type mismatch style
+                }
+                for (size_t i = 0; i < items.size() && i < tuple_t.container_1.size(); ++i) {
+                    const Type& expected = tuple_t.container_1[i];
+                    if (expected.is_auto || expected.is_any) continue;
+                    if (isNumericLiteralNode(tt->items[i]) && isNumberType(expected))
+                        items[i] = adaptNumericLiteral(items[i], expected);
+                    if (!(expected >> items[i].T)) {
+                        // reuse strict/assignment-style mismatch for element
+                        error_container.addError(DEEP_ERRORS::STRICT_TYPE_MISMATCH(
+                            tt->open_token, expected.toString(), items[i].T.toString()));
+                    }
+                }
+                return Value(tuple_t, RuntimeArray(items));
             }
 
             case NodeTypes::NodeArrayType: {
@@ -3608,20 +4249,24 @@ ContextObject::Modifiers saved_mods = active_mods;
             case NodeTypes::NodeArrayAccess: {
                 auto* acc_node = static_cast<struct NodeArrayAccess*>(node);
                 Value cur = execute(acc_node->base, context);
-                // `Vec[i64, 8]` — generic-инстанс структуры как тип
-                if (cur.T == Ty::Type_ && cur.get<Type>().isStruct()) {
-                    String sname = cur.get<Type>().name;
+                // Bare `Name[...]` is indexing, never a generic instantiation.
+                // Parameterized types require the `Name:[...]` marker (error[192]).
+                if (cur.T == Ty::Type_) {
+                    const String& sname = cur.get<Type>().name;
                     auto sit = structs.find(sname);
-                    if (sit == structs.end()) {
-                        error_container.addError(DEEP_ERRORS::STRUCT_NOT_FOUND(acc_node->token, sname));
+                    bool generic_type = sname == String("Array") || sname == String("Tuple")
+                        || (sit != structs.end() && !sit->second.generics.empty());
+                    if (generic_type) {
+                        error_container.addError(DEEP_ERRORS::GENERIC_STRUCT_MARKER_REQUIRED(
+                            acc_node->token, sname));
                         return new_null();
                     }
-                    std::vector<Value> bindings;
-                    Type inst = Ty::Any;
-                    if (!buildStructInstance(sit->second, acc_node->indices, acc_node->token,
-                                             context, bindings, inst))
+                    if (sit != structs.end()) {
+                        error_container.addError(DEEP_ERRORS::STRUCT_GENERIC_ARG_COUNT(
+                            acc_node->token, sname,
+                            static_cast<long long>(acc_node->indices.size()), 0));
                         return new_null();
-                    return new_type(inst);
+                    }
                 }
                 if (acc_node->indices.empty()) return cur;
                 for (size_t ii = 0; ii < acc_node->indices.size(); ++ii) {
@@ -3722,13 +4367,28 @@ Value b = execute(ma_n->l_node, context);
                         b = heap.get(p.addr)->value;
                     }
                 }
-                if (b.T.isStruct()) {
+                // A `ref self: A | B` parameter deliberately keeps its declared
+                // union type, but the payload is one concrete struct. Locate the
+                // union member that declares the field so `self.field` keeps
+                // working for aliases such as `Integer | Float`.
+                Type payload_type = b.T;
+                if (b.T.isUnion() && b.value.type() == typeid(RuntimeStruct)) {
+                    for (const Type& alt : b.T.container_1) {
+                        if (!alt.isStruct()) continue;
+                        auto ait = structs.find(alt.name);
+                        if (ait != structs.end() && ait->second.has_field(field)) {
+                            payload_type = alt;
+                            break;
+                        }
+                    }
+                }
+                if (payload_type.isStruct() && b.value.type() == typeid(RuntimeStruct)) {
                     const RuntimeStruct& rs = b.get<RuntimeStruct>();
-                    const StructSymbol* sym = structSymForType(b.T);
+                    const StructSymbol* sym = structSymForType(payload_type);
                     const StructFieldDef* fd = sym ? sym->field_def(field) : nullptr;
                     if (fd && fd->mods.Private && active_struct != sym) {
                         error_container.addError(DEEP_ERRORS::PRIVATE_FIELD(
-                            ma_n->member_token, b.T.name, field));
+                            ma_n->member_token, payload_type.name, field));
                         return new_null();
                     }
                     auto it = rs.view().find(field);
@@ -3739,7 +4399,7 @@ Value b = execute(ma_n->l_node, context);
                         return it->second;
                     }
                     error_container.addError(DEEP_ERRORS::NO_SUCH_FIELD(
-                        ma_n->member_token, b.T.name, field));
+                        ma_n->member_token, payload_type.name, field));
                     return new_null();
                 }
                 error_container.addError(DEEP_ERRORS::MEMBER_OF_NON_STRUCT(
@@ -3759,6 +4419,16 @@ Value b = execute(ma_n->l_node, context);
                 if (sit == structs.end()) {
                     error_container.addError(DEEP_ERRORS::STRUCT_NOT_FOUND(
                         sl_n->open_token, base.name));
+                    return new_null();
+                }
+                // `Box[i64]{…}` is indexing, not a generic literal: instances
+                // must be written `Box:[i64]{…}` (error[192]).
+                if (!sl_n->colon_marked && !sl_n->generics.empty()
+                    && !sit->second.generics.empty()) {
+                    error_container.addError(DEEP_ERRORS::GENERIC_STRUCT_MARKER_REQUIRED(
+                        sl_n->marker_token.value.empty() ? sl_n->open_token
+                                                         : sl_n->marker_token,
+                        base.name));
                     return new_null();
                 }
                 // Транспилятор берёт имя структуры из type_expr только когда
@@ -3870,14 +4540,6 @@ case NodeTypes::NodeUnaryPlus: {
             case NodeTypes::NodeUnaryNegation: {
                 auto unary_node = static_cast<struct NodeUnaryNegation*>(node);
                 Value value = execute(unary_node->node, context);
-                Value dnd = new_null();
-                if (tryDunder("__bool__", value, {}, context, unary_node->token, unary_node->token, dnd)) {
-                    if (dnd.T != Ty::Bool) {
-                        error_container.addError(DEEP_ERRORS::UNARY_NEGETATION_NOT_INVALID_TYPE(unary_node->token, value.T.toString()));
-                        return new_null();
-                    }
-                    return new_bool(!dnd.get<bool>());
-                }
                 if (value.T.isArray()) {
                     // !{ ... } вЂ” РјР°СЃСЃРёРІ В«РїСЂРµРІСЂР°С‰Р°РµС‚СЃСЏВ» РІ РєРѕСЂС‚РµР¶: С‚РёРї РїРѕ РєР°Р¶РґРѕРјСѓ СЌР»РµРјРµРЅС‚Сѓ
                     const RuntimeArray& arr = value.get<RuntimeArray>();
@@ -3886,16 +4548,13 @@ case NodeTypes::NodeUnaryPlus: {
                     for (const auto& it : arr.view()) ts.push_back(it.T);
                     return Value(Type::TupleType(std::move(ts)), RuntimeArray(arr));
                 }
-                if (value.T == Ty::Bool) {
-                    return new_bool(!value.get<bool>());
-                } else if (isNumberType(value.T)) {
-                    return new_bool(getNumberFromType<>(value) == 0.0);
-                } else if (value.T == Ty::Type_ && unary_node->token.value == "?") {
+                if (value.T == Ty::Type_ && unary_node->token.value == "?")
                     return new_type(value.get<Type>() | Ty::Null);
-                } else {
-                    error_container.addError(DEEP_ERRORS::UNARY_NEGETATION_NOT_INVALID_TYPE(unary_node->token, value.T.toString()));
-                    return new_null();
-                }
+                bool b = false;
+                if (truthyOf(value, unary_node->token, context, b))
+                    return new_bool(!b);
+                error_container.addError(DEEP_ERRORS::UNARY_NEGETATION_NOT_INVALID_TYPE(unary_node->token, value.T.toString()));
+                return new_null();
             }
 
             case NodeTypes::NodeUnaryBitwiseNot: {
@@ -3926,6 +4585,13 @@ case NodeTypes::NodeUnaryPlus: {
                             return new_null();
                         }
                         return fit->second;
+                    }
+                    auto eit = element_slots.find(p.addr);
+                    if (eit != element_slots.end()) {
+                        Value elt = new_null();
+                        if (!readElementSlot(eit->second, unary_node->token, context, elt))
+                            return new_null();
+                        return elt;
                     }
                     if (p.addr == 0 || !heap.contains(p.addr)) {
                         error_container.addError(DEEP_ERRORS::NULL_DEREFERENCE(unary_node->token));
@@ -4145,35 +4811,37 @@ case NodeTypes::NodeUnaryPlus: {
             case NodeTypes::NodeBinaryLogicalAnd: {
                 auto binary_node = static_cast<struct NodeBinaryLogicalAnd*>(node);
                 Value left = execute(binary_node->l_node, context);
-                if (left.T != Ty::Bool) {
+                bool lb = false;
+                if (!truthyOf(left, binary_node->start, context, lb)) {
                     error_container.addError(DEEP_ERRORS::BINARY_COMPARE_INVALID_TYPE(binary_node->start, binary_node->end, left.T.toString(), left.T.toString(), "&&"));
                     return new_bool(false);
                 }
-                // короткое замыкание: левый false => правый не вычисляется
-                if (!left.get<bool>()) return new_bool(false);
+                if (!lb) return new_bool(false); // short-circuit
                 Value right = execute(binary_node->r_node, context);
-                if (right.T != Ty::Bool) {
+                bool rb = false;
+                if (!truthyOf(right, binary_node->start, context, rb)) {
                     error_container.addError(DEEP_ERRORS::BINARY_COMPARE_INVALID_TYPE(binary_node->start, binary_node->end, left.T.toString(), right.T.toString(), "&&"));
                     return new_bool(false);
                 }
-                return new_bool(right.get<bool>());
+                return new_bool(rb);
             }
 
             case NodeTypes::NodeBinaryLogicalOr: {
                 auto binary_node = static_cast<struct NodeBinaryLogicalOr*>(node);
                 Value left = execute(binary_node->l_node, context);
-                if (left.T != Ty::Bool) {
+                bool lb = false;
+                if (!truthyOf(left, binary_node->start, context, lb)) {
                     error_container.addError(DEEP_ERRORS::BINARY_COMPARE_INVALID_TYPE(binary_node->start, binary_node->end, left.T.toString(), left.T.toString(), "||"));
                     return new_bool(false);
                 }
-                // короткое замыкание: левый true => правый не вычисляется
-                if (left.get<bool>()) return new_bool(true);
+                if (lb) return new_bool(true); // short-circuit
                 Value right = execute(binary_node->r_node, context);
-                if (right.T != Ty::Bool) {
+                bool rb = false;
+                if (!truthyOf(right, binary_node->start, context, rb)) {
                     error_container.addError(DEEP_ERRORS::BINARY_COMPARE_INVALID_TYPE(binary_node->start, binary_node->end, left.T.toString(), right.T.toString(), "||"));
                     return new_bool(false);
                 }
-                return new_bool(right.get<bool>());
+                return new_bool(rb);
             }
 
             // a ?? b  ->  b, если a == null, иначе a. Тип результата — тип a без Null,
@@ -4334,6 +5002,19 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                 auto* sr_node = static_cast<struct NodeBinaryScopeResolution*>(node);
                 ContextObject* member = resolveScopeMember(sr_node, context);
                 if (!member) return new_null();
+                // ref-алиас (ref-параметр/ref-let, захваченный namespace-литералом):
+                // читаем ЖИВУЮ цель в текущем контексте — так `n::a` после return
+                // отражает запись в исходную переменную вызывающего.
+                if (member->ref_alias_node) {
+                    if (++ref_chain_depth > REF_CHAIN_LIMIT) {
+                        --ref_chain_depth;
+                        refCycleError(sr_node->member_token, member->identifier);
+                        return new_null();
+                    }
+                    Value r = execute(member->ref_alias_node, context);
+                    --ref_chain_depth;
+                    return r;
+                }
                 return member->value;
             }
 
@@ -4776,6 +5457,12 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                         fit->second = r;
                         return r;
                     }
+                    auto eit = element_slots.find(p.addr);
+                    if (eit != element_slots.end()) {
+                        if (!writeElementSlot(eit->second, r, deref_node->token, context))
+                            return r;
+                        return r;
+                    }
                     if (p.addr == 0 || !heap.contains(p.addr)) {
                         error_container.addError(DEEP_ERRORS::NULL_DEREFERENCE(deref_node->token));
                         return r;
@@ -4811,6 +5498,13 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                     if (!member) return r;
                     if (member->modifiers.Final) {
                         error_container.addError(DEEP_ERRORS::FINAL_REASSIGNED(sr->member_token, member->identifier));
+                        return r;
+                    }
+                    // ref-алиас, захваченный namespace-литералом: `n::a = v` —
+                    // write-through в живую ячейку цели (как у `ref let`).
+                    if (member->ref_alias_node) {
+                        if (!dry_exec)
+                            writePathValue(member->ref_alias_node, context, r, sr->member_token);
                         return r;
                     }
                     if (tryAssignDunder(binary_node->l_node, context, member->value, r, sr->member_token))
@@ -5038,6 +5732,22 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                         if (tgt) return new_pointer(tgt->value.T, tgt->addr);
                     }
                     return new_pointer(var.value.T, var.addr);
+                } else if (unary_node->node && unary_node->node->type == NodeTypes::NodeArrayAccess) {
+                    // `&a[i]` / `&obj.field[i]`: живой слот элемента. Индексы
+                    // фиксируются значениями, чтобы указатель не зависел от
+                    // времени жизни локальной переменной-индекса.
+                    auto* acc_n = static_cast<struct NodeArrayAccess*>(unary_node->node);
+                    ElementSlot slot;
+                    Type pointee = Ty::Any;
+                    if (!makeElementSlot(acc_n, context, unary_node->token, slot, pointee))
+                        return new_null();
+                    uint64_t slot_addr = ++element_slot_next;
+                    element_slots[slot_addr] = slot;
+                    if (current_fn_scope != 0 && slot.owner) {
+                        auto lo_it = local_owner.find(slot.owner->addr);
+                        if (lo_it != local_owner.end()) local_owner[slot_addr] = lo_it->second;
+                    }
+                    return new_pointer(pointee, slot_addr);
                 } else if (unary_node->node && unary_node->node->type == NodeTypes::NodeMemberAccess) {
                     // `&obj.field` — указатель на живой слот поля структуры.
                     // Владелец и имя поля регистрируются в field_slots; указатель
@@ -5140,6 +5850,36 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                 }
                 Namespace ns;
                 ns.context.parent = &context;
+                // Анонимный namespace наследует parent-цепочку обычных переменных,
+                // НО ref-переменные и ref-параметры обязаны войти в него ЖИВЫМИ
+                // алиасами: `ret namespace {}` из `fn f(ref a)` должно сохранить
+                // связь с ячейкой вызывающего, чтобы `n::a = 100` после return
+                // изменило исходную `a`. Копируем такие имена в локальный контекст
+                // namespace с alias-узлом на исходную ячейку.
+                for (Context* c = &context; c; c = c->parent) {
+                    for (const auto& kv : c->variables) {
+                        const ContextObject& src = kv.second;
+                        // ref-параметры не выставляют modifiers.Ref — они учтены
+                        // в current_ref_params на время исполнения тела функции.
+                        bool is_ref_param = current_ref_params.count(kv.first) != 0;
+                        if (!src.ref_alias_node && !src.modifiers.Ref && !is_ref_param) continue;
+                        if (ns.context.has_variable_local(kv.first)) continue;
+                        ContextObject co(kv.first, src.value, src.wait_type);
+                        co.modifiers = src.modifiers;
+                        co.value = src.value;
+                        if (src.ref_alias_node) {
+                            co.ref_alias_node = src.ref_alias_node;
+                            co.ref_alias_ctx = src.ref_alias_ctx ? src.ref_alias_ctx : c;
+                        } else {
+                            // ref-параметр: alias на его имя в том контексте, где
+                            // параметр живёт (call_ctx уже закреплён в ctx_pool).
+                            auto* vn = new struct NodeVariable(kv.first);
+                            co.ref_alias_node = vn;
+                            co.ref_alias_ctx = c;
+                        }
+                        ns.context.add_variable(kv.first, co);
+                    }
+                }
                 ContextObject::Modifiers saved_mods = active_mods;
                 bool saved_global = active_global;
                 active_mods = {};
@@ -5640,6 +6380,15 @@ Node* real_branch = taken ? if_node->then_body : if_node->else_body;
                         return dd;
                 }
 
+                // Unified bool context: bool | number != 0 | struct __bool__().
+                if (target == Ty::Bool) {
+                    bool b = false;
+                    if (truthyOf(lv, c->token, context, b))
+                        return new_bool(b);
+                    error_container.addError(DEEP_ERRORS::INVALID_CAST(c->token, src.toString(), target.toString()));
+                    return new_null();
+                }
+
                 auto toStr = [](const Type& t) -> String { return t.toString(); };
 
                 // bool -> numeric (i8..i64, f32..f64)
@@ -5949,6 +6698,7 @@ Node* real_branch = taken ? if_node->then_body : if_node->else_body;
         // новый top-level прогон (вне вложенных вызовов) — бюджет вызовов свежий
         if (call_depth == 0) { call_budget = CALL_BUDGET_LIMIT; call_budget_exhausted = false; }
         FunctionContainer* fc = nullptr;
+        FunctionContainer nameFiltered{String()}; // overloads selected by `:<names>`
         String callee_name;
         ContextObject* callee_obj = nullptr;
         Value cv = new_null();
@@ -5962,6 +6712,7 @@ Node* real_branch = taken ? if_node->then_body : if_node->else_body;
         Node* recv_member_node = nullptr;   // path `a.b.c.method()` для write-back по пути
         Node* recv_arg_node = nullptr;      // левая часть '.' — узел-ресивер (для ref self)
         Value recv_value = new_null();
+        Type recv_inst_type = Ty::Any;        // reified struct instance for static calls
         Value func_field_value = new_null();   // P1-9: вызываемое значение Func-поля (держим Lifetime до конца вызова)
         bool func_field_call = false;          // P1-9: s.op(args) — поле, а не метод (нет self/write-back)
         bool call_self_temp = false;   // __call__-ресивер — rvalue (цепочка f()(…)): self без write-back
@@ -6026,8 +6777,10 @@ Node* real_branch = taken ? if_node->then_body : if_node->else_body;
             {
                 // статические методы структур: метод принадлежит структуре
                 Value root = execute(sr->l_node, context);
-                if (root.T == Ty::Type_ && root.get<Type>().isStruct())
+                if (root.T == Ty::Type_ && root.get<Type>().isStruct()) {
                     csym = structSymForType(root.get<Type>());
+                    recv_inst_type = root.get<Type>();
+                }
             }
             // Вызов метода структуры через '::' без ресивера: инстанс-методы —
             // это ошибка (self нужен объект), а не «нет перегрузки». Если у имени
@@ -6124,6 +6877,7 @@ recv_value = execute(ma->l_node, context);
                 struct_method_call = true;
                 call_static = true;
                 csym = &sit->second;
+                recv_inst_type = recv_value.T;
                 if (!fc->functions.empty() && !fc->functions[0].arguments.empty())
                     recv_self_name = fc->functions[0].arguments[0].name;
                 recv_owner = structOwnerFor(ma->l_node, context);
@@ -6152,6 +6906,7 @@ recv_value = execute(ma->l_node, context);
                         call_static = true;
                         csym = &call_sit->second;
                         recv_value = selfv;
+                        recv_inst_type = recv_value.T;
                         if (!fc->functions.empty() && !fc->functions[0].arguments.empty())
                             recv_self_name = fc->functions[0].arguments[0].name;
                         recv_arg_node = call->callee;
@@ -6178,6 +6933,7 @@ recv_value = execute(ma->l_node, context);
                                 fc = &tmit->second;
                                 call_static = true;
                                 csym = &tsit->second;
+                                recv_inst_type = tv.get<Type>();
                                 callee_name = String(U"__call__");
                             }
                         }
@@ -6189,6 +6945,25 @@ recv_value = execute(ma->l_node, context);
                 error_container.addError(DEEP_ERRORS::CALL_WITHOUT_FUNCTION(call->open_token, found));
                 return new_null();
             }
+        }
+
+        // Direct call `f:<x, y>(args)`: narrow the overload set by formal names.
+        if (!call->param_names.empty()) {
+            bool found = false;
+            for (auto& f : fc->functions)
+                if (genericParamNamesMatch(f.arguments, call->param_names)) {
+                    nameFiltered.add_function(f);
+                    found = true;
+                }
+            if (!found) {
+                Token tok = call->names_open.type != TypeOfToken::DUMMY
+                    ? call->names_open : call->open_token;
+                error_container.addError(DEEP_ERRORS::GENERIC_OVERLOAD_NOT_FOUND(
+                    tok, callee_name.empty() ? String("callee") : callee_name,
+                    joinNames(call->param_names), describeFunctions(fc->functions, callee_name)));
+                return new_null();
+            }
+            fc = &nameFiltered;
         }
 
         // Именованные аргументы поддерживаются только для статически известного
@@ -6232,10 +7007,11 @@ recv_value = execute(ma->l_node, context);
         // Р”РµРЎС„РѕР»С‚С‹ generic-РїР°СЂР°РјРµС‚СЂРѕРІ РјРµС‚РѕРґР° РјРѕРіСѓС‚ СЃСЃС‹Р»Р°С‚СЊСЃСЏ РЅР° generic-РёРјРµРЅР° СЃС‚СЂСѓРєС‚СѓСЂС‹
         // (fn push[PT = T](self, x: PT)): РІС‹С‡РёСЃР»СЏРµРј РёС… РІ РєРѕРЅС‚РµРєСЃС‚Рµ СЃ РїСЂРёРІСЏР·РєРѕР№
         // generic-РёРјС‘РЅ РёРЅСЃС‚Р°РЅСЃР° (T -> i64, Size -> -1) Рё РїРµСЂРµРґР°С‘Рј РєР°Рє Р·РЅР°С‡РµРЅРёСЏ.
-        if (struct_method_call && csym && !fc->functions.empty()) {
+        Type method_inst_type = struct_method_call ? recv_value.T : recv_inst_type;
+        if (csym && method_inst_type.isStruct() && !fc->functions.empty()) {
             Context struct_bindings_ctx(ContextType::FunctionT);
             struct_bindings_ctx.parent = &context;
-            addStaticAliases(csym, recv_value.T, struct_bindings_ctx);
+            addStaticAliases(csym, method_inst_type, struct_bindings_ctx);
             const Function& f0 = fc->functions[0];
             for (size_t gi = call->generics.size(); gi < f0.generics.size(); ++gi) {
                 Node* dnode = f0.generics[gi].default_value;
@@ -6255,27 +7031,18 @@ recv_value = execute(ma->l_node, context);
         // overload — структура называется generic-структурой, а узлы её параметров
         // используют имена её generic-параметров, которых нет в caller).
         Context* resolve_caller = &context;
-        if (struct_method_call && csym) {
-            Context bctx(ContextType::FunctionT);
+        Context bctx(ContextType::FunctionT);
+        if (csym && method_inst_type.isStruct()) {
             bctx.parent = &context;
-            addStaticAliases(csym, recv_value.T, bctx);
+            addStaticAliases(csym, method_inst_type, bctx);
             resolve_caller = &bctx;
+        }
         if (!resolve_function_call(error_container, *fc, callStart, call->close_token,
-                                       args, arg_meta, generic_args, *resolve_caller, ev, rc,
-                                       /*compute_return=*/csym == nullptr)) {
-                if (fc->functions.empty())
-                    error_container.addError(DEEP_ERRORS::FUNCTION_NOT_FOUND(call->open_token, fc->name));
-                return new_null();
-            }
-        } else {
-            std::cerr << "\n";
-            if (!resolve_function_call(error_container, *fc, callStart, call->close_token,
-                                       args, arg_meta, generic_args, *resolve_caller, ev, rc,
-                                       /*compute_return=*/csym == nullptr)) {
-                if (fc->functions.empty())
-                    error_container.addError(DEEP_ERRORS::FUNCTION_NOT_FOUND(call->open_token, fc->name));
-                return new_null();
-            }
+                                   args, arg_meta, generic_args, *resolve_caller, ev, rc,
+                                   /*compute_return=*/csym == nullptr)) {
+            if (fc->functions.empty())
+                error_container.addError(DEEP_ERRORS::FUNCTION_NOT_FOUND(call->open_token, fc->name));
+            return new_null();
         }
         Function& fn = *rc.function;
         // Решение резолва — на будущее для кодогена: он эмитит вызов именно этой
@@ -6306,10 +7073,12 @@ recv_value = execute(ma->l_node, context);
                     ret_ctx.add_variable(gname, co);
                 }
             }
-            if (struct_method_call && recv_value.T.isStruct())
-                addStaticAliases(csym, recv_value.T, ret_ctx);
+            if (method_inst_type.isStruct())
+                addStaticAliases(csym, method_inst_type, ret_ctx);
             Value rv = ev(fn.return_type, ret_ctx);
-            rc.return_type = (rv.T == Ty::Type_) ? rv.get<Type>() : Ty::Any;
+            Type rvt = (rv.T == Ty::Type_) ? rv.get<Type>() : Ty::Any;
+            rc.return_type = rvt;
+            if (fn.reified_ret == Ty::Any) fn.reified_ret = rvt;
         }
 
         // состояние структуры/const-метода для тела вызова (save/restore)
@@ -6354,6 +7123,8 @@ recv_value = execute(ma->l_node, context);
         ControlFlow saved_flow = control_flow;
         Value saved_ret = return_value;
         int saved_loop = loop_depth;
+        const Function* saved_current_fn = current_fn;
+        current_fn = &fn;
         int saved_budget = iter_budget;
         bool saved_budget_exhausted = budget_exhausted;
         Type saved_ret_type = current_ret_type;
@@ -6405,11 +7176,12 @@ recv_value = execute(ma->l_node, context);
         // Террические имена структуры тоже должны резолвиться в теле метода
         // (Pair[SecondT, FirstT], ret self.second_): привязываем их к типам
         // конкретного инстанса получателя (FirstT -> str, SecondT -> i64).
-        if (struct_method_call && csym) {
+        if (csym && method_inst_type.isStruct()) {
             std::vector<Value> sbi;
-            if (bindingsForType(*csym, recv_value.T, sbi))
+            if (bindingsForType(*csym, method_inst_type, sbi))
                 for (size_t gi = 0; gi < csym->generics.size() && gi < sbi.size(); ++gi) {
                     const GenericParam& sgp = csym->generics[gi];
+                    if (call_ctx.has_variable_local(sgp.name)) continue;
                     ContextObject co(sgp.name, sbi[gi], Ty::Null);
                     co.is_type_decl = csym->is_type_generic(sgp);
                     call_ctx.add_variable(sgp.name, co);
@@ -6432,13 +7204,6 @@ recv_value = execute(ma->l_node, context);
             }
             Type wt = (pi < rc.param_types.size()) ? rc.param_types[pi] : Ty::Any;
             ContextObject po(pa.name, pv, wt);
-            // Параметр с объявленным union-типом (например SecondT = str | char) должен
-            // внутри тела вести себя как union, а не сужаться до фактического типа
-            // аргумента (char). Иначе дженерики ниже по цепочке (Pair::create, add)
-            // утрачивают объявленное сужение и порождают ложные strict-mismatch'и в
-            // dry-прогоне мёртвых веток (`self._container[i].second = value`).
-            if (!wt.is_auto && !wt.is_any && wt.isUnion() && (wt << pv.T) && !isNumberType(pv.T))
-                po.value.T = wt;
             for (size_t mi = 0; mi < pa.modifiers.size(); ++mi) {
                 if (pa.modifiers[mi] == "const")    po.modifiers.Const   = true;
                 if (pa.modifiers[mi] == "strict")   po.modifiers.Strict  = true;
@@ -6499,6 +7264,9 @@ recv_value = execute(ma->l_node, context);
                                 if (fd.name == field) { merge_arg_mods(fd.mods); break; }
                             }
                         }
+                    } else if (a && a->type == NodeTypes::NodeBinaryScopeResolution) {
+                        if (ContextObject* member = resolveScopeMember(a, context))
+                            merge_arg_mods(member->modifiers);
                     }
                 }
             }
@@ -6571,7 +7339,8 @@ recv_value = execute(ma->l_node, context);
                     uv = static_cast<struct NodeScope*>(uv)->node;
                 bool supported = uv && (uv->type == NodeTypes::NodeVariable
                                         || uv->type == NodeTypes::NodeMemberAccess
-                                        || uv->type == NodeTypes::NodeArrayAccess);
+                                        || uv->type == NodeTypes::NodeArrayAccess
+                                        || uv->type == NodeTypes::NodeBinaryScopeResolution);
                 if (!supported) {
                     error_container.addError(DEEP_ERRORS::REF_ARG_NOT_VARIABLE(
                         call->name_token, fn.name, pa.name));
@@ -6673,6 +7442,7 @@ recv_value = execute(ma->l_node, context);
         // продолжает всплывать до верхнего уровня (по нему останавливается весь прогон)
         if (!fn_exiting) control_flow = saved_flow;
         return_value = saved_ret;
+        current_fn = saved_current_fn;
         loop_depth = saved_loop;
         iter_budget = saved_budget;
         budget_exhausted = saved_budget_exhausted;

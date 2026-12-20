@@ -1,0 +1,4 @@
+// @name: bare Func does not accept a non-callable value
+// @run: both
+// @error: expected 'Func', found 'i64'
+strict let f: Func = 10;

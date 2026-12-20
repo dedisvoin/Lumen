@@ -1,0 +1,9 @@
+// @name: outer variable reassigned in block
+// @run: both
+// @out_lines:
+// | 2
+let x = 1;
+{
+    x = 2;
+}
+echo x;

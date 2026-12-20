@@ -1,0 +1,11 @@
+// @name: mutating method with ref self
+// @run: both
+// @out_lines:
+// | 10
+struct Box {
+    let v: i64 = 0;
+    fn set(ref self, x: i64) : { self.v = x; }
+}
+let b = Box{};
+b.set(10);
+echo b.v;

@@ -1,0 +1,8 @@
+// @name: nested struct field access
+// @run: both
+// @out_lines:
+// | 5
+struct Inner { let v: i64 = 0; }
+struct Outer { let i: Inner = Inner{}; }
+let o = Outer{i: Inner{v: 5}};
+echo o.i.v;

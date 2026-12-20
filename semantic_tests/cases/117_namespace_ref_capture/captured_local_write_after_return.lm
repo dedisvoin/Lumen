@@ -1,0 +1,11 @@
+// @name: captured local written through namespace value after return
+// @run: both
+// @out_lines:
+// | 100
+fn f() -> Namespace : {
+    let x = 5;
+    ret namespace {};
+}
+let n = f();
+n::x = 100;
+echo n::x;

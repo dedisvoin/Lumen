@@ -1,0 +1,11 @@
+// @name: D05 known divergence: typeis(v: any) stays any after reassignment
+// @run: both
+// @out_lines:
+// | s
+// | str
+// | any
+let v: any = 1;
+v = "s";
+echo v;
+echo typeof(v);
+echo typeis(v);

@@ -1,0 +1,41 @@
+// @name: 02 operator overloads: arithmetic and comparisons
+// @run: both
+// @out_lines:
+// | 3
+// | 4
+// | -1
+// | 0
+// | true
+// | false
+// | true
+
+struct Vec2 {
+    let x: i64 = 0;
+    let y: i64 = 0;
+
+    fn __add__(self, other: Vec2) -> Vec2 : {
+        ret Vec2{x: self.x + other.x, y: self.y + other.y};
+    }
+
+    fn __sub__(self, other: Vec2) -> Vec2 : {
+        ret Vec2{x: self.x - other.x, y: self.y - other.y};
+    }
+
+    fn __eq__(self, other: Vec2) -> bool : {
+        ret self.x == other.x && self.y == other.y;
+    }
+    
+    fn __ne__(self, other: Vec2) -> bool : ret !self.__eq__(other);
+}
+
+let a = Vec2{x: 1, y: 2};
+let b = Vec2{x: 2, y: 2};
+let c = a + b;
+let d = a - b;
+echo c.x;
+echo c.y;
+echo d.x;
+echo d.y;
+echo a + b == Vec2{x: 3, y: 4};
+echo a == b;
+echo a != b;

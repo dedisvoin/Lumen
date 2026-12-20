@@ -1,0 +1,8 @@
+// @name: :[ specialization marker produces a callable value
+// @run: both
+// @no_error
+// @out_lines:
+// | 30
+fn id[T](x: T) -> T : ret x;
+let f = id:[i64];
+echo f(30);

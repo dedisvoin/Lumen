@@ -1,0 +1,11 @@
+// @name: D04 known divergence: typeis(variable) stays declared union after assignment
+// @run: both
+// @out_lines:
+// | 2.500000
+// | f64
+// | i64 | f64
+let a: i64|f64 = 5;
+a = 2.5;
+echo a;
+echo typeof(a);
+echo typeis(a);

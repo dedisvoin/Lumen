@@ -1,0 +1,9 @@
+// @name: numeric cast
+// @run: both
+// @out_lines:
+// | 3
+// | 3
+let x: f64 = 3.9;
+echo (x as i64);
+let y: i64 = 3;
+echo (y as f64);

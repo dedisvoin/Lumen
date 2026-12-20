@@ -1,0 +1,15 @@
+// @name: D08 known divergence: enum value/type names in typeof and typeis
+// @run: both
+// @out_lines:
+// | 1
+// | E
+// | E
+// | E
+// | E
+enum E { A, B }
+let e = E::B;
+echo e;
+echo typeof(e);
+echo typeis(e);
+echo typeof(E);
+echo typeis(E);

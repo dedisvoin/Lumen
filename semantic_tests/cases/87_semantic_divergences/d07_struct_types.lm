@@ -1,0 +1,13 @@
+// @name: D07 known divergence: typeof(instance) is struct name; typeis(struct name) is StructType
+// @run: both
+// @out_lines:
+// | S
+// | StructType
+// | StructType
+// | StructType
+struct S { let x: i64 = 1; }
+let s = S{};
+echo typeof(s);
+echo typeis(s);
+echo typeof(S);
+echo typeis(S);

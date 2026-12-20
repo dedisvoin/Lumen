@@ -1,0 +1,9 @@
+// @name: pointer literal resolves a live new cell
+// @run: both
+// @out_lines:
+// | 42
+// | 42
+let n = new 42;
+let p = ptr(1, i64);
+echo *p;
+echo *n;

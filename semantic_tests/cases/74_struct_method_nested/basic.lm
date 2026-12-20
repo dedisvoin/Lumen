@@ -1,0 +1,7 @@
+// @name: struct method returns computed
+// @run: both
+// @out_lines:
+// | 6
+struct R { let w: i64 = 0; let h: i64 = 0; fn area(self) -> i64 : ret self.w * self.h; }
+let r = R{w:2,h:3};
+echo r.area();

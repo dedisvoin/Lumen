@@ -1,0 +1,8 @@
+// @name: bool parameter
+// @run: both
+// @out_lines:
+// | T
+// | F
+fn p(b: bool) : { if (b) { echo "T"; } else { echo "F"; } }
+p(true);
+p(false);

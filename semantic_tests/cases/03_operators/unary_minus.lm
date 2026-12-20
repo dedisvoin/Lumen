@@ -1,0 +1,8 @@
+// @name: unary minus
+// @run: both
+// @out_lines:
+// | -5
+// | 5
+let x = 5;
+echo -x;
+echo -(-x);

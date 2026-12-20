@@ -1,0 +1,17 @@
+// @name: pointer to var has stable identity and writeback
+// @run: both
+// @out_lines:
+// | true
+// | true
+// | 5
+// | 9
+
+let x: i64 = 5;
+let a = &x;
+let b = &x;
+echo a == b;
+let c = a;
+echo a == c;
+echo *a;
+*a = 9;
+echo x;

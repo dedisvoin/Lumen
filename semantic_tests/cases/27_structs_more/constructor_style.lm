@@ -1,0 +1,9 @@
+// @name: struct literal and default fields
+// @run: both
+// @out_lines:
+// | 0
+// | 5
+struct P { let x: i64 = 0; let y: i64 = 5; }
+let p = P{};
+echo p.x;
+echo p.y;

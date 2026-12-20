@@ -1,0 +1,14 @@
+// @name: bare Func accepts functions with different signatures
+// @run: both
+// @out_lines:
+// | 30
+// | 0
+fn call(f: Func) -> auto : {
+    ret f(10, 20);
+}
+
+fn sum(a, b) : ret a + b;
+fn div(a, b) : ret a / b;
+
+eval echo call(sum);
+eval echo call(div);

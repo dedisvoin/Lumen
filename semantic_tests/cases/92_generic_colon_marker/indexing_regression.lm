@@ -1,0 +1,7 @@
+// @name: ordinary indexing is not affected by the :[ marker
+// @run: both
+// @no_error
+// @out_lines:
+// | 2
+let a = {1, 2};
+echo a[1];

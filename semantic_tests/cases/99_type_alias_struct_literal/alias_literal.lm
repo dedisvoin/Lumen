@@ -1,0 +1,17 @@
+// @name: generic struct type alias works as a struct literal constructor
+// @run: both
+// @out_lines:
+// | Vector[i64, 3]
+// | Vector[i64, 3]
+// | 4
+
+struct[T, SIZE: i64 = -1] Vector {
+    strict let _array: Array:[T, SIZE];
+}
+
+let VectorI = Vector:[i64, 3];
+let v1 = VectorI{_array:{1, 2, 4}};
+
+echo VectorI;
+echo typeof(v1);
+echo v1._array[2];

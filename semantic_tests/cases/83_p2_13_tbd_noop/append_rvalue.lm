@@ -1,0 +1,4 @@
+// @name: P2-13 append to rvalue must be diagnosed in both engines
+// @run: both
+// @error: Target of 'append' must be a mutable lvalue, found 'expr'
+append {1, 2}, 3;

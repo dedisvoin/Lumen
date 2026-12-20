@@ -1,0 +1,14 @@
+// @name: generic fn accepts nullable generic param
+// @run: both
+// @out_lines:
+// | 7
+// | 0
+
+fn unwrap_or[T](x: ?T, fallback: T) -> T : {
+    if (x == null) ret fallback;
+    ret x;
+}
+
+eval echo unwrap_or:[i64](7, 0);
+let n: ?i64 = null;
+eval echo unwrap_or:[i64](n, 0);

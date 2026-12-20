@@ -1,0 +1,7 @@
+// @name: boolean precedence
+// @run: both
+// @out_lines:
+// | true
+// | false
+echo true || false && false;
+echo (true || false) && false;

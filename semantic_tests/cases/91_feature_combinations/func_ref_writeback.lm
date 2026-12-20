@@ -1,0 +1,10 @@
+// @name: function value with ref parameter mutates caller through bare Func
+// @run: both
+// @no_error
+// @out_lines:
+// | 13
+fn addTo(ref x: i64, v: i64) : { x += v; }
+fn apply(f: Func, ref v: i64) : { f(v, 3); }
+let a = 10;
+apply(addTo, a);
+echo a;

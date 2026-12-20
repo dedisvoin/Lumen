@@ -1,0 +1,17 @@
+// @name: chained generic struct aliases
+// @run: both
+// @out_lines:
+// | 3
+// | 4
+
+struct[T] Vec {
+    strict let x: T;
+    strict let y: T;
+    static fn __call__(x: T, y: T) -> Vec:[T] : { ret Vec:[T]{x, y}; }
+}
+
+let A = Vec:[i64];
+let B = A;
+let v = B(3, 4);
+echo v.x;
+echo v.y;

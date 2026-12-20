@@ -1,0 +1,35 @@
+// @name: 05 Func/callable struct, closure, ref param, pointer/new
+// @run: both
+// @out_lines:
+// | 30
+// | 12
+// | 6
+// | 9
+// | 99
+
+struct Adder {
+    fn __call__(self, a: i64, b: i64) -> i64 : ret a + b;
+}
+
+fn apply2(f: Func, a: i64, b: i64) -> i64 : ret f(a, b);
+fn apply1(f: Func, a: i64) -> i64 : ret f(a);
+
+fn makeAdder(base: i64) -> Func[](i64) -> i64 : {
+    fn inner(x: i64) -> i64 : { ret base + x; }
+    ret inner;
+}
+
+fn setThrough(ref p: *i64, v: i64) : {
+    *p = v;
+}
+
+echo apply2(Adder{}, 10, 20);
+echo apply1(makeAdder(2), 10);
+
+let add5 = makeAdder(5);
+echo add5(1);
+
+let n = new 9;
+echo *n;
+setThrough(n, 99);
+echo *n;

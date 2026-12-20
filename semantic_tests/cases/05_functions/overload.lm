@@ -1,0 +1,9 @@
+// @name: function overload
+// @run: both
+// @out_lines:
+// | 3
+// | 3.500000
+fn add(a: i64, b: i64) -> i64 : ret a + b;
+fn add(a: f64, b: f64) -> f64 : ret a + b;
+echo add(1, 2);
+echo add(1.5, 2.0);

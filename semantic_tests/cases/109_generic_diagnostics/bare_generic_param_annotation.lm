@@ -1,0 +1,6 @@
+// @name: bare generic in param annotation is rejected
+// @run: -r
+// @error: 192
+
+struct[T] Box { strict let v: T; }
+fn bad(x: Box[i64]) -> i64 : { ret x.v; }

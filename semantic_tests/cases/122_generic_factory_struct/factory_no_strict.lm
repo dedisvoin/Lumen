@@ -1,0 +1,19 @@
+// @name: generic factory struct without strict still specializes
+// @run: both
+// @out_lines:
+// | 5
+// | i64
+// | 2
+// | f64
+fn get_struct(T) -> StructType : {
+    struct Test { let val: T; }
+    ret Test;
+}
+let test_i = get_struct(i64);
+let test_f = get_struct(f64);
+let obj1 = test_i{val: 5};
+let obj2 = test_f{val: 2};
+echo obj1.val;
+echo typeis(obj1.val);
+echo obj2.val;
+echo typeis(obj2.val);

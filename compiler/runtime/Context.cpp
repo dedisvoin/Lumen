@@ -52,6 +52,8 @@ struct ContextObject {
     // Параметр объявлен как `any`, но `typeis` должен показывать тип аргумента.
     Type ref_declared_type = Ty::Null;
     bool has_ref_declared_type = false;
+    // ??????????????? ??????????? (/*? ... ?*/ ??? //? ...).
+    String doc_comment;
 
     ContextObject(CtxObjectIdentifier identifier, Value value) :
         identifier(identifier), value(value), modifiers{0, 0, 0, 0, 0, 0} {}

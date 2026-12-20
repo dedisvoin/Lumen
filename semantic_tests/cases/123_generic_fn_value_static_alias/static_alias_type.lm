@@ -1,0 +1,14 @@
+// @name: generic struct value in a static type alias resolves to a reified type
+// @run: -r
+// @no_error
+// @out_lines:
+// | N[i64]
+// | Type
+
+struct[T] N {
+    static let X: Type = N:[i64];
+    strict let v: T;
+}
+
+echo N::X;
+echo typeis(N::X);

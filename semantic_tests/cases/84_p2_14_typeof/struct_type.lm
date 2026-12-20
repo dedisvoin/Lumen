@@ -1,0 +1,6 @@
+// @name: P2-14 typeof(struct name) stays StructType
+// @run: both
+// @out_lines:
+// | StructType
+struct S { let x: i64 = 1; }
+echo typeof(S);

@@ -1,0 +1,17 @@
+// @name: modifiers of block-declared fields are preserved
+// @run: both
+// @out_lines:
+// | true
+// | true
+// | true
+// | false
+struct S {
+    strict { let x: i64 = 1; }
+    const { let y: i64 = 2; }
+    final { let z: i64 = 3; }
+}
+let s = S{};
+echo mod(s.x, strict);
+echo mod(s.y, const);
+echo mod(s.z, final);
+echo mod(s.x, const);

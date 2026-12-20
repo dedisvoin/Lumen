@@ -1,0 +1,8 @@
+// @name: ref parameter mutates caller
+// @run: both
+// @out_lines:
+// | 10
+fn inc(ref x: i64) : { x += 1; }
+let a = 9;
+inc(a);
+echo a;

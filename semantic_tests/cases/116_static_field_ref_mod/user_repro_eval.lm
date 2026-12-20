@@ -1,0 +1,13 @@
+// @name: user repro — is_const(Test::in_a) via eval
+// @run: both
+// @out_lines:
+// | true
+fn is_const(ref r_value) -> bool : {
+    ret mod(r_value, const);
+}
+
+struct Test {
+    const static let in_a = 10;
+}
+
+eval echo is_const(Test::in_a);

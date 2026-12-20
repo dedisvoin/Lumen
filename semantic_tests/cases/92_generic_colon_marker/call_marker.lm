@@ -1,0 +1,7 @@
+// @name: explicit :[ generic specialization marker before a call
+// @run: both
+// @no_error
+// @out_lines:
+// | 30
+fn id[T](x: T) -> T : ret x;
+echo id:[i64](30);

@@ -1,0 +1,7 @@
+// @name: i64 ops
+// @run: both
+// @out_lines:
+// | 1
+// | 0
+echo 10 % 3;
+echo 10 % 2;

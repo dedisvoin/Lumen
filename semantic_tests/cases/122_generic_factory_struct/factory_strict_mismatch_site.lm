@@ -1,0 +1,15 @@
+// @name: generic factory struct strict mismatch points to literal site
+// @run: both
+// @error: Type mismatch in 'strict' declaration
+// @error: :14:
+// @not_contains: strict let val
+// @not_contains: runtime error:
+// @not_contains: Finished
+fn get_struct(T) -> StructType : {
+    struct Test { strict let val: T; }
+    ret Test;
+}
+let test_i = get_struct(i64);
+let test_f = get_struct(f64);
+let obj = test_f{val: 3};
+echo obj.val;

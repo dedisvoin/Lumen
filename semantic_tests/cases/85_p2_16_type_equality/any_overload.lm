@@ -1,0 +1,9 @@
+// @name: P2-16 overload resolution prefers concrete type over any
+// @run: both
+// @out_lines:
+// | i64
+// | any
+fn f(x: any) -> str : ret "any";
+fn f(x: i64) -> str : ret "i64";
+echo f(1);
+echo f("s");

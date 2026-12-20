@@ -1,0 +1,17 @@
+// @name: struct generic return type visible in scoped static call
+// @run: both
+// @out_lines:
+// | 3
+// | 4
+
+struct[T] Vec {
+    strict let x: T;
+    strict let y: T;
+    static fn make(x: T, y: T) -> Vec:[T] : {
+        ret Vec:[T]{x, y};
+    }
+}
+
+let v = Vec:[i64]::make(3, 4);
+echo v.x;
+echo v.y;

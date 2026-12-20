@@ -18,15 +18,21 @@ struct NodeStructLiteral final: Node {
     std::vector<StructFieldInit> inits;
     Token open_token;
     Token close_token;
+    // `Name:[T]{…}` vs bare `Name[T]{…}`: последнее — индексация, а не тип.
+    bool colon_marked = false;
+    Token marker_token;
     String struct_name;
     NodeStructLiteral(Node* type_expr,
                       std::vector<Node*> generics,
                       std::vector<StructFieldInit> inits,
-                      Token open_token = Token(), Token close_token = Token()) :
+                      Token open_token = Token(), Token close_token = Token(),
+                      bool colon_marked = false, Token marker_token = Token()) :
         Node(NodeTypes::NodeStructLiteral, EX),
         type_expr(type_expr),
         generics(std::move(generics)),
         inits(std::move(inits)),
         open_token(open_token),
-        close_token(close_token) {}
+        close_token(close_token),
+        colon_marked(colon_marked),
+        marker_token(marker_token) {}
 };

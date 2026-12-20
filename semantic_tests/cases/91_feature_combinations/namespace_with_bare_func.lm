@@ -1,0 +1,11 @@
+// @name: namespace literal stores a bare Func and is invoked via ::
+// @run: both
+// @no_error
+// @out_lines:
+// | Namespace
+// | 30
+fn pack(f: Func) -> Namespace : { ret namespace { let op = f; }; }
+fn sum(a, b) : ret a + b;
+let p = pack(sum);
+eval echo typeof(p);
+echo p::op(10, 20);

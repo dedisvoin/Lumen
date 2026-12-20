@@ -1,0 +1,41 @@
+fn malloc[T](size: i64, value: T) -> *auto : {
+    let start = new <strict(?T)> value;
+    for (let i = 0; i < size - 1; i++;) 
+        let p = new <strict(?T)> value;
+    ret start;
+}
+
+struct[T] Vector {
+    strict let _ptr: *?T;
+    strict let _size: i64;
+    
+    static fn __call__[P, size](value: P) -> Vector:[P]: {
+        ret Vector:[P]{_ptr: malloc:[P](size, value), _size: size};
+    }
+    
+    fn print(ref self: Vector:[T]) :{
+        for (let i = 0; i < self._size; i++;) {
+            out *(self._ptr + i), " ";
+        }
+    }
+    
+    fn __set_index__(ref self: Vector:[T], index: i64, value: T) -> Null: {
+        *(self._ptr + index) = value; 
+    }
+
+    fn __get_index__(ref self: Vector:[T], index: i64) -> T: {
+        ret *(self._ptr + index);
+    }
+}
+
+let v = Vector:[i64, 10](0);
+eval echo v[0];
+
+
+
+
+
+
+
+
+

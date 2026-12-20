@@ -1,0 +1,7 @@
+// @name: array of structs
+// @run: both
+// @out_lines:
+// | 2
+struct P { let x: i64 = 0; }
+let a: Array:[P] = {P{x:1}, P{x:2}};
+echo a[1].x;

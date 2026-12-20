@@ -1,0 +1,7 @@
+// @name: generic struct
+// @run: both
+// @out_lines:
+// | 7
+struct[T] Box { let v: T; }
+let b = Box:[i64]{v: 7};
+echo b.v;

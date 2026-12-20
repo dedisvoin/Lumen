@@ -1,0 +1,8 @@
+// @name: P1-8 static method reassigned with incompatible sig
+// @run: both
+// @out_lines:
+// | 30
+struct X { static fn op() -> i64 : ret 999; }
+fn sum(a: i64, b: i64) -> i64 : ret a + b;
+X::op = sum;
+echo X::op(10, 20);

@@ -1,0 +1,11 @@
+// @name: while break
+// @run: both
+// @out_lines:
+// | 0
+// | 1
+let i = 0;
+while (true) {
+    echo i;
+    if (i == 1) { break; }
+    i += 1;
+}

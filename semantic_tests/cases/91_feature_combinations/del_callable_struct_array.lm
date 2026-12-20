@@ -1,0 +1,15 @@
+// @name: callable struct with array field mutated by del, invoked as Func
+// @run: both
+// @no_error
+// @out_lines:
+// | 3
+// | 2
+struct Bag {
+    let a: Array:[i64] = {1, 2, 3};
+    fn __call__(self) -> i64 : ret sizeof(self.a);
+}
+fn call(f: Func) -> auto : { ret f(); }
+let b = Bag{};
+echo call(b);
+del b.a, 0;
+echo call(b);

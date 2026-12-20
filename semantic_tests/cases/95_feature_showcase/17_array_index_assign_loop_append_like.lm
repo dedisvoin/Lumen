@@ -1,0 +1,17 @@
+// @name: 17 array index assign, loops, append operator
+// @run: both
+// @out_lines:
+// | 1
+// | 9
+// | 3
+// | 3
+// | 4
+
+let a: Array:[i64] = {1, 2, 3};
+a[1] = 9;
+for (let i: i64 = 0; i < sizeof(a); i = i + 1;) {
+    echo a[i];
+}
+eval echo sizeof(a);
+append a, 4;
+eval echo a[3];

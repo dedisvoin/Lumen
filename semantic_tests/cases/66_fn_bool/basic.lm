@@ -1,0 +1,8 @@
+// @name: function returning bool
+// @run: both
+// @out_lines:
+// | true
+// | false
+fn is_pos(x: i64) -> bool : ret x > 0;
+echo is_pos(1);
+echo is_pos(-1);

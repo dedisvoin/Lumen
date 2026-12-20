@@ -1,0 +1,8 @@
+// @name: pointer deref assign
+// @run: both
+// @out_lines:
+// | 7
+let a: i64 = 5;
+let p: *i64 = &a;
+*p = 7;
+echo a;

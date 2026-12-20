@@ -1,0 +1,9 @@
+// @name: ref struct param field write
+// @run: both
+// @out_lines:
+// | 5
+struct P { let x: i64 = 0; }
+fn set(ref p: P) : { p.x = 5; }
+let p = P{};
+set(p);
+echo p.x;

@@ -1,0 +1,10 @@
+// @name: && || short-circuit with truthiness
+// @run: both
+// @out_lines:
+// | false
+// | true
+// | done
+fn boom() -> bool : { echo "boom"; ret true; }
+echo (false && boom());
+echo (true || boom());
+echo "done";

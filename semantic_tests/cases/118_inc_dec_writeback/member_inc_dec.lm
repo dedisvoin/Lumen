@@ -1,0 +1,76 @@
+// @name: ++/-- on struct fields and nested fields writes back
+// @run: both
+// @out_lines:
+// | 1
+// | 2
+// | 3
+// | 1
+// | 2
+// | 2
+// | 3
+// | 4
+// | 4
+// | 3
+// | 2
+// | 1
+// | 2
+// | 2
+// | 3
+struct Counter {
+    let i: i64 = 0;
+
+    fn inc_post(ref self: Counter) : {
+        self.i++;
+    }
+
+    fn inc_pre(ref self: Counter) : {
+        ++self.i;
+    }
+
+    fn inc_assign(ref self: Counter) : {
+        self.i = self.i + 1;
+    }
+}
+
+struct Inner {
+    let n: i64 = 0;
+}
+
+struct Outer {
+    let inner: Inner = Inner{};
+}
+
+let c = Counter{};
+c.inc_post();
+echo c.i;
+c.inc_pre();
+echo c.i;
+c.inc_assign();
+echo c.i;
+
+let b = Counter{};
+b.i++;
+echo b.i;
+++b.i;
+echo b.i;
+
+let old = b.i++;
+echo old;
+echo b.i;
+let nw = ++b.i;
+echo nw;
+echo b.i;
+
+b.i--;
+echo b.i;
+--b.i;
+echo b.i;
+
+let o = Outer{};
+o.inner.n++;
+echo o.inner.n;
+++o.inner.n;
+echo o.inner.n;
+let prev = o.inner.n++;
+echo prev;
+echo o.inner.n;

@@ -1,0 +1,11 @@
+// @name: unknown field is still diagnosed
+// @run: -c
+// @error: Struct 'S' has no field 'nope'
+struct S {
+    strict {
+        let x: i64 = 1;
+    }
+    let y: i64 = 2;
+}
+echo S{}.x;
+echo S{}.nope;

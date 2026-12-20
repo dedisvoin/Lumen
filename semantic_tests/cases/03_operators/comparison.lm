@@ -1,0 +1,15 @@
+// @name: comparison operators
+// @run: both
+// @out_lines:
+// | true
+// | false
+// | true
+// | true
+// | false
+// | true
+echo 1 < 2;
+echo 2 < 1;
+echo 2 <= 2;
+echo 3 > 2;
+echo 3 == 2;
+echo 3 != 2;

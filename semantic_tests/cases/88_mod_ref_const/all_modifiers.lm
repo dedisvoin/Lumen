@@ -1,0 +1,60 @@
+// @name: mod(refParam, m) works for every declaration modifier
+// @run: both
+// @out_lines:
+// | true
+// | false
+// | true
+// | false
+// | true
+// | false
+// | true
+// | false
+// | true
+// | false
+// | true
+// | true
+// | false
+// | false
+fn is_final(ref val: auto) -> bool : ret mod(val, final);
+fn is_const(ref val: auto) -> bool : ret mod(val, const);
+fn is_strict(ref val: auto) -> bool : ret mod(val, strict);
+fn is_static(ref val: auto) -> bool : ret mod(val, static);
+fn is_ref(ref val: auto) -> bool : ret mod(val, ref);
+fn is_private(ref val: auto) -> bool : ret mod(val, private);
+fn is_public(ref val: auto) -> bool : ret mod(val, public);
+
+final let a: i64 = 10;
+const let c: i64 = 11;
+strict let s: i64 = 12;
+let n = 13;
+ref let r = n;
+
+struct S {
+    private let p: i64 = 1;
+    let q: i64 = 2;
+    fn priv(ref self) -> bool : ret is_private(self.p);
+    fn pub(ref self) -> bool : ret is_public(self.q);
+    fn not_priv(ref self) -> bool : ret is_private(self.q);
+    fn not_pub(ref self) -> bool : ret is_public(self.p);
+}
+let obj = S{};
+
+fn local_static() -> bool : {
+    static let x: i64 = 1;
+    ret is_static(x);
+}
+
+echo is_final(a);
+echo is_final(n);
+echo is_const(c);
+echo is_const(n);
+echo is_strict(s);
+echo is_strict(n);
+echo is_ref(r);
+echo is_ref(n);
+echo local_static();
+echo is_static(n);
+echo obj.priv();
+echo obj.pub();
+echo obj.not_priv();
+echo obj.not_pub();

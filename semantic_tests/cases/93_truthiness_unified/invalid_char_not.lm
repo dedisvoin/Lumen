@@ -1,0 +1,4 @@
+// @name: char not usable with !
+// @run: both
+// @error: 159
+echo !'x';

@@ -1,0 +1,11 @@
+// @name: block field through free-function parameter
+// @run: both
+// @out_lines:
+// | 8
+struct S {
+    strict {
+        let x: i64 = 8;
+    }
+}
+fn get(s: S) -> i64 : { ret s.x; }
+echo get(S{});

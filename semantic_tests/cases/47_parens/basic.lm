@@ -1,0 +1,5 @@
+// @name: parentheses
+// @run: both
+// @out_lines:
+// | 20
+echo (2 + 3) * 4;

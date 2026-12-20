@@ -1,0 +1,41 @@
+// @name: fields declared in modifier and bare blocks
+// @run: both
+// @out_lines:
+// | 1
+// | 2
+// | 3
+// | 4
+// | 5
+// | 6
+// | 7
+struct S {
+    {
+        let bare: i64 = 1;
+    }
+    strict {
+        let strict_v: i64 = 2;
+    }
+    const {
+        let const_v: i64 = 3;
+    }
+    final {
+        let final_v: i64 = 4;
+    }
+    strict {
+        const {
+            let nested: i64 = 5;
+        }
+    }
+    let direct: i64 = 6;
+    const {
+        let mixed: i64 = 7;
+    }
+}
+let s = S{};
+echo s.bare;
+echo s.strict_v;
+echo s.const_v;
+echo s.final_v;
+echo s.nested;
+echo s.direct;
+echo s.mixed;

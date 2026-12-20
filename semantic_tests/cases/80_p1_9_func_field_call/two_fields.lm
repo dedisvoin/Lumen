@@ -1,0 +1,14 @@
+// @name: P1-9 call different Func fields with different signatures
+// @run: both
+// @out_lines:
+// | 30
+// | 6
+struct S {
+    let add: Func[](i64, i64) -> i64;
+    let inc: Func[](i64) -> i64;
+}
+fn add(a: i64, b: i64) -> i64 : ret a + b;
+fn inc(a: i64) -> i64 : ret a + 1;
+let s = S{add: add, inc: inc};
+echo s.add(10, 20);
+echo s.inc(5);

@@ -1,0 +1,9 @@
+// @name: recursion
+// @run: both
+// @out_lines:
+// | 120
+fn fact(n: i64) -> i64 : {
+    if (n <= 1) { ret 1; }
+    ret n * fact(n - 1);
+}
+echo fact(5);

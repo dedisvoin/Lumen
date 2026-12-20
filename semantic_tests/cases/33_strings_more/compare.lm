@@ -1,0 +1,7 @@
+// @name: string compare
+// @run: both
+// @out_lines:
+// | true
+// | false
+echo "a" == "a";
+echo "a" == "b";

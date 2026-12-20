@@ -1,0 +1,5 @@
+// @name: float ops
+// @run: both
+// @out_lines:
+// | 1.500000
+echo 3.0 / 2.0;

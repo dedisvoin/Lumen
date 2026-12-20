@@ -1,0 +1,23 @@
+// @name: generic struct tuple field write through union pointer is rejected immediately
+// @run: both
+// @error: Type mismatch
+
+struct[A, B] Pair {
+    let _box: Tuple:[A, B];
+
+    static fn make(x: A, y: B) -> Pair:[A, B] :
+        ret Pair:[A, B]{_box: Tuple:[A, B]{x, y}};
+
+    fn ptr_to(const ref self: Pair:[A, B], const index: i64) -> *A | *B: {
+        assert index < 2, "Invalid index";
+        ret &self._box[index];
+    }
+
+    fn first(const ref self: Pair:[A, B]) -> A :
+        ret self._box[0];
+}
+
+let p = Pair:[str, bool]::make("Ivan", true);
+let a = p.ptr_to(0);
+*a = 10;
+eval echo p.first();

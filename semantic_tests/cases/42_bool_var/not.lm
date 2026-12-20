@@ -1,0 +1,6 @@
+// @name: not bool var
+// @run: both
+// @out_lines:
+// | false
+let b = true;
+echo !b;

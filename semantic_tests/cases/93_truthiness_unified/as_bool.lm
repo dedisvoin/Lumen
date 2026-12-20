@@ -1,0 +1,23 @@
+// @name: as bool unified
+// @run: both
+// @out_lines:
+// | true
+// | false
+// | true
+// | false
+// | true
+// | false
+// | true
+// | true
+// | false
+echo (true as bool);
+echo (false as bool);
+echo (1 as bool);
+echo (0 as bool);
+echo (-7 as bool);
+echo (0.0 as bool);
+echo (3.14 as bool);
+struct A { fn __bool__(self) -> bool : ret true; }
+struct B { fn __bool__(self) -> bool : ret false; }
+echo (A{} as bool);
+echo (B{} as bool);

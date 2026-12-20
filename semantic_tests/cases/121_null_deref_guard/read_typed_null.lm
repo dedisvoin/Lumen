@@ -1,0 +1,8 @@
+// @name: dereference typed null pointer (read)
+// @run: -build
+// @error: cannot be applied to type 'Null'
+// @not_contains: runtime error:
+// @not_contains: Finished
+let p: *i64 = null;
+echo *p;
+echo "after";

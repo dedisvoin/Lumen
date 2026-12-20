@@ -1,0 +1,11 @@
+// @name: ref let alias to array element
+// @run: both
+// @out_lines:
+// | 2
+// | 42
+
+let a = Array:[i64, 3]{1, 2, 3};
+ref let r = a[1];
+echo r;
+r = 42;
+echo a[1];

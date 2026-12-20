@@ -1,0 +1,36 @@
+// @name: ++/-- writes back through a -> ref call
+// @run: both
+// @out_lines:
+// | 4
+// | 3
+// | 3
+// | 2
+// | 3
+// | 3
+// | 4
+// | 2
+// | 2
+// | 3
+// | 4
+// | 3
+struct S {
+    let i: i64 = 1;
+}
+
+let slot = 5;
+fn get() -> ref i64 : { ret slot; }
+
+--get(); echo slot;
+get()--; echo slot;
+let o = get()--; echo o; echo slot;
+let nw = ++get(); echo nw; echo slot;
+++get(); echo slot;
+
+// field of a struct returned by -> ref (already worked, guard against regressions)
+let g = S{};
+fn gs() -> ref S : { ret g; }
+
+gs().i++; echo g.i;
+let po = gs().i++; echo po; echo g.i;
+++gs().i; echo g.i;
+gs().i--; echo g.i;

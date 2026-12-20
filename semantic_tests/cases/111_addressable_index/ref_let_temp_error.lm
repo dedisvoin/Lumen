@@ -1,0 +1,6 @@
+// @name: ref let to temporary array element is rejected
+// @run: -r
+// @error: 186
+
+fn tmp_arr() -> Array:[i64, 3] : { ret Array:[i64, 3]{10, 20, 30}; }
+ref let r = tmp_arr()[0];

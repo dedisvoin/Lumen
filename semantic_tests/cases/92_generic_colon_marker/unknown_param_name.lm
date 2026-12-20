@@ -1,0 +1,8 @@
+// @name: unknown formal parameter name in :<...> is rejected
+// @run: both
+// @error: error[174]
+fn pair[T](x: T, y: T) -> T : ret x;
+fn pair[T](x: T) -> T : ret x;
+
+let f = pair:<z>[i64];
+echo f(7, 13);

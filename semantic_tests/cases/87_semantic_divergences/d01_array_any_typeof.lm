@@ -1,0 +1,10 @@
+// @name: D01 known divergence: typeof(Array[any]) must use runtime element union
+// @run: both
+// @out_lines:
+// | {1, x}
+// | Array[i64 | str, 2]
+// | Array[any]
+let a: Array:[any] = {1, "x"};
+echo a;
+echo typeof(a);
+echo typeis(a);

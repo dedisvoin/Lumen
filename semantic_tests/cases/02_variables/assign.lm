@@ -1,0 +1,9 @@
+// @name: assignment
+// @run: both
+// @out_lines:
+// | 1
+// | 2
+let x = 1;
+echo x;
+x = 2;
+echo x;

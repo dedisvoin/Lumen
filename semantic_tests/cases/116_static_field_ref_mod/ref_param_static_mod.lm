@@ -1,0 +1,14 @@
+// @name: ref param receives modifiers of a static struct field
+// @run: both
+// @out_lines:
+// | true
+// | false
+fn is_const(ref r_value) -> bool : { ret mod(r_value, const); }
+
+struct Test {
+    const static let in_a = 10;
+    static let m = 5;
+}
+
+echo is_const(Test::in_a);
+echo is_const(Test::m);

@@ -34,7 +34,7 @@ String buildExe(const CompilerArgs& args, const String& cpp_file,
     String exe_name = args.OUT_FILE_NAME.empty()
                         ? String("out.exe")
                         : (stripExtension(args.OUT_FILE_NAME) + String(".exe"));
-        String opt = args.OPT_LEVEL.empty() ? String("") : (args.OPT_LEVEL + String(" "));
+        String opt = args.OPT_LEVEL.empty() ? String("-O2 ") : (args.OPT_LEVEL + String(" "));
     String cmd = String("clang ") + opt + String("-std=c++17 -I\"compiler/runtime\" -o \"") + exe_name
                  + String("\" \"") + cpp_file + String("\" 2>&1");
     if (dbg) std::cout << Style(" Compile `", TerminalStyle::BRIGHT_GREEN)
@@ -169,7 +169,18 @@ int main(int argc, char** argv) {
     }
     if (dbg) DEBUG_PIPELINE_STAGE("Preprocessor", String(std::to_string(result.size())) + " tokens", t_pp, pp_errors == 0);
     if (compiler_args.SAVE_TOKENS_FROM_FILE) saveTokensVector(result, "tokens_p.txt");
-    if (compiler_args.SAVE_PREPROCESSED_FILE) saveFile("pp.lm", stringFromTokens(result));
+    if (compiler_args.SAVE_PREPROCESSED_FILE) {
+        saveFile("pp.lm", stringFromTokens(result));
+        // -p: только препроцессинг + читаемый дамп. Дальнейший анализ не нужен.
+        if (dbg) {
+            int errors = 0, warnings = 0;
+            for (auto& e : error_container.errors) e.is_warning ? warnings++ : errors++;
+            DEBUG_PIPELINE_SUMMARY(compiler_args.FILE_PATH, t_lex + t_pp, errors, warnings);
+            DEBUG_PIPELINE_FLUSH();
+        }
+        error_container.viewError();
+        return 0;
+    }
 
 
     err_before = error_container.errors.size();
@@ -206,6 +217,34 @@ int main(int argc, char** argv) {
     const bool run_deep  = !compiler_args.NO_DEEP_ANALYZE && want_interp;
     if (use_types)      type_analyzer();
     else if (run_deep)  deep_analizer();
+    // Value-зависимые диагностики (strict-поля специализированных типов,
+    // null-deref, деление на ноль на верхнем уровне) видит только
+    // интерпретатор: TypeAnalyzer не разворачивает вызов generic-фабрики.
+    // LSP уже гоняет такой проход (symbols_only) перед TypeAnalyzer; здесь —
+    // паритет для обычной сборки, чтобы кодогенерация не запускалась при
+    // ошибке. Одноразовый AST: проход не должен менять узлы основного
+    // дерева, от которых зависит CodeGenerator.
+    const bool compiling = compiler_args.EMIT_CPP || compiler_args.BUILD_EXE;
+    if (use_types && compiling) {
+        bool has_hard = false;
+        for (auto& e : error_container.errors)
+            if (!e.is_warning) { has_hard = true; break; }
+        if (!has_hard) {
+            ErrorContainer probe_errors;
+            auto probe_nodes = ASTGenerator(result, preproccesor.source_tokens, false, probe_errors)();
+            ASTDeepAnalyzer probe(probe_nodes, probe_errors);
+            probe.symbols_only = true;
+            probe.print_input_prompts = false;
+            probe.interpret_mode = false;
+            probe();
+            for (auto& e : probe_errors.errors) {
+                // Предупреждения не блокируют сборку; код 130 — предел
+                // бюджета анализа, а не ошибка программы.
+                if (e.is_warning || e.error_code == 130) continue;
+                error_container.addError(e);
+            }
+        }
+    }
     // Для ТРАНСПИЛЯТОРА `eval { ... }` — прозрачная обёртка: тело эмитится как
     // обычный рантайм-код (CodeGenerator, case NodeEvalBlock), а compile-time
     // исполнение eval здесь НЕ запускается. Так транспиляция не зависит от

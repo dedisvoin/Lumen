@@ -1,0 +1,11 @@
+// @name: namespace basic
+// @run: both
+// @out_lines:
+// | 5
+// | 7
+namespace M {
+    fn add(a: i64, b: i64) -> i64 : ret a + b;
+    let X: i64 = 7;
+}
+echo M::add(2, 3);
+echo M::X;

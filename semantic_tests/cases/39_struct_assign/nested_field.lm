@@ -1,0 +1,9 @@
+// @name: nested struct field assign
+// @run: both
+// @out_lines:
+// | 9
+struct I { let v: i64 = 0; }
+struct O { let i: I = I{}; }
+let o = O{};
+o.i.v = 9;
+echo o.i.v;

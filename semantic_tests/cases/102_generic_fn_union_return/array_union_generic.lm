@@ -1,0 +1,14 @@
+// @name: generic function return type can use union of generic params
+// @run: both
+// @out_lines:
+// | 7
+// | 7
+
+fn wrap[T, U](x: T) -> T | U : {
+    ret x;
+}
+
+let a: i64 | str = wrap:[i64, str](7);
+echo a;
+let b = wrap:[i64, str](7);
+echo b;

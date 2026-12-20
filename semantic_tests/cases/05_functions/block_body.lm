@@ -1,0 +1,8 @@
+// @name: function block body
+// @run: both
+// @out_lines:
+// | 6
+fn mul(a: i64, b: i64) -> i64 : {
+    ret a * b;
+}
+echo mul(2, 3);

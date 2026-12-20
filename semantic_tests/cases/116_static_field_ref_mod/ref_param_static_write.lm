@@ -1,0 +1,12 @@
+// @name: ref param writes back to a mutable static struct field
+// @run: both
+// @out_lines:
+// | 6
+fn bump(ref v: i64) : { v += 1; }
+
+struct Test {
+    static let m = 5;
+}
+
+bump(Test::m);
+echo Test::m;

@@ -32,6 +32,7 @@
 #include "core/Nodes/NodeEnumDeclaration.cpp"
 #include "core/Nodes/NodeStructLiteral.cpp"
 #include "core/Nodes/NodeFunctionCall.cpp"
+#include "core/Nodes/NodeGenericFnValue.cpp"
 #include "core/Nodes/NodeNamedArgument.cpp"
 #include "core/Nodes/NodeArrayAccess.cpp"
 #include "core/Nodes/NodeFunctionType.cpp"
@@ -97,6 +98,7 @@ struct ASTGenerator final {
     }
 
     // Detects multi-character operators that the lexer split into single tokens
+    
     String multiCharOperator() const noexcept {
         if (walker.isEnd() || !walker.CheckType(TokenTypes::OPERATOR)) return "";
         String two = walker.safeGet().value + walker.safeGet(1).value;
@@ -115,6 +117,7 @@ struct ASTGenerator final {
         return "";
     }
 
+    
     Node* parseScope() {
         walker.Next(); // pass (
         auto operand = parseExpression();
@@ -162,9 +165,22 @@ struct ASTGenerator final {
         } else if (walker.Check(TokenTypes::KEYWORD, "Func")) {
             return parseFunctionType();
         } else if (walker.Check(TokenTypes::KEYWORD, "Tuple")) {
-            return parseTupleType();
+            // Current token is the keyword: ':' at +1, '[' at +2.
+            if (walker.Check(TokenTypes::OPERATOR, ":", 1)
+                && walker.CheckType(TokenTypes::BRACE_LEFT_RECT, 2))
+                return parseTupleType(true);
+            // bare `Tuple[...]` — обычная индексация type-значения
+            auto tok = walker.safeGet();
+            walker.Next();
+            return new struct NodeVariable(tok.value, tok);
         } else if (walker.Check(TokenTypes::KEYWORD, "Array")) {
-            return parseArrayType();
+            if (walker.Check(TokenTypes::OPERATOR, ":", 1)
+                && walker.CheckType(TokenTypes::BRACE_LEFT_RECT, 2))
+                return parseArrayType(true);
+            // bare `Array[...]` — обычная индексация type-значения
+            auto tok = walker.safeGet();
+            walker.Next();
+            return new struct NodeVariable(tok.value, tok);
         } else if (walker.Check(TokenTypes::KEYWORD, "lambda")) {
             return parseLambda();
         } else if (walker.Check(TokenTypes::KEYWORD, "new")) {
@@ -274,8 +290,15 @@ struct ASTGenerator final {
         return new struct NodeFunctionType(generics, params, return_type);
     }
 
-    Node* parseTupleType() {
+    Node* parseTupleType(bool colon_marked = false) {
         walker.Next(); // съедаем Tuple
+        // `Tuple:[T, U]` — новый маркер; bare `Tuple[...]` — индексация.
+        if (colon_marked) {
+            if (!walker.Check(TokenTypes::OPERATOR, ":"))
+                reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), ":"));
+            else
+                walker.Next();
+        }
 
         if (!walker.CheckType(TokenTypes::BRACE_LEFT_RECT))
             reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), "["));
@@ -301,11 +324,51 @@ struct ASTGenerator final {
         else
             walker.Next();
 
-        return new struct NodeTupleType(types);
+        auto* tt = new struct NodeTupleType(types);
+
+        // `Tuple[T, U]{…}` / `Tuple:[T, U]{…}` — конструктор: типы элементов и
+        // позиционная раскладка берутся из `Tuple[…]`, тело — список элементов.
+        // Без '{' остаётся обычная типовая аннотация.
+        // suppress_struct_literals → `fn f() -> Tuple[i64, i64] { тело }`:
+        // `{` — тело функции, а не список элементов.
+        if (!suppress_struct_literals && walker.CheckType(TokenTypes::BRACE_LEFT_CURVE)) {
+            tt->has_body = true;
+            tt->open_token = walker.safeGet();
+            walker.Next(); // съедаем {
+            if (!walker.CheckType(TokenTypes::BRACE_RIGHT_CURVE)) {
+                while (true) {
+                    Node* item = parseExpression();
+                    if (!item) {
+                        reportError(SYNTAX_ERRORS::EXPECTED_EXPRESSION(walker.safeGet()));
+                        break;
+                    }
+                    tt->items.push_back(item);
+                    if (walker.Check(TokenTypes::OPERATOR, ",")) {
+                        walker.Next();
+                        if (walker.CheckType(TokenTypes::BRACE_RIGHT_CURVE)) break; // хвостовая запятая
+                        continue;
+                    }
+                    break;
+                }
+            }
+            tt->close_token = walker.safeGet();
+            if (!walker.CheckType(TokenTypes::BRACE_RIGHT_CURVE))
+                reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), "}"));
+            else
+                walker.Next();
+        }
+        return tt;
     }
 
-    Node* parseArrayType() {
+    Node* parseArrayType(bool colon_marked = false) {
         walker.Next(); // съедаем Array
+        // `Array:[T, N]` — новый маркер; bare `Array[...]` — индексация.
+        if (colon_marked) {
+            if (!walker.Check(TokenTypes::OPERATOR, ":"))
+                reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), ":"));
+            else
+                walker.Next();
+        }
 
         if (!walker.CheckType(TokenTypes::BRACE_LEFT_RECT))
             reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), "["));
@@ -387,7 +450,9 @@ struct ASTGenerator final {
 
     // `Point { x: 1, y: 2 }` / `Vec[i64, 8] { … }` — парсит { поля }. Текущий
     // токен должен быть '{'. Возвращает NodeStructLiteral (base+gen_args остаются).
-    Node* parseStructLiteralBody(Node* base, const std::vector<Node*>& gen_args) {
+    Node* parseStructLiteralBody(Node* base, const std::vector<Node*>& gen_args,
+                                 bool colon_marked = false,
+                                 const Token& marker_token = Token()) {
         Token openTok = walker.safeGet();
         walker.Next(); // съедаем {
         std::vector<StructFieldInit> inits;
@@ -424,23 +489,33 @@ struct ASTGenerator final {
             reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), "}"));
         else
             walker.Next();
-        return new struct NodeStructLiteral(base, gen_args, std::move(inits), openTok, closeTok);
+        return new struct NodeStructLiteral(base, gen_args, std::move(inits), openTok,
+                                            closeTok, colon_marked, marker_token);
     }
 
     Node* parsePostfixExpression() {
         auto node = parsePrimaryExpression();
         if (!node) return nullptr;
         std::vector<Node*> pending_generics;   // генерик-аргументы для следующего вызова
+        bool pending_colon_generics = false;    // аргументы пришли после явного `:`
+        Token pending_marker_token;             // токен `:` для диагностики литерала
         Token genOpenTok, genCloseTok;          // токены [...] генерик-аргументов вызова
         bool colon_generic = false;             // явный маркер `:[...]` перед вызовом
+        Token colon_generic_token;              // токен `:` для текущего маркера
+        std::vector<String> pending_param_names; // имена из :<name, ...>
+        Token pending_names_open;               // токен '<' селектора имён
         while (true) {
             // Структурный литерал: `Point { … }` / `Vec[i64] { … }` /
             // `Geo::Point { … }` / `(литерал).member`. Не затрагивает if/while/
             // for/fn/struct (их тела парсятся в parseStatement, не в постфиксе).
             if (walker.CheckType(TokenTypes::BRACE_LEFT_CURVE) && isStructLiteralBase(node)
                 && !suppress_struct_literals) {
-                node = parseStructLiteralBody(node, pending_generics);
+                node = parseStructLiteralBody(node, pending_generics,
+                                              pending_colon_generics,
+                                              pending_marker_token);
                 pending_generics.clear();
+                pending_colon_generics = false;
+                pending_marker_token = Token();
                 continue;
             }
             String op = multiCharOperator();
@@ -456,13 +531,44 @@ struct ASTGenerator final {
                 node = new struct NodeBinaryScopeResolution(node, right, mtok);
                 continue;
             }
-            // Явный маркер специализации: `f:[T](args)`. В отличие от `f[T](args)`,
-            // не требует догадываться о природе `[...]` по следующему токену —
-            // после `]` обязателен вызов `'('`. Value-позиция не поддерживается.
+            // Явный маркер специализации: `f:[T](args)`, `f:<x, y>[T](args)` или
+            // `f:[T]` / `f:<x, y>[T]` в value-позиции. `<...>` задаёт имена
+            // формальных параметров для выбора нужной перегрузки.
             if (walker.Check(TokenTypes::OPERATOR, ":")
-                && walker.CheckType(TokenTypes::BRACE_LEFT_RECT, 1)) {
+                && (walker.CheckType(TokenTypes::BRACE_LEFT_RECT, 1)
+                    || walker.Check(TokenTypes::OPERATOR, "<", 1))) {
+                colon_generic_token = walker.safeGet();
                 walker.Next(); // съедаем ':'
                 colon_generic = true;
+                if (walker.Check(TokenTypes::OPERATOR, "<")) {
+                    pending_names_open = walker.safeGet();
+                    walker.Next(); // съедаем '<'
+                    if (!walker.CheckType(TokenTypes::LITERAL)) {
+                        reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), "parameter name"));
+                    } else {
+                        while (true) {
+                            if (!walker.CheckType(TokenTypes::LITERAL)) {
+                                reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), "parameter name"));
+                                break;
+                            }
+                            pending_param_names.push_back(walker.safeGet().value);
+                            walker.Next();
+                            if (walker.Check(TokenTypes::OPERATOR, ",")) {
+                                walker.Next();
+                                continue;
+                            }
+                            break;
+                        }
+                        if (!walker.Check(TokenTypes::OPERATOR, ">"))
+                            reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), ">"));
+                        else
+                            walker.Next();
+                    }
+                    if (!walker.CheckType(TokenTypes::BRACE_LEFT_RECT)) {
+                        reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), "["));
+                        break;
+                    }
+                }
                 continue;
             }
             if (walker.CheckType(TokenTypes::BRACE_LEFT)) {
@@ -519,8 +625,14 @@ struct ASTGenerator final {
                     walker.Next();
                 Token calleeTok = (node->type == NodeTypes::NodeVariable)
                     ? static_cast<struct NodeVariable*>(node)->token : openTok;
-                node = new struct NodeFunctionCall(node, args, pending_generics, openTok, closeTok, genOpenTok, genCloseTok, calleeTok);
+                node = new struct NodeFunctionCall(node, args, pending_generics, openTok, closeTok,
+                                                   genOpenTok, genCloseTok, calleeTok,
+                                                   std::move(pending_param_names), pending_names_open);
                 pending_generics.clear();
+                pending_colon_generics = false;
+                pending_marker_token = Token();
+                pending_param_names.clear();
+                pending_names_open = Token();
                 continue;
             }
             if (walker.Check(TokenTypes::OPERATOR, ".")) {
@@ -566,20 +678,44 @@ struct ASTGenerator final {
                 bool followed_by_curly = walker.CheckType(TokenTypes::BRACE_LEFT_CURVE);
 
                 if (colon_generic) {
-                    if (!followed_by_call) {
-                        reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), "("));
+                    if (idx.empty()) {
+                        reportError(SYNTAX_ERRORS::EXPECTED_EXPRESSION(walker.safeGet()));
                         break;
                     }
+                    // `id:[i64]` в value-позиции даёт callable; `Box:[i64]{…}` —
+                    // structural literal с generic-аргументами: оставляем базу и
+                    // передаём аргументы в parseStructLiteralBody на следующем шаге.
+                    if (!followed_by_call
+                        && (!followed_by_curly || suppress_struct_literals)) {
+                        node = new struct NodeGenericFnValue(node, idx, genOpenTok,
+                                                             std::move(pending_param_names),
+                                                             pending_names_open);
+                        colon_generic = false;
+                        colon_generic_token = Token();
+                        genOpenTok = genCloseTok = Token();
+                        pending_param_names.clear();
+                        pending_names_open = Token();
+                        continue;
+                    }
                     pending_generics = idx;
+                    pending_colon_generics = true;
+                    pending_marker_token = colon_generic_token;
+                    pending_param_names.clear();
+                    pending_names_open = Token();
                     colon_generic = false;
+                    colon_generic_token = Token();
                 } else if (followed_by_curly && !suppress_struct_literals) {
                     pending_generics = idx;
+                    pending_colon_generics = false;
+                    pending_marker_token = Token();
                 } else {
                     if (idx.empty()) {
                         reportError(SYNTAX_ERRORS::EXPECTED_EXPRESSION(walker.safeGet()));
                         break;
                     }
                     node = new struct NodeArrayAccess(node, idx, genOpenTok);
+                    pending_colon_generics = false;
+                    pending_marker_token = Token();
                 }
                 continue;
             }
@@ -763,7 +899,7 @@ struct ASTGenerator final {
 
         while (true) {
             String op = multiCharOperator();
-            if (op == "<<=" || op == ">>=") break;   // составное присваивание — оставляем parseStatement
+            if (op == "<<=" || op == ">>=") break;
             if (op == "<<") {
                 walker.Next(); walker.Next();
                 auto r_operand = parseAdditiveExpression();
@@ -959,6 +1095,7 @@ struct ASTGenerator final {
     }
 
     Node* parseVariableDeclaration() {
+        Token letTok = walker.safeGet();
         walker.Next();
 
         if (!walker.CheckType(TokenTypes::LITERAL)) {
@@ -996,7 +1133,9 @@ struct ASTGenerator final {
         }
         walker.Next();
 
-        return new struct NodeVariableDeclaration(name, value_node, type_node, nameTok);
+        auto* decl = new struct NodeVariableDeclaration(name, value_node, type_node, nameTok);
+        decl->doc_comment = docCommentAbove(letTok.position);
+        return decl;
     }
 
     Node* parseStatementScope() {
@@ -1363,6 +1502,47 @@ struct ASTGenerator final {
     // (до Preprocessor::filterComments) ищем токен декларации и идём вверх.
     // Засчитываются только «стоящие отдельно» многострочные комментарии /* ... */:
     // на нижней строке комментария перед ним не должно быть кода (`} /* tail */` — НЕ док).
+    // ??????????????? ??????????? ??? ??????????: ???? ? ????? ?????? source_tokens
+    // (?? Preprocessor::filterComments) ????? ?????????? ? ????? ??????? ??? ???
+    // doc-???????????. ?????: `/*? ... ?*/` ? `//? ...` (????? ??????).
+    // ??????? `//`, `//!` ? `/* ... */` ????????????????? ?? ?????????.
+    // ??????????? ?? ?????? ???? ??????? ?? ?????????? ?????? ??????? ? ?? ??????
+    // ?????? ????? ???? ?? ??? ?? ?????? (`} /* tail */`).
+    static int _docCountNewlines(const String& s) {
+        int n = 0;
+        for (char32_t ch : s) if (ch == U'\n') n++;
+        return n;
+    }
+
+    static String _docStripBlock(const String& raw) {
+        // raw ? ?????????? ????? /* ? */. ???????????? doc: ?????????? ? '?'.
+        std::string s = raw.to_utf8();
+        size_t b = 0;
+        while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) b++;
+        if (b >= s.size() || s[b] != '?') return String("");
+        b++; // remove '?'
+        if (b < s.size() && s[b] == ' ') b++;
+        size_t e = s.size();
+        while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) e--;
+        if (e > b && s[e - 1] == '?') {
+            e--;
+            while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t')) e--;
+        }
+        while (b < e && (s[b] == '\r' || s[b] == '\n')) b++;
+        return String(s.substr(b, e - b));
+    }
+
+    static String _docStripLine(const String& raw) {
+        // raw ? ?????????? ????? //. ???????????? doc: ?????????? ? '?'.
+        std::string s = raw.to_utf8();
+        if (!s.empty() && s[0] == '?') {
+            size_t b = 1;
+            if (b < s.size() && s[b] == ' ') b++;
+            return String(s.substr(b));
+        }
+        return String("");
+    }
+
     String docCommentAbove(const PositionInFile& decl_pos) noexcept {
         size_t di = source_tokens.size();
         for (size_t i = 0; i < source_tokens.size(); ++i) {
@@ -1374,26 +1554,55 @@ struct ASTGenerator final {
         }
         if (di >= source_tokens.size()) return String("");
 
-        // пропускаем модификаторы перед декларацией (`static fn f`, `private fn f`)
+        // ?????????? ???????????? ????? ??????????? (`static fn f`, `private let x`)
         size_t s = di;
         while (s > 0 && source_tokens[s - 1].type == TypeOfToken::KEYWORD &&
                isModifierKeyword(source_tokens[s - 1].value))
             s--;
 
-        std::vector<String> parts; // снизу вверх
+        struct DocPart { String text; int start_line; int end_line; };
+        std::vector<DocPart> parts; // ????? ?????
         size_t c = s;
+        int decl_line = (s < source_tokens.size()) ? source_tokens[s].position.line : decl_pos.line;
+        int limit_line = decl_line; // ??????????? ?????? ????????????? ??????????????? ????? ????
         while (c > 0) {
             const Token& t = source_tokens[c - 1];
-            if (t.type != TypeOfToken::MULTI_COMMENT) break;
+            bool is_block = (t.type == TypeOfToken::MULTI_COMMENT);
+            bool is_line  = (t.type == TypeOfToken::COMMENT);
+            if (!is_block && !is_line) break;
+
+            // ????????? ??????????? ????? ????: ?? ?????? ??????????? ???? ????? ?????? ????.
             if (c >= 2 && source_tokens[c - 2].position.line == t.position.line) break;
-            parts.push_back(t.value);
+            // ??????????? ????? decl/modifier ?? ??? ?? ?????? ? ?? doc.
+            if (c < source_tokens.size() && c - 1 != s && source_tokens[c - 1].position.line == source_tokens[c].position.line) {
+                // handled by previous tokens? keep safe
+            }
+            // If this comment is on same line as the declaration/modifier start, skip.
+            if (t.position.line == decl_line && s != c - 1) { /* allow when directly above */ }
+            if (c - 1 < s) {
+                // there is some token between comment and s? then comment must be directly above s-1 in lines
+            }
+
+            int start_line = t.position.line;
+            int end_line = start_line + (is_block ? _docCountNewlines(t.value) : 0);
+
+            // ?????????: ??? ?????? ?????? ????? ???????????? ? ????????? (decl/?????????)
+            if (end_line + 1 != limit_line) break;
+
+            String cleaned;
+            if (is_block) cleaned = _docStripBlock(t.value);
+            else cleaned = _docStripLine(t.value);
+            if (cleaned.size() == 0) break; // ?? doc-????? (??????? //, /* */, //!)
+
+            parts.push_back({cleaned, start_line, end_line});
+            limit_line = start_line;
             c--;
         }
         if (parts.empty()) return String("");
 
         String doc;
         for (size_t i = parts.size(); i-- > 0;) {
-            doc += parts[i];
+            doc += parts[i].text;
             if (i != 0) doc += "\n";
         }
         return doc;
@@ -2845,7 +3054,16 @@ void printNode(Node* node, int level, const std::vector<bool>& levelsStatus, boo
         }
         case NodeTypes::NodeFunctionCall: {
             auto n = static_cast<struct NodeFunctionCall*>(node);
-            std::cout << Style("NodeFunctionCall", TerminalStyle::BLUE) << "\n";
+            String label = "NodeFunctionCall";
+            if (!n->param_names.empty()) {
+                label += " :<";
+                for (size_t i = 0; i < n->param_names.size(); ++i) {
+                    if (i) label += ", ";
+                    label += n->param_names[i];
+                }
+                label += ">";
+            }
+            std::cout << Style(label, TerminalStyle::BLUE) << "\n";
             std::vector<bool> newStatus = levelsStatus;
             newStatus.push_back(isCurrentLast);
             printNode(n->callee, level + 1, newStatus, n->generics.empty() && n->args.empty());
@@ -2865,6 +3083,25 @@ void printNode(Node* node, int level, const std::vector<bool>& levelsStatus, boo
                 for (size_t i = 0; i < n->args.size(); ++i)
                     printNode(n->args[i], level + 2, argsStatus, i + 1 == n->args.size());
             }
+            return;
+        }
+        case NodeTypes::NodeGenericFnValue: {
+            auto n = static_cast<struct NodeGenericFnValue*>(node);
+            String label = "NodeGenericFnValue (:[...])";
+            if (!n->param_names.empty()) {
+                label += " :<";
+                for (size_t i = 0; i < n->param_names.size(); ++i) {
+                    if (i) label += ", ";
+                    label += n->param_names[i];
+                }
+                label += ">";
+            }
+            std::cout << Style(label, TerminalStyle::BLUE) << "\n";
+            std::vector<bool> newStatus = levelsStatus;
+            newStatus.push_back(isCurrentLast);
+            printNode(n->callee, level + 1, newStatus, n->generics.empty());
+            for (size_t i = 0; i < n->generics.size(); ++i)
+                printNode(n->generics[i], level + 1, newStatus, i + 1 == n->generics.size());
             return;
         }
         case NodeTypes::NodeFunctionDeclaration: {

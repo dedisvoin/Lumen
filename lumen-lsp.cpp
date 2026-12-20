@@ -431,6 +431,7 @@ struct LocalCandidate {
     std::string name;
     int kind = KIND_VARIABLE;   // CompletionItemKind Variable
     std::string detail;
+    std::string doc;            // doc-comment (/*? */ / //?) directly above declaration
     unsigned long long declKey = 0;   // (line<<32|index) РґРµРєР». С‚РѕРєРµРЅР° -> РєР»СЋС‡ РІ g_localTypes (P8)
 };
 
@@ -560,12 +561,68 @@ static void collectParamsInRange(const std::vector<Token>& tokens,
 
 // Р вЂєР С•Р С”Р В°Р В»РЎРЉР Р…РЎвЂ№Р Вµ Р С—Р ВµРЎР‚Р ВµР СР ВµР Р…Р Р…РЎвЂ№Р Вµ (let) Р С‘ Р С—Р ВµРЎР‚Р ВµР СР ВµР Р…Р Р…РЎвЂ№Р Вµ РЎвЂ Р С‘Р С”Р В»Р С•Р Р† (for x ...), Р Р†Р С‘Р Т‘Р С‘Р СРЎвЂ№Р Вµ Р Р† Р С—Р С•Р В·Р С‘РЎвЂ Р С‘Р С‘ pos.
 // Р С›Р В±РЎвЂ¦Р С•Р Т‘ РЎвЂљР С•Р С”Р ВµР Р…Р С•Р Р† РЎРѓР С• РЎРѓРЎвЂљР ВµР С”Р С•Р С РЎРѓР С”Р С•Р В±Р С•Р С”: Р С—Р ВµРЎР‚Р ВµР СР ВµР Р…Р Р…Р В°РЎРЏ Р Р†Р С‘Р Т‘Р Р…Р В°, Р С—Р С•Р С”Р В° Р Р…Р Вµ Р В·Р В°Р С”РЎР‚РЎвЂ№Р В»РЎРѓРЎРЏ Р ВµРЎвЂ Р В±Р В»Р С•Р С”.
+static std::string docCommentAboveToken(const std::vector<Token>& tokens, size_t idx) {
+    auto isModifier = [](const std::string& v) {
+        return v == "static" || v == "const" || v == "final" || v == "strict" ||
+               v == "global" || v == "private" || v == "public" || v == "ref";
+    };
+    auto countNl = [](const std::string& s) {
+        int n = 0; for (char c : s) if (c == '\n') n++; return n;
+    };
+    auto stripBlock = [](const std::string& raw) -> std::string {
+        size_t b = 0;
+        while (b < raw.size() && (raw[b]==' '||raw[b]=='\t'||raw[b]=='\r'||raw[b]=='\n')) b++;
+        if (b >= raw.size() || raw[b] != '?') return std::string();
+        b++; if (b < raw.size() && raw[b] == ' ') b++;
+        size_t e = raw.size();
+        while (e > b && (raw[e-1]==' '||raw[e-1]=='\t'||raw[e-1]=='\r'||raw[e-1]=='\n')) e--;
+        if (e > b && raw[e-1] == '?') { e--; while (e > b && (raw[e-1]==' '||raw[e-1]=='\t')) e--; }
+        while (b < e && (raw[b]=='\r'||raw[b]=='\n')) b++;
+        return raw.substr(b, e-b);
+    };
+    auto stripLine = [](const std::string& raw) -> std::string {
+        if (!raw.empty() && raw[0] == '?') {
+            size_t b = 1; if (b < raw.size() && raw[b] == ' ') b++; return raw.substr(b);
+        }
+        return std::string();
+    };
+
+    if (idx >= tokens.size()) return std::string();
+    size_t s = idx;
+    while (s > 0 && tokens[s-1].type == KEYWORD && isModifier(tokens[s-1].value.to_utf8())) s--;
+    int declLine = tokens[s].position.line;
+    int limitLine = declLine;
+    struct P { std::string text; };
+    std::vector<P> parts;
+    size_t c = s;
+    while (c > 0) {
+        const Token& t = tokens[c-1];
+        bool isBlock = (t.type == MULTI_COMMENT);
+        bool isLine  = (t.type == COMMENT);
+        if (!isBlock && !isLine) break;
+        // tail comment after code on same line
+        if (c >= 2 && tokens[c-2].position.line == t.position.line) break;
+        int startLine = t.position.line;
+        int endLine = startLine + (isBlock ? countNl(t.value.to_utf8()) : 0);
+        if (endLine + 1 != limitLine) break;
+        std::string cleaned = isBlock ? stripBlock(t.value.to_utf8()) : stripLine(t.value.to_utf8());
+        if (cleaned.empty()) break;
+        parts.push_back({cleaned});
+        limitLine = startLine;
+        c--;
+    }
+    if (parts.empty()) return std::string();
+    std::string doc;
+    for (size_t i = parts.size(); i-- > 0;) { doc += parts[i].text; if (i != 0) doc += "\n"; }
+    return doc;
+}
+
 static void collectLetVars(const std::vector<Token>& tokens,
                            const std::vector<size_t>& lineStarts,
                            size_t pos,
                            std::map<std::string, LocalCandidate>& out,
                            std::map<std::string, size_t>* declPositions = nullptr) {
-    struct Decl { std::string name; int kind; std::string detail;
+    struct Decl { std::string name; int kind; std::string detail; std::string doc;
                   size_t declOff; size_t visEnd;
                   unsigned long long declKey = 0; };
     struct Scope { std::vector<size_t> varIdx; };
@@ -618,6 +675,7 @@ static void collectLetVars(const std::vector<Token>& tokens,
             d.name = nm.value.to_utf8();
             if (d.name.empty()) continue;
             d.kind = KIND_VARIABLE;
+            d.doc = docCommentAboveToken(tokens, i);
             if (isRefKw(i)) d.detail = "ref";
             size_t s = i + 2;
             if (s < tokens.size() && tokens[s].type == OPERATOR
@@ -703,7 +761,7 @@ static void collectLetVars(const std::vector<Token>& tokens,
         if (d.declOff >= pos) continue;
         if (d.visEnd != 0 && d.visEnd < pos) continue;
         if (out.count(d.name)) continue;
-        out[d.name] = LocalCandidate{d.name, d.kind, d.detail, d.declKey};
+        out[d.name] = LocalCandidate{d.name, d.kind, d.detail, d.doc, d.declKey};
         if (declPositions)
             (*declPositions).emplace(d.name, d.declOff);
     }
@@ -1335,6 +1393,12 @@ static std::string nodeTypeText(Node* n) {
             return static_cast<struct NodeVariable*>(n)->name.to_utf8();
         case NodeTypes::NodeUnaryDereference:
             return "*" + nodeTypeText(static_cast<struct NodeUnaryDereference*>(n)->node);
+        case NodeTypes::NodeUnaryNegation: {
+            // Prefix `?`/`!` in a type annotation: keep the written operator
+            // (the parser reuses NodeUnaryNegation for both).
+            auto* un = static_cast<struct NodeUnaryNegation*>(n);
+            return un->token.value.to_utf8() + nodeTypeText(un->node);
+        }
         case NodeTypes::NodeBinaryBitwiseOr: {
             auto* bn = static_cast<struct NodeBinaryBitwiseOr*>(n);
             return nodeTypeText(bn->l_node) + " | " + nodeTypeText(bn->r_node);
@@ -1360,6 +1424,18 @@ static std::string nodeTypeText(Node* n) {
             for (size_t i = 0; i < tt->types.size(); ++i) {
                 if (i) s += ", ";
                 s += nodeTypeText(tt->types[i]);
+            }
+            return s + "]";
+        }
+        case NodeTypes::NodeGenericFnValue: {
+            // `Vector:[T]` / `Pair:[i64, 10]` in a type annotation parses as a
+            // generic-fn value node; render it back as written.
+            auto* gv = static_cast<struct NodeGenericFnValue*>(n);
+            std::string s = nodeTypeText(gv->callee) + ":[";
+            for (size_t i = 0; i < gv->generics.size(); ++i) {
+                if (i) s += ", ";
+                std::string g = nodeTypeText(gv->generics[i]);
+                s += g.empty() ? exprText(gv->generics[i]) : g;
             }
             return s + "]";
         }
@@ -1445,8 +1521,7 @@ static std::string methodSignature(const Function& f) {
     for (size_t i = 0; i < f.arguments.size(); ++i) {
         if (i) s += ", ";
         const FuncArg& pa = f.arguments[i];
-        // self РІР‚вЂќ Р Р…Р ВµРЎРЏР Р†Р Р…РЎвЂ№Р в„– Р С—Р В°РЎР‚Р В°Р СР ВµРЎвЂљРЎР‚ Р СР ВµРЎвЂљР С•Р Т‘Р В°, РЎвЂљР С‘Р С— Р Р…Р Вµ Р С—Р ВµРЎвЂЎР В°РЎвЂљР В°Р ВµР С
-        if (pa.name == "self") { s += "self"; continue; }
+        // self is printed as declared: modifiers and type are not hidden
         for (const String& mod : pa.modifiers)
             if (mod == "ref") { s += "ref "; break; }
         std::string t = nodeTypeText(pa.type);
@@ -1814,6 +1889,7 @@ static bool contextHover(const Context& ctx, const string& word,
         // РЎвЂљР С‘Р С— Р В±Р ВµРЎР‚РЎвЂРЎвЂљРЎРѓРЎРЏ Р С‘Р В· value, Р Т‘Р В°Р В¶Р Вµ Р ВµРЎРѓР В»Р С‘ РЎРЊРЎвЂљР С• РЎвЂљР С‘Р С—-Р В·Р Р…Р В°РЎвЂЎР ВµР Р…Р С‘Р Вµ (`let a: auto = i32; -> Type`)
         md += std::string("**") + mods + "let " + word + ": " +
               co.value.T.toString().to_utf8() + "**";
+        appendDocBlock(md, co.doc_comment.to_utf8());
     }
     contents.object["kind"] = JString("markdown");
     contents.object["value"] = JString(md);
@@ -2159,7 +2235,9 @@ else {
                 // hover РЅР° РїРѕР»РЅРѕРј СЃР»РѕРІРµ С‡Р»РµРЅР° (wordAt), Р° РЅРµ РЅР° prefix РёР· С†РµРїРѕС‡РєРё
                 const StructFieldDef* fd = sym->field_def(String(word));
                 if (fd) {
-                    contents.object["value"] = JString("**" + structFieldText(*fd) + "**  \n*Provided by " + sym->name.to_utf8() + "*");
+                    std::string fmd = "**" + structFieldText(*fd) + "**  \n*Provided by " + sym->name.to_utf8() + "*";
+                    appendDocBlock(fmd, fd->doc_comment.to_utf8());
+                    contents.object["value"] = JString(fmd);
                     contents.object["kind"] = JString("markdown");
                     structHovered = true;
                 } else {
@@ -2266,6 +2344,7 @@ else {
                 md = "**let " + word + ": " + d + "**";
             else
                 md = "**let " + word + "**";
+            appendDocBlock(md, lv->second.doc);
             contents.object["value"] = JString(md);
             contents.object["kind"] = JString("markdown");
             found = true;

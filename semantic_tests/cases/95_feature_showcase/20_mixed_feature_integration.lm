@@ -1,0 +1,31 @@
+// @name: 20 mixed integration: generics, dunders, Func, ref, ptr, bool, casts
+// @run: both
+// @out_lines:
+// | 11
+// | 1
+// | 0x1
+// | 8
+// | 8
+// | true
+
+struct[T] Cell {
+    let v: T;
+    fn __call__(self, add: T) -> T : ret self.v + add;
+    fn __bool__(self) -> bool : ret true;
+}
+
+fn apply(f: Func, x: i64) -> i64 : ret f(x);
+fn inc( x: *i64) : { *x = *x + 1; }
+
+let c = Cell:[i64]{v: 10};
+eval echo c(1);
+if (c) echo 1; else echo 0;
+
+let p = new 7;
+eval echo p;
+inc(p);
+eval echo *p;
+
+let f = c;
+eval echo apply(f, -2);
+eval echo (p as *i64 == p);

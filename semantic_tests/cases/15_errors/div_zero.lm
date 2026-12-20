@@ -1,0 +1,4 @@
+// @name: division by zero
+// @run: both
+// @error: Division by zero
+let x = 1 / 0;

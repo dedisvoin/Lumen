@@ -1,0 +1,14 @@
+// @name: 19 ref return, lvalue call assignment, pointer basics
+// @run: both
+// @out_lines:
+// | 10
+// | 42
+// | 42
+
+let g: i64 = 10;
+fn get() -> ref i64 : { ret g; }
+
+echo g;
+get() = 42;
+echo g;
+echo get();

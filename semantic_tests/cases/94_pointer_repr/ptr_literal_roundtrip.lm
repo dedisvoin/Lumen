@@ -1,0 +1,14 @@
+// @name: pointer literal repr and roundtrip
+// @run: both
+// @out_lines:
+// | 0x1000
+// | *(i64)
+// | true
+// | true
+
+let p = ptr(0x1000, i64);
+echo p;
+echo typeof(p);
+echo p == ptr(0x1000, i64);
+let p2 = ptr(4096, i64);
+echo p == p2;

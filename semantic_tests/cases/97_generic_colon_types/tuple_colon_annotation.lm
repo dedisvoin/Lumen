@@ -1,0 +1,9 @@
+// @name: Tuple type annotation requires the : marker
+// @run: both
+// @out_lines:
+// | 5
+// | x
+
+let t: Tuple:[i64, str] = {5, "x"};
+echo t[0];
+echo t[1];

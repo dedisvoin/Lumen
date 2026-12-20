@@ -1,0 +1,12 @@
+// @name: struct basic
+// @run: both
+// @out_lines:
+// | 1
+// | 2
+struct P {
+    let x: i64 = 0;
+    let y: i64 = 0;
+}
+let p = P{x: 1, y: 2};
+echo p.x;
+echo p.y;

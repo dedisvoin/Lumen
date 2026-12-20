@@ -1,0 +1,9 @@
+// @name: return in if
+// @run: both
+// @out_lines:
+// | ok
+fn f(x: i64) -> str : {
+    if (x > 0) { ret "ok"; }
+    ret "bad";
+}
+echo f(1);

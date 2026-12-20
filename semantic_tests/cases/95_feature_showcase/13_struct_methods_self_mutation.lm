@@ -1,0 +1,20 @@
+// @name: 13 struct methods, self mutation, field access
+// @run: both
+// @out_lines:
+// | 1
+// | 2
+// | 3
+
+struct Counter {
+    let v: i64 = 0;
+    fn inc(ref self) : { self.v = self.v + 1; }
+    fn get(self) -> i64 : ret self.v;
+}
+
+let c = Counter{v: 0};
+c.inc();
+echo c.get();
+c.inc();
+echo c.get();
+c.inc();
+echo c.v;

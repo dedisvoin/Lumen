@@ -1,0 +1,8 @@
+// @name: generic function
+// @run: both
+// @out_lines:
+// | 1
+// | hello
+fn id[T](x: T) -> T : ret x;
+echo id:[i64](1);
+echo id:[str]("hello");

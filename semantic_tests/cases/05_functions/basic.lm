@@ -1,0 +1,6 @@
+// @name: function basic
+// @run: both
+// @out_lines:
+// | 5
+fn add(a: i64, b: i64) -> i64 : ret a + b;
+echo add(2, 3);

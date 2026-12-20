@@ -1,0 +1,12 @@
+// @name: strict Func variable inspected through ref param (mod/typeis)
+// @run: both
+// @no_error
+// @out_lines:
+// | Func
+// | true
+fn declared(ref v: any) -> Type : ret typeis(v);
+fn is_strict(ref v: any) -> bool : ret mod(v, strict);
+fn sum(a, b) : ret a + b;
+strict let f: Func = sum;
+eval echo declared(f);
+echo is_strict(f);

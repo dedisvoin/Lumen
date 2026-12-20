@@ -1,0 +1,8 @@
+// @name: negative numbers
+// @run: both
+// @out_lines:
+// | -1
+// | -3
+let x = -1;
+echo x;
+echo x - 2;

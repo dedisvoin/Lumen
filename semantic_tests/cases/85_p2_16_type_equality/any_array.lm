@@ -1,0 +1,6 @@
+// @name: P2-16 Array[any] keeps element union and static any
+// @run: both
+// @out_lines:
+// | {1, x}
+let a: Array:[any] = {1, "x"};
+echo a;

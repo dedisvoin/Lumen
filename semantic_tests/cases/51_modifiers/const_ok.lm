@@ -1,0 +1,6 @@
+// @name: const read
+// @run: both
+// @out_lines:
+// | 5
+const let x = 5;
+echo x;

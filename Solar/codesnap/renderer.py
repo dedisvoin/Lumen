@@ -10,6 +10,28 @@ class CodeSnapRenderer:
     def __init__(self):
         pass
 
+    def _resolve_style(self, style: int, data, theme_colors):
+        """Return (QColor, bold, italic) for a style id."""
+        meta = getattr(data, 'style_meta', None) or {}
+        m = meta.get(style)
+        if m is None:
+            m = meta.get(str(style))
+        if isinstance(m, dict):
+            fg = m.get('fg')
+            if fg:
+                try:
+                    return QColor(fg), bool(m.get('bold')), bool(m.get('italic'))
+                except Exception:
+                    pass
+        # fallback to theme fg
+        try:
+            if theme_colors is not None and getattr(theme_colors, 'fg', None):
+                fg = theme_colors.fg
+                return (QColor(fg) if not isinstance(fg, QColor) else QColor(fg)), False, False
+        except Exception:
+            pass
+        return QColor('#d4d4d4'), False, False
+
     def _style_to_color(self, style: int, theme_colors):
         if theme_colors is None:
             # fallback
@@ -105,7 +127,10 @@ class CodeSnapRenderer:
                 painter.drawText(header_rect, Qt.AlignmentFlag.AlignCenter, title)
 
         code_rect = card_rect.adjusted(12, 12 + header_h, -12, -12)
-        font = QFont("Consolas", 9)
+
+        fam = getattr(data, 'font_family', None) or "Consolas"
+        size = int(getattr(data, 'font_size', None) or 9)
+        font = QFont(fam, size)
         painter.setFont(font)
         fm = QFontMetrics(font)
         line_h = fm.height() + 2
@@ -117,6 +142,7 @@ class CodeSnapRenderer:
         if show_ln:
             max_ln = (getattr(data, 'line_from', 0) + len(lines)) if data else len(lines)
             ln_width = fm.horizontalAdvance(str(max_ln)) + 18
+
         styles = getattr(data, 'styles', None) if data else None
         y_cur = code_rect.top() + 4
         char_offset = 0
@@ -128,27 +154,37 @@ class CodeSnapRenderer:
                 else:
                     painter.setPen(QColor('#6a9955'))
                 painter.drawText(QRect(code_rect.left(), y_cur, ln_width - 10, line_h), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, str(ln_num))
-            # draw line char by char with styles if available
+
             x_cur = code_rect.left() + ln_width
             if styles and len(styles) > char_offset:
-                # try to draw with style mapping
                 j = 0
                 while j < len(l):
                     st = styles[char_offset + j] if (char_offset + j) < len(styles) else 0
-                    col = self._style_to_color(st, theme_colors)
+                    col, bold, italic = self._resolve_style(st, data, theme_colors)
+                    # apply bold/italic per span if needed
+                    if bold or italic:
+                        f2 = QFont(font)
+                        f2.setBold(bold)
+                        f2.setItalic(italic)
+                        painter.setFont(f2)
+                        fm2 = QFontMetrics(f2)
+                    else:
+                        painter.setFont(font)
+                        fm2 = fm
                     painter.setPen(col)
                     ch = l[j]
-                    painter.drawText(QRect(x_cur, y_cur, fm.horizontalAdvance(ch), line_h), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, ch)
-                    x_cur += fm.horizontalAdvance(ch)
+                    w = fm2.horizontalAdvance(ch)
+                    painter.drawText(QRect(x_cur, y_cur, w + 2, line_h), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, ch)
+                    x_cur += w
                     j += 1
+                painter.setFont(font)
                 char_offset += len(l) + 1  # +newline
             else:
-                if theme_colors and hasattr(theme_colors, 'fg'):
-                    painter.setPen(QColor(theme_colors.fg))
-                else:
-                    painter.setPen(QColor('#d4d4d4'))
+                painter.setFont(font)
+                painter.setPen(QColor(theme_colors.fg) if (theme_colors and hasattr(theme_colors, 'fg')) else QColor('#d4d4d4'))
                 painter.drawText(QRect(x_cur, y_cur, code_rect.width() - ln_width, line_h), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, l)
                 char_offset += len(l) + 1
+
             y_cur += line_h
             if y_cur > code_rect.bottom():
                 break

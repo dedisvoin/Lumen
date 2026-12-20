@@ -1,0 +1,11 @@
+// @name: ref struct field alias
+// @run: both
+// @out_lines:
+// | 9
+// | 9
+struct S { ref let x: i64; }
+let a = 5;
+let s = S{x: a};
+s.x = 9;
+echo a;
+echo s.x;

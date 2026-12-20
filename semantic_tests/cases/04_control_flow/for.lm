@@ -1,0 +1,9 @@
+// @name: for loop
+// @run: both
+// @out_lines:
+// | 0
+// | 1
+// | 2
+for (let i = 0; i < 3; i += 1;) {
+    echo i;
+}
