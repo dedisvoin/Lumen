@@ -1662,16 +1662,44 @@ struct ASTDeepAnalyzer {
     // основным путём для вызовов, уже разобранных execute().
     bool callNodeReturnsRef(Node* target, Context& ctx) {
         if (!target) return false;
-        while (target->type == NodeTypes::NodeScope)
-            target = static_cast<struct NodeScope*>(target)->node;
+        while (target->type == NodeTypes::NodeScope
+               || target->type == NodeTypes::NodeModifier) {
+            target = target->type == NodeTypes::NodeScope
+                ? static_cast<struct NodeScope*>(target)->node
+                : static_cast<struct NodeModifier*>(target)->node;
+            if (!target) return false;
+        }
         if (target->type != NodeTypes::NodeFunctionCall) return false;
         auto rit = resolved_calls.find(target);
         if (rit != resolved_calls.end() && rit->second
                 && rit->second->type == NodeTypes::NodeFunctionDeclaration)
             return static_cast<struct NodeFunctionDeclaration*>(rit->second)->returns_ref;
         auto* call = static_cast<struct NodeFunctionCall*>(target);
-        if (!call->callee || call->callee->type != NodeTypes::NodeVariable) return false;
-        const String& name = static_cast<struct NodeVariable*>(call->callee)->name;
+        Node* callee = call->callee;
+        while (callee && (callee->type == NodeTypes::NodeScope
+                          || callee->type == NodeTypes::NodeModifier)) {
+            callee = callee->type == NodeTypes::NodeScope
+                ? static_cast<struct NodeScope*>(callee)->node
+                : static_cast<struct NodeModifier*>(callee)->node;
+        }
+        if (!callee) return false;
+        // `obj.method()` — резолвим объявление метода по типу ресивера ДО
+        // выполнения вызова: `ref let r = obj.method();` проверяет адресуемость
+        // раньше, чем resolved_calls будет заполнен исполнением call-узла.
+        if (callee->type == NodeTypes::NodeMemberAccess) {
+            auto* ma = static_cast<struct NodeMemberAccess*>(callee);
+            String mname = memberNameNode(ma->r_node);
+            if (mname.empty()) return false;
+            const StructSymbol* sym = structSymForType(staticTypeOfExpr(ma->l_node, ctx));
+            if (!sym) return false;
+            auto mit = sym->methods.find(mname);
+            if (mit == sym->methods.end()) return false;
+            for (const Function& f : mit->second.functions)
+                if (f.returns_ref) return true;
+            return false;
+        }
+        if (callee->type != NodeTypes::NodeVariable) return false;
+        const String& name = static_cast<struct NodeVariable*>(callee)->name;
         if (!ctx.has_function_container(name)) return false;
         const FunctionContainer& fc = ctx.get_function_container(name);
         for (const Function& f : fc.functions)
