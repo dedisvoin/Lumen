@@ -161,6 +161,8 @@ struct Box {
     std::string  tname;
     std::string  ftype;   // P2-14: сигнатура функции-значения для typeof()
     std::string  dtype;   // объявленный тип аргумента, принесённый в ref-параметр (typeis)
+    std::string  rtype;   // реифицированное имя generic-структуры ("Number[f64]") для typeof;
+                          // tname остаётся базовым ("Number") для object(...), дюндеров и static-полей
 
     std::shared_ptr<std::map<std::string, Box>> sm;
     std::shared_ptr<std::map<std::string, std::string>> fdecl;
@@ -224,8 +226,10 @@ struct Box {
         return v;
     }
     static Box strct(const std::string& name, std::map<std::string, Box> f,
-                     std::map<std::string, std::string> fd = {}) {
+                     std::map<std::string, std::string> fd = {},
+                     const std::string& rtype = "") {
         Box v; v.t = T_STRUCT; v.tname = name;
+        v.rtype = rtype;
         v.sm = std::make_shared<std::map<std::string, Box>>(std::move(f));
         if (!fd.empty()) v.fdecl = std::make_shared<std::map<std::string, std::string>>(std::move(fd));
         return v;
@@ -1514,9 +1518,24 @@ static inline Box static_call(Ctx& ctx, const Box& owner, const std::string& nam
 static inline Box scope_field(Ctx& ctx, const Box& owner, const std::string& name) {
     if (is_type_box(owner)) {
         if (const Box* v = ctx.find(qualified_member(owner.s, name))) return *v;
+        const std::string base = base_type_name(owner.s);
+        if (base != owner.s)
+            if (const Box* v = ctx.find(qualified_member(base, name))) return *v;
         return Box::null();
     }
-    return field(owner, name);
+    Box f = field(owner, name);
+    if (f.t != Box::T_NULL) return f;
+    // Статические поля доступны и через экземпляр (`obj.Static`): они лежат
+    // в контексте под "Struct::field", а не в экземпляре. Реифицированные
+    // имена (`Number[f64]`) ищем также под базовым именем структуры.
+    const std::string tn = tyname(owner);
+    if (!tn.empty()) {
+        if (const Box* v = ctx.find(qualified_member(tn, name))) return *v;
+        const std::string base = base_type_name(tn);
+        if (base != tn)
+            if (const Box* v = ctx.find(qualified_member(base, name))) return *v;
+    }
+    return f;
 }
 // `p::op(args)` для namespace-ЗНАЧЕНИЯ (в том числе возвращённого из функции):
 // сначала ищем функцию в самом значении, затем — старую схему
@@ -1605,7 +1624,9 @@ static inline Box op_dispatch(char op, Ctx& ctx, Box l, Box r) {
     if (op == 'l' && is_type_box(l) && is_type_box(r))
         return Box::boo(typcontains(r.s, l.s) || (l.s == "StructType" && r.s == "TypeStruct") || (l.s == "TypeStruct" && r.s == "Type") || (l.s == "StructType" && r.s == "Type") || (r.s == "StructType" && l.s == "StructType") || (r.s == "TypeStruct" && l.s == "TypeStruct"));
     if (op == 'r' && is_type_box(l) && is_type_box(r))
-        return Box::boo(typcontains(l.s, r.s) || (l.s == "StructType" && r.s == "TypeStruct") || (l.s == "TypeStruct" && r.s == "Type") || (l.s == "StructType" && r.s == "Type"));
+        // `a >> b`: a помещается в b (каждый элемент a есть в b) — как
+        // Type::operator>> в analysis; раньше аргументы были переставлены.
+        return Box::boo(typcontains(r.s, l.s) || (l.s == "StructType" && r.s == "TypeStruct") || (l.s == "TypeStruct" && r.s == "Type") || (l.s == "StructType" && r.s == "Type"));
     // >> на типах: a >> b — каждый элемент a содержится в b (a ⊆ b)
     if (op == 'r' && l.t == Box::T_TYPE && r.t == Box::T_TYPE)
         return Box::boo(typcontains(r.s, l.s));
@@ -1742,6 +1763,23 @@ static inline std::string typename_of(const Box& t) {
     if (t.t == Box::T_STR)  return t.s;
     return "";
 }
+// Аргумент generic-типа: тип-значение даёт имя типа, value-аргумент — своё
+// печатное представление (`N[8]` → "8").
+static inline std::string type_arg_name(const Box& v) {
+    const std::string s = typename_of(v);
+    return s.empty() ? fmt(v) : s;
+}
+// `Number` + ["i64"] -> "Number[i64]" (для reified-имени в typeof).
+static inline std::string reified_type_name(const std::string& base,
+                                            std::vector<std::string> args) {
+    if (args.empty()) return base;
+    std::string s = base + "[";
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (i) s += ", ";
+        s += args[i];
+    }
+    return s + "]";
+}
 // a | b на типах — объединение (union) с дедупликацией: i32 | f32 | i32 -> "i32 | f32"
 static inline Box typunion(const Box& a, const Box& b) {
     std::string na = typename_of(a);
@@ -1846,7 +1884,7 @@ static inline Box typeof_dispatch(Ctx& ctx, Box v) {
     if (v.t == Box::T_STRUCT) {
         Box out;
         if (dunder_try(ctx, v.tname, "__typeof__", {v}, out)) return out;
-        return Box::typ(tyname(v));
+        return Box::typ(v.rtype.empty() ? tyname(v) : v.rtype);
     }
     return Box::typ(tyname(v));
 }

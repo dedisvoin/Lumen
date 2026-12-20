@@ -1,5 +1,5 @@
 // @name: Number generic struct static type aliases in returns and overloads
-// @run: -r
+// @run: both
 // @no_error
 // @out_lines:
 // | 30

@@ -1,5 +1,5 @@
 {
-  "name": "Run Lumen",
-  "commands": "lumenc -f @AT_FILE -noanalize -d",
+  "name": "Run Lumen (debug)",
+  "commands": "lumenc -f @AT_FILE -d -build",
   "type": "Other"
 }

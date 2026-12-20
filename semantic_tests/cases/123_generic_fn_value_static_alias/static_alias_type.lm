@@ -1,5 +1,5 @@
 // @name: generic struct value in a static type alias resolves to a reified type
-// @run: -r
+// @run: both
 // @no_error
 // @out_lines:
 // | N[i64]

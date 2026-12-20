@@ -115,6 +115,7 @@ struct CodeGenUnit {
     // РґРµС„РѕР»С‚РѕРІ РІ Р»РёС‚РµСЂР°Р»Р°С… (Р·РµСЂРєР°Р»Рѕ DeepAnalizer::materializeStruct).
     std::map<String, std::vector<std::pair<String, Node*>>> structFields;
     std::map<String, std::vector<std::pair<String, Node*>>> staticFields;
+    std::map<String, std::map<String, Node*>> staticFieldTypes;
     // объявленные типы полей: struct -> [(имя поля, type_node)] — для typeis(...) поля
     // на generic-структурах (сохраняем реифицированный тип на инстансе в литерале).
     std::map<String, std::vector<std::pair<String, Node*>>> structFieldTypes;
@@ -1024,6 +1025,14 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                     if (p == v->name) return v->name;      // C++-Р»РѕРєР°Р»СЊ (РїР°СЂР°РјРµС‚СЂ С„СѓРЅРєС†РёРё)
                 if (isRefVar(v->name))
                     return "rt::derefval(" + envVar() + ".get(" + quote(v->name) + "))";
+                // Неквалифицированная ссылка на статическое поле внутри метода
+                // (`Integer` вместо `Number::Integer`): поле лежит в контексте
+                // под полным ключом "Struct::field".
+                if (!curStructOwner.empty()) {
+                    String full = curStructOwner + String(U"::") + v->name;
+                    if (isStructStatic(full))
+                        return envVar() + ".get(" + quote(full) + ")";
+                }
                 if (!curNs.empty()) {
                     String full = curNs + "::" + v->name;
                     if (nsVars.find(full) != nsVars.end())
@@ -1290,6 +1299,23 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                     Node* e = n->expr;
                     while (e && e->type == NodeTypes::NodeScope)
                         e = static_cast<struct NodeScope*>(e)->node;
+                    // typeis(Struct::Static): объявленный тип статического поля
+                    // (например `Type`), а не рантайм-вид его значения.
+                    if (e && e->type == NodeTypes::NodeBinaryScopeResolution) {
+                        auto* sr = static_cast<struct NodeBinaryScopeResolution*>(e);
+                        Node* r = sr->r_node;
+                        while (r && r->type == NodeTypes::NodeScope)
+                            r = static_cast<struct NodeScope*>(r)->node;
+                        if (r && r->type == NodeTypes::NodeVariable) {
+                            String key = scopeLeftName(sr->l_node);
+                            String fnm = static_cast<struct NodeVariable*>(r)->name;
+                            auto fit = staticFieldTypes.find(key);
+                            if (fit != staticFieldTypes.end()) {
+                                auto tit = fit->second.find(fnm);
+                                if (tit != fit->second.end()) return emitExpr(tit->second);
+                            }
+                        }
+                    }
                     if (e && e->type == NodeTypes::NodeMemberAccess) {
                         auto* ma = static_cast<struct NodeMemberAccess*>(e);
                         Node* r = ma->r_node;
@@ -1336,6 +1362,12 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                     String targetExpr = "rt::Box::typ(" + quote(declaredTypeName(tgt)) + ")";
                     return "rt::cast_dispatch(" + envVar() + ", " + emitExpr(n->l_node) + ", " + targetExpr + ")";
                 }
+                if (tgt && tgt->type == NodeTypes::NodeBinaryScopeResolution) {
+                    // `x as Number::Integer`: цель — статическое поле-тип,
+                    // хранящееся в контексте под ключом "Struct::field".
+                    return "rt::cast_dispatch(" + envVar() + ", " + emitExpr(n->l_node)
+                         + ", " + emitExpr(tgt) + ")";
+                }
                 if (tgt && tgt->type == NodeTypes::NodeVariable) {
                     String tn = static_cast<struct NodeVariable*>(tgt)->name;
                     // Р¦РµР»СЊ: 1) generic-РїСЂРёРІСЏР·РєР° С‚РµРєСѓС‰РµР№ С„СѓРЅРєС†РёРё/СЃС‚СЂСѓРєС‚СѓСЂС‹ (`as T`);
@@ -1351,6 +1383,12 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                         targetExpr = String("rt::Box::typ(") + quote(tn) + ")";
                     return "rt::cast_dispatch(" + envVar() + ", " + emitExpr(n->l_node) + ", " + targetExpr + ")";
                 }
+                // Прочие выражения-типы (`N::Alias`, `typeof(x)`, вызов
+                // generic-фабрики): цель вычисляется в рантайме как Type-значение.
+                String targetExpr = emitExpr(tgt);
+                if (!tgt || targetExpr.find(String(U"/* TBD")) == std::u32string::npos)
+                    return "rt::cast_dispatch(" + envVar() + ", " + emitExpr(n->l_node)
+                         + ", " + targetExpr + ")";
                 return "/* TBD cast target */ rt::Box::null()";
             }
             case NodeTypes::NodeIf: {
@@ -1393,7 +1431,10 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                     member = static_cast<struct NodeVariable*>(r)->name;
                 else
                     member = String(U"?");
-                return "rt::field(" + emitExpr(n->l_node) + ", " + quote(member) + ")";
+                // `obj.StaticField`: статические поля структуры живут в
+                // контексте под ключом "Struct::field", а не в экземпляре.
+                return "rt::scope_field(" + envVar() + ", " + emitExpr(n->l_node)
+                     + ", " + quote(member) + ")";
             }
             case NodeTypes::NodeBinaryScopeResolution: {
                 auto* n = static_cast<struct NodeBinaryScopeResolution*>(node);
@@ -1465,6 +1506,20 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                                  || staticFields.count(tn) || structRefFields.count(tn);
                     if (known) typed_literal = false;
                 }
+                std::vector<String> genExprs;
+                for (Node* g : n->generics) genExprs.push_back(emitExpr(g));
+                // Реифицированное имя (`Number[i64]`) нужно только для typeof:
+                // tname остаётся базовым, чтобы object(...), дюндеры и
+                // статические поля продолжали работать по имени структуры.
+                String reified;
+                if (!typed_literal && !genExprs.empty()) {
+                    String args;
+                    for (size_t gi = 0; gi < genExprs.size(); ++gi) {
+                        if (gi) args += ", ";
+                        args += "rt::type_arg_name(" + genExprs[gi] + ")";
+                    }
+                    reified = "rt::reified_type_name(" + quote(tn) + ", {" + args + "})";
+                }
                 String s = typed_literal
                     ? "rt::strct_typed(" + emitExpr(n->type_expr)
                           + ", std::map<std::string, rt::Box>{"
@@ -1503,8 +1558,7 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                 if (sgit != structGenerics.end())
                     for (size_t gi = 0; gi < n->generics.size() && gi < sgit->second.size(); ++gi) {
                         const String& gname = sgit->second[gi];
-                        String gexpr = emitExpr(n->generics[gi]);
-                        genBind[gname] = gexpr;
+                        genBind[gname] = genExprs[gi];
                     }
                 std::map<String, String> savedGen = curGenericVars;
                 for (auto& gb : genBind) curGenericVars[gb.first] = gb.second;
@@ -1555,6 +1609,7 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                        + ", " + String(std::to_string(n->open_token.position.line + 1))
                        + ", " + String(std::to_string(n->open_token.position.index));
                 }
+                if (!reified.empty()) s += ", " + reified;
                 s += ")";
                 if (!refInits.empty()) {
                     String wrap = String(U"([&](){ auto __s=") + s + ";";
@@ -3670,6 +3725,7 @@ case NodeTypes::NodeStructDeclaration:
                     fieldModBits[full][vd->name] = modListBits(mod);
                     if (hasStaticMod(mod)) {
                         staticFields[full].push_back({vd->name, vd->value_node});
+                        if (vd->type_node) staticFieldTypes[full][vd->name] = vd->type_node;
                         return;
                     }
                     if (mod.find(String(U"ref")) != std::u32string::npos) structRefFields[full].push_back(vd->name);
