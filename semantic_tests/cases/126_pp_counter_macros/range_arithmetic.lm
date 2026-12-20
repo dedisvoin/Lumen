@@ -1,0 +1,20 @@
+// @name: pp condition supports arithmetic and bare counter substitution
+// @run: both
+// @out_lines:
+// | 3
+// | 10
+// | 12
+#macro gen_arith(a, b) {
+    #counter I = a;
+    {
+    #while (#get_counter(I) <= b - 1) {
+        I + 10
+        #if (#get_counter(I) != b - 1) {,}
+        #inc I;
+    }
+    }
+}
+let a: Array:[i64] = gen_arith(0, 3);
+echo sizeof(a);
+echo a[0];
+echo a[2];

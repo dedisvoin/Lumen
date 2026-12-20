@@ -1,0 +1,12 @@
+// @name: while iteration limit protects from infinite loops
+// @run: -r
+// @error: error[211]
+
+
+
+#counter I = 0;
+#while (#get_counter(I) >= 0) {
+    #inc I;
+}
+let x = 1;
+echo x;

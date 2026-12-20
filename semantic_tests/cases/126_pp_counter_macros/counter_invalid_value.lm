@@ -1,0 +1,9 @@
+// @name: counter initializer must be an integer
+// @run: -r
+// @error: error[209]
+
+
+
+#counter I = foo;
+let x = 1;
+echo x;

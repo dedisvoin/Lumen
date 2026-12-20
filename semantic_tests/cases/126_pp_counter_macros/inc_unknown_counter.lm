@@ -1,0 +1,9 @@
+// @name: inc of undeclared counter is an error
+// @run: -r
+// @error: error[208]
+
+
+
+#inc I;
+let x = 1;
+echo x;

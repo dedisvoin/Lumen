@@ -14,6 +14,9 @@
 #define MAX_MACRO_ARGS 10
 #define MAX_MACRO_RECURSION_DEPTH 10
 
+// Защита от бесконечного #while на этапе препроцессинга
+#define MAX_PP_WHILE_ITERATIONS 1024
+
 // unsafe macro
 // This macro marks a function as unsafe, meaning
 // that is function can cause undefined behavior.

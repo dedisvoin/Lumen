@@ -1,0 +1,21 @@
+// @name: pp counter initializer resolves a #define argument
+// @run: both
+// @out_lines:
+// | 3
+// | 1
+// | 3
+#define START = 1;
+#macro generate_list(a, b) {
+    #counter I = a;
+    {
+    #while (#get_counter(I) <= b) {
+        I
+        #if (#get_counter(I) != b) {,}
+        #inc I;
+    }
+    }
+}
+let a: Array:[i64] = generate_list(START, 3);
+echo sizeof(a);
+echo a[0];
+echo a[2];

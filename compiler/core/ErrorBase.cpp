@@ -549,6 +549,44 @@ namespace PREPROCESSOR_ERRORS {
             .withCode(36)
             .withHint("Provide at least one token inside '@(' and ')'.");
     }
+
+    BaseError COUNTER_ALREADY_DECLARED(const Token token, const Token predeclared_line_token) noexcept {
+        return BaseError("Preprocessor counter already declared: " + token.value, token)
+            .withType(MessageType::PreprocessorError)
+            .withCode(207)
+            .withHint("A counter name may be declared once per macro expansion.")
+            .withSubError("Declared here", predeclared_line_token);
+    }
+
+    BaseError COUNTER_NOT_FOUND(const Token token) noexcept {
+        return BaseError("Preprocessor counter not found: " + token.value, token)
+            .withType(MessageType::PreprocessorError)
+            .withCode(208)
+            .withHint("Declare it first with #counter <name> = <integer expression>;");
+    }
+
+    BaseError COUNTER_INVALID_VALUE(const Token token) noexcept {
+        return BaseError("Preprocessor counter initializer expects an integer, but found " + token.value, token)
+            .withType(MessageType::PreprocessorError)
+            .withCode(209)
+            .withHint("Integer literals, #get_counter(...), #define names and + - * / are allowed.");
+    }
+
+    BaseError CONDITION_INVALID(const Token token, const String& message) noexcept {
+        return BaseError("Invalid preprocessor condition: " + message, token)
+            .withType(MessageType::PreprocessorError)
+            .withCode(210)
+            .withHint("Use integer literals, #get_counter(name), + - * / and comparisons.");
+    }
+
+    BaseError WHILE_ITERATION_LIMIT(const Token token, const int limit) noexcept {
+        auto err = BaseError("#while iteration limit exceeded", token)
+            .withType(MessageType::PreprocessorError)
+            .withCode(211)
+            .withHint("Make sure #inc changes the counter used in the #while condition.");
+        err.special_message = String("Limit: ") + String(limit);
+        return err;
+    }
 }
 
 struct ErrorContainer {

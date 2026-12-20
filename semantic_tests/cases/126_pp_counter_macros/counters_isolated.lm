@@ -1,0 +1,27 @@
+// @name: counters are fresh for every macro invocation
+// @run: both
+// @out_lines:
+// | 3
+// | 0
+// | 2
+// | 3
+// | 10
+// | 12
+#macro generate_list(a, b) {
+    #counter I = a;
+    {
+    #while (#get_counter(I) <= b) {
+        I
+        #if (#get_counter(I) != b) {,}
+        #inc I;
+    }
+    }
+}
+let a: Array:[i64] = generate_list(0, 2);
+let b: Array:[i64] = generate_list(10, 12);
+echo sizeof(a);
+echo a[0];
+echo a[2];
+echo sizeof(b);
+echo b[0];
+echo b[2];

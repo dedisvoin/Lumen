@@ -1,0 +1,12 @@
+// @name: malformed condition is diagnosed
+// @run: -r
+// @error: error[210]
+
+
+
+#counter I = 0;
+#if (#get_counter(I) < ) {
+    let x = 1;
+}
+let y = 2;
+echo y;

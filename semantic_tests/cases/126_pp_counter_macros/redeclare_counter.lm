@@ -1,0 +1,10 @@
+// @name: counter redeclaration is an error
+// @run: -r
+// @error: error[207]
+
+
+
+#counter I = 0;
+#counter I = 1;
+let x = 1;
+echo x;

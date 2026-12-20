@@ -36,6 +36,22 @@ struct Define {
     std::vector<Token> tokens;
 };
 
+// Compile-time счётчики: живут в рамках одного раскрытия макроса и не текут
+// между вызовами. Используются #counter/#inc/#get_counter и value-#if/#while.
+struct PPCounter {
+    Token name_token;
+    long long value;
+};
+
+struct PPCounterEnv {
+    std::vector<PPCounter> counters;
+
+    PPCounter* find(const String& name) noexcept {
+        for (auto& c : counters) if (c.name_token.value == name) return &c;
+        return nullptr;
+    }
+};
+
 struct Include {
     Token file_path_token;
 };
@@ -104,6 +120,232 @@ struct Preprocessor {
     // (mirrors ASTGenerator::reportError) instead of printing and exiting.
     inline void reportError(const BaseError& err) noexcept {
         error_container.addError(err);
+    }
+
+    //////////////////////////////////////////////////////////////////////////////////////////////////
+    /// Compile-time вычислитель целочисленных условий для #counter/#if/#while.
+    /// Лексер даёт многосимвольные операторы парой токенов ("<=" -> '<','='),
+    /// поэтому здесь они склеиваются так же, как в ASTGenerator::multiCharOperator.
+    //////////////////////////////////////////////////////////////////////////////////////////////////
+    void ppCondError(bool& ok, const Token& tok, const String& message) noexcept {
+        if (!ok) return;
+        reportError(PREPROCESSOR_ERRORS::CONDITION_INVALID(tok, message));
+        ok = false;
+    }
+
+    String ppPeekOp(const std::vector<Token>& toks, size_t pos) const noexcept {
+        if (pos >= toks.size() || toks[pos].type != TypeOfToken::OPERATOR) return "";
+        String op = toks[pos].value;
+        if (pos + 1 < toks.size() && toks[pos + 1].type == TypeOfToken::OPERATOR) {
+            String two = op + toks[pos + 1].value;
+            if (two == "==" || two == "!=" || two == "<=" || two == ">=") return two;
+        }
+        return op;
+    }
+
+    bool ppConsumeOp(const std::vector<Token>& toks, size_t& pos, const String& op) const noexcept {
+        String got = ppPeekOp(toks, pos);
+        if (got != op) return false;
+        pos += (got.size() == 2 ? 2 : 1);
+        return true;
+    }
+
+    long long ppParsePrimary(const std::vector<Token>& toks, size_t& pos, PPCounterEnv* env, int def_depth, bool& ok) noexcept {
+        if (!ok) return 0;
+        if (pos >= toks.size()) {
+            ppCondError(ok, toks.empty() ? Token() : toks.back(), "unexpected end of condition");
+            return 0;
+        }
+        const Token t = toks[pos];
+
+        if (t.type == TypeOfToken::NUMBER) {
+            if (t.value.to_utf8().find('.') != std::string::npos) {
+                ppCondError(ok, t, "integer required");
+                return 0;
+            }
+            pos++;
+            return std::strtoll(t.value.to_utf8().c_str(), nullptr, 0);
+        }
+
+        if (t.type == TypeOfToken::DIRECTIVE && t.value == "get_counter") {
+            pos++;
+            if (pos >= toks.size() || toks[pos].type != TypeOfToken::BRACE_LEFT) {
+                ppCondError(ok, t, "expected '(' after #get_counter");
+                return 0;
+            }
+            pos++;
+            if (pos >= toks.size() || toks[pos].type != TypeOfToken::LITERAL) {
+                ppCondError(ok, t, "expected counter name inside #get_counter");
+                return 0;
+            }
+            Token name = toks[pos];
+            pos++;
+            if (pos >= toks.size() || toks[pos].type != TypeOfToken::BRACE_RIGHT) {
+                ppCondError(ok, t, "expected ')' after counter name");
+                return 0;
+            }
+            pos++;
+            PPCounter* c = env ? env->find(name.value) : nullptr;
+            if (!c) {
+                reportError(PREPROCESSOR_ERRORS::COUNTER_NOT_FOUND(name));
+                ok = false;
+                return 0;
+            }
+            return c->value;
+        }
+
+        if (t.type == TypeOfToken::BRACE_LEFT) {
+            pos++;
+            long long v = ppParseCompare(toks, pos, env, def_depth, ok);
+            if (!ok) return 0;
+            if (pos >= toks.size() || toks[pos].type != TypeOfToken::BRACE_RIGHT) {
+                ppCondError(ok, t, "expected ')'");
+                return 0;
+            }
+            pos++;
+            return v;
+        }
+
+        if (t.type == TypeOfToken::LITERAL) {
+            PPCounter* c = env ? env->find(t.value) : nullptr;
+            if (c) {
+                pos++;
+                return c->value;
+            }
+            for (auto& d : defines) {
+                if (d.name_token.value == t.value) {
+                    if (def_depth > MAX_DEFINE_RECURSION_DEPTH) {
+                        ppCondError(ok, t, "define recursion limit in condition");
+                        return 0;
+                    }
+                    pos++;
+                    size_t inner_pos = 0;
+                    return ppParseCompare(d.tokens, inner_pos, env, def_depth + 1, ok);
+                }
+            }
+            reportError(PREPROCESSOR_ERRORS::COUNTER_INVALID_VALUE(t));
+            ok = false;
+            return 0;
+        }
+
+        ppCondError(ok, t, "unexpected token '" + t.value + "'");
+        pos++;
+        return 0;
+    }
+
+    long long ppParseUnary(const std::vector<Token>& toks, size_t& pos, PPCounterEnv* env, int def_depth, bool& ok) noexcept {
+        if (!ok) return 0;
+        if (ppConsumeOp(toks, pos, "+")) return ppParseUnary(toks, pos, env, def_depth, ok);
+        if (ppConsumeOp(toks, pos, "-")) return -ppParseUnary(toks, pos, env, def_depth, ok);
+        return ppParsePrimary(toks, pos, env, def_depth, ok);
+    }
+
+    long long ppParseMul(const std::vector<Token>& toks, size_t& pos, PPCounterEnv* env, int def_depth, bool& ok) noexcept {
+        long long left = ppParseUnary(toks, pos, env, def_depth, ok);
+        while (ok) {
+            if (ppConsumeOp(toks, pos, "*")) { left *= ppParseUnary(toks, pos, env, def_depth, ok); continue; }
+            if (ppConsumeOp(toks, pos, "/")) {
+                long long right = ppParseUnary(toks, pos, env, def_depth, ok);
+                if (!ok) return 0;
+                if (right == 0) { ppCondError(ok, toks.empty() ? Token() : toks.back(), "division by zero"); return 0; }
+                left /= right;
+                continue;
+            }
+            if (ppConsumeOp(toks, pos, "%")) {
+                long long right = ppParseUnary(toks, pos, env, def_depth, ok);
+                if (!ok) return 0;
+                if (right == 0) { ppCondError(ok, toks.empty() ? Token() : toks.back(), "division by zero"); return 0; }
+                left %= right;
+                continue;
+            }
+            break;
+        }
+        return left;
+    }
+
+    long long ppParseAdd(const std::vector<Token>& toks, size_t& pos, PPCounterEnv* env, int def_depth, bool& ok) noexcept {
+        long long left = ppParseMul(toks, pos, env, def_depth, ok);
+        while (ok) {
+            if (ppConsumeOp(toks, pos, "+")) { left += ppParseMul(toks, pos, env, def_depth, ok); continue; }
+            if (ppConsumeOp(toks, pos, "-")) { left -= ppParseMul(toks, pos, env, def_depth, ok); continue; }
+            break;
+        }
+        return left;
+    }
+
+    long long ppParseCompare(const std::vector<Token>& toks, size_t& pos, PPCounterEnv* env, int def_depth, bool& ok) noexcept {
+        long long left = ppParseAdd(toks, pos, env, def_depth, ok);
+        if (!ok) return 0;
+        String op = ppPeekOp(toks, pos);
+        if (op != "==" && op != "!=" && op != "<=" && op != ">=" && op != "<" && op != ">") return left;
+        pos += (op.size() == 2 ? 2 : 1);
+        long long right = ppParseAdd(toks, pos, env, def_depth, ok);
+        if (!ok) return 0;
+        if (op == "==") return left == right;
+        if (op == "!=") return left != right;
+        if (op == "<")  return left < right;
+        if (op == "<=") return left <= right;
+        if (op == ">")  return left > right;
+        return left >= right;
+    }
+
+    bool ppEvalCondition(const std::vector<Token>& toks, PPCounterEnv* env, const Token& err_token) noexcept {
+        if (toks.empty()) {
+            reportError(PREPROCESSOR_ERRORS::CONDITION_INVALID(err_token, "empty condition"));
+            return false;
+        }
+        size_t pos = 0;
+        bool ok = true;
+        long long value = ppParseCompare(toks, pos, env, 0, ok);
+        if (ok && pos < toks.size()) {
+            ppCondError(ok, toks[pos], "unexpected token '" + toks[pos].value + "'");
+        }
+        return ok && value != 0;
+    }
+
+    // Читает токены между '(' и ')' / '{' и '}', отслеживая вложенность.
+    static std::vector<Token> ppReadParenBody(Walker& walker) noexcept {
+        std::vector<Token> body;
+        int depth = 1;
+        while (!walker.CheckType(TypeOfToken::END_OF_FILE) && !walker.isOuted() && depth > 0) {
+            if (walker.CheckType(TypeOfToken::BRACE_LEFT)) depth++;
+            else if (walker.CheckType(TypeOfToken::BRACE_RIGHT)) {
+                depth--;
+                if (depth == 0) break;
+            }
+            body.push_back(walker.safeGet());
+            walker.Next();
+        }
+        return body;
+    }
+
+    static std::vector<Token> ppReadCurveBody(Walker& walker) noexcept {
+        std::vector<Token> body;
+        int depth = 1;
+        while (!walker.CheckType(TypeOfToken::END_OF_FILE) && !walker.isOuted() && depth > 0) {
+            if (walker.CheckType(TypeOfToken::BRACE_LEFT_CURVE)) depth++;
+            else if (walker.CheckType(TypeOfToken::BRACE_RIGHT_CURVE)) {
+                depth--;
+                if (depth == 0) break;
+            }
+            body.push_back(walker.safeGet());
+            walker.Next();
+        }
+        return body;
+    }
+
+    // Голое имя счётчика в потоке заменяется NUMBER с текущим значением.
+    void ppEmitToken(std::vector<Token>& out, const Token& token, PPCounterEnv* env) noexcept {
+        if (env && token.type == TypeOfToken::LITERAL) {
+            PPCounter* c = env->find(token.value);
+            if (c) {
+                Token num(TypeOfToken::NUMBER, std::to_string(c->value), token.position);
+                num.position.size = (int)num.value.size();
+                out.push_back(num);
+                return;
+            }
+        }
+        out.push_back(token);
     }
 
     //////////////////////////////////////////////////////////////////////////////////////////////////
@@ -399,7 +641,9 @@ struct Preprocessor {
         return tokens;
     }
 
-    std::vector<Token> expandDirectives(const std::vector<Token>& tokens, int depth) {
+    std::vector<Token> expandDirectives(const std::vector<Token>& tokens, int depth, PPCounterEnv* counters = nullptr) {
+        PPCounterEnv local_env;
+        PPCounterEnv* env = counters ? counters : &local_env;
         std::vector<Token> open_tokens;
         auto walker = Walker(tokens);
 
@@ -560,20 +804,20 @@ struct Preprocessor {
                 if (is_ifndef) condition = !condition;
 
                 if (condition) {
-                    auto expanded = expandDirectives(if_body, depth);
+                    auto expanded = expandDirectives(if_body, depth, env);
                     open_tokens.insert(open_tokens.end(), expanded.begin(), expanded.end());
                 } else {
                     bool executed = false;
                     for (auto& [elif_name, elif_body] : elif_blocks) {
                         if (isDefined(elif_name)) {
-                            auto expanded = expandDirectives(elif_body, depth);
+                            auto expanded = expandDirectives(elif_body, depth, env);
                             open_tokens.insert(open_tokens.end(), expanded.begin(), expanded.end());
                             executed = true;
                             break;
                         }
                     }
                     if (!executed && has_else) {
-                        auto expanded = expandDirectives(else_body, depth);
+                        auto expanded = expandDirectives(else_body, depth, env);
                         open_tokens.insert(open_tokens.end(), expanded.begin(), expanded.end());
                     }
                 }
@@ -631,7 +875,7 @@ struct Preprocessor {
                     }
                 }
 
-                defines.push_back({define_identifier, expandDirectives(define_tokens, 0)});
+                defines.push_back({define_identifier, expandDirectives(define_tokens, 0, env)});
                 defines_seen++;
                 continue;
             }
@@ -848,7 +1092,7 @@ struct Preprocessor {
                     }
 
                     // Раскрываем содержимое
-                    auto expanded_group = expandDirectives(group, depth);
+                    auto expanded_group = expandDirectives(group, depth, env);
                     // Склеиваем $$ внутри
                     auto concatted_group = concatTokens(expanded_group);
 
@@ -872,7 +1116,7 @@ struct Preprocessor {
                 auto next_tok = walker.safeGet();
                 walker.Next();
 
-                auto expanded = expandDirectives({next_tok}, depth);
+                auto expanded = expandDirectives({next_tok}, depth, env);
 
                 String str_value;
                 for (size_t i = 0; i < expanded.size(); i++) {
@@ -889,13 +1133,170 @@ struct Preprocessor {
                 continue;
             }
 
+            // ---------- #counter <name> = <integer expression>; ----------
+            if (token.type == TypeOfToken::DIRECTIVE && token.value == "counter") {
+                walker.Next();
+                if (!walker.CheckType(TypeOfToken::LITERAL)) {
+                    reportError(PREPROCESSOR_ERRORS::WAITING("expected counter name", walker.safeGet(), "<name>", "#counter <name> = <integer expression>;"));
+                    while (!walker.Check(TypeOfToken::OPERATOR, ";") && !walker.CheckType(TypeOfToken::END_OF_FILE) && !walker.isOuted()) walker.Next();
+                    if (walker.Check(TypeOfToken::OPERATOR, ";")) walker.Next();
+                    continue;
+                }
+                Token counter_name = walker.safeGet();
+                walker.Next();
+                if (!walker.Check(TypeOfToken::OPERATOR, "=")) {
+                    reportError(PREPROCESSOR_ERRORS::WAITING("expected '='", walker.safeGet(), "=", "#counter <name> = <integer expression>;"));
+                    while (!walker.Check(TypeOfToken::OPERATOR, ";") && !walker.CheckType(TypeOfToken::END_OF_FILE) && !walker.isOuted()) walker.Next();
+                    if (walker.Check(TypeOfToken::OPERATOR, ";")) walker.Next();
+                    continue;
+                }
+                walker.Next();
+                std::vector<Token> init_tokens;
+                while (!walker.Check(TypeOfToken::OPERATOR, ";") && !walker.CheckType(TypeOfToken::END_OF_FILE) && !walker.isOuted()) {
+                    init_tokens.push_back(walker.safeGet());
+                    walker.Next();
+                }
+                if (walker.Check(TypeOfToken::OPERATOR, ";")) walker.Next();
+                else reportError(PREPROCESSOR_ERRORS::WAITING("expected ';'", walker.safeGet(), ";", "#counter <name> = <integer expression>;"));
+
+                PPCounter* existing = env->find(counter_name.value);
+                if (existing) {
+                    reportError(PREPROCESSOR_ERRORS::COUNTER_ALREADY_DECLARED(counter_name, existing->name_token));
+                    continue;
+                }
+                size_t pos = 0;
+                bool ok = true;
+                long long value = ppParseCompare(init_tokens, pos, env, 0, ok);
+                if (ok && pos < init_tokens.size()) {
+                    ppCondError(ok, init_tokens[pos], "unexpected token '" + init_tokens[pos].value + "'");
+                }
+                if (ok) env->counters.push_back({counter_name, value});
+                continue;
+            }
+
+            // ---------- #inc <name>; ----------
+            if (token.type == TypeOfToken::DIRECTIVE && token.value == "inc") {
+                walker.Next();
+                if (!walker.CheckType(TypeOfToken::LITERAL)) {
+                    reportError(PREPROCESSOR_ERRORS::WAITING("expected counter name", walker.safeGet(), "<name>", "#inc <name>;"));
+                    while (!walker.Check(TypeOfToken::OPERATOR, ";") && !walker.CheckType(TypeOfToken::END_OF_FILE) && !walker.isOuted()) walker.Next();
+                    if (walker.Check(TypeOfToken::OPERATOR, ";")) walker.Next();
+                    continue;
+                }
+                Token counter_name = walker.safeGet();
+                walker.Next();
+                if (walker.Check(TypeOfToken::OPERATOR, ";")) walker.Next();
+                else {
+                    reportError(PREPROCESSOR_ERRORS::WAITING("expected ';'", walker.safeGet(), ";", "#inc <name>;"));
+                    while (!walker.Check(TypeOfToken::OPERATOR, ";") && !walker.CheckType(TypeOfToken::END_OF_FILE) && !walker.isOuted()) walker.Next();
+                    if (walker.Check(TypeOfToken::OPERATOR, ";")) walker.Next();
+                }
+                PPCounter* counter = env->find(counter_name.value);
+                if (counter) counter->value++;
+                else reportError(PREPROCESSOR_ERRORS::COUNTER_NOT_FOUND(counter_name));
+                continue;
+            }
+
+            // ---------- #if (<condition>) { ... } [#else { ... }] ----------
+            if (token.type == TypeOfToken::DIRECTIVE && token.value == "if") {
+                Token if_token = token;
+                walker.Next();
+                if (!walker.CheckType(TypeOfToken::BRACE_LEFT)) {
+                    reportError(PREPROCESSOR_ERRORS::WAITING("expected '('", walker.safeGet(), "(", "#if (<condition>) { ... }"));
+                    continue;
+                }
+                walker.Next();
+                auto condition = ppReadParenBody(walker);
+                if (!walker.CheckType(TypeOfToken::BRACE_RIGHT)) {
+                    reportError(PREPROCESSOR_ERRORS::WAITING("expected ')'", walker.safeGet(), ")", "#if (<condition>) { ... }"));
+                    continue;
+                }
+                walker.Next();
+                if (!walker.CheckType(TypeOfToken::BRACE_LEFT_CURVE)) {
+                    reportError(PREPROCESSOR_ERRORS::WAITING("expected '{'", walker.safeGet(), "{", "#if (<condition>) { ... }"));
+                    continue;
+                }
+                walker.Next();
+                auto then_body = ppReadCurveBody(walker);
+                if (!walker.CheckType(TypeOfToken::BRACE_RIGHT_CURVE)) {
+                    reportError(PREPROCESSOR_ERRORS::WAITING("expected '}'", walker.safeGet(), "}", "#if (<condition>) { ... }"));
+                    continue;
+                }
+                walker.Next();
+
+                std::vector<Token> else_body;
+                bool has_else = false;
+                if (walker.safeGet().type == TypeOfToken::DIRECTIVE && walker.safeGet().value == "else") {
+                    walker.Next();
+                    if (!walker.CheckType(TypeOfToken::BRACE_LEFT_CURVE)) {
+                        reportError(PREPROCESSOR_ERRORS::WAITING("expected '{'", walker.safeGet(), "{", "#else { ... }"));
+                        continue;
+                    }
+                    walker.Next();
+                    else_body = ppReadCurveBody(walker);
+                    if (!walker.CheckType(TypeOfToken::BRACE_RIGHT_CURVE)) {
+                        reportError(PREPROCESSOR_ERRORS::WAITING("expected '}'", walker.safeGet(), "}", "#else { ... }"));
+                        continue;
+                    }
+                    walker.Next();
+                    has_else = true;
+                }
+
+                bool condition_true = ppEvalCondition(condition, env, if_token);
+                const auto& chosen = condition_true ? then_body : else_body;
+                if (condition_true || has_else) {
+                    auto expanded = expandDirectives(chosen, depth, env);
+                    open_tokens.insert(open_tokens.end(), expanded.begin(), expanded.end());
+                }
+                continue;
+            }
+
+            // ---------- #while (<condition>) { ... } ----------
+            if (token.type == TypeOfToken::DIRECTIVE && token.value == "while") {
+                Token while_token = token;
+                walker.Next();
+                if (!walker.CheckType(TypeOfToken::BRACE_LEFT)) {
+                    reportError(PREPROCESSOR_ERRORS::WAITING("expected '('", walker.safeGet(), "(", "#while (<condition>) { ... }"));
+                    continue;
+                }
+                walker.Next();
+                auto condition = ppReadParenBody(walker);
+                if (!walker.CheckType(TypeOfToken::BRACE_RIGHT)) {
+                    reportError(PREPROCESSOR_ERRORS::WAITING("expected ')'", walker.safeGet(), ")", "#while (<condition>) { ... }"));
+                    continue;
+                }
+                walker.Next();
+                if (!walker.CheckType(TypeOfToken::BRACE_LEFT_CURVE)) {
+                    reportError(PREPROCESSOR_ERRORS::WAITING("expected '{'", walker.safeGet(), "{", "#while (<condition>) { ... }"));
+                    continue;
+                }
+                walker.Next();
+                auto body = ppReadCurveBody(walker);
+                if (!walker.CheckType(TypeOfToken::BRACE_RIGHT_CURVE)) {
+                    reportError(PREPROCESSOR_ERRORS::WAITING("expected '}'", walker.safeGet(), "}", "#while (<condition>) { ... }"));
+                    continue;
+                }
+                walker.Next();
+
+                int iteration = 0;
+                for (; iteration < MAX_PP_WHILE_ITERATIONS; iteration++) {
+                    if (!ppEvalCondition(condition, env, while_token)) break;
+                    auto expanded = expandDirectives(body, depth, env);
+                    open_tokens.insert(open_tokens.end(), expanded.begin(), expanded.end());
+                }
+                if (iteration == MAX_PP_WHILE_ITERATIONS) {
+                    reportError(PREPROCESSOR_ERRORS::WHILE_ITERATION_LIMIT(while_token, MAX_PP_WHILE_ITERATIONS));
+                }
+                continue;
+            }
+
             if (inDefines(token, defines)) {
                 if (depth > MAX_DEFINE_RECURSION_DEPTH) {
                     reportError(PREPROCESSOR_ERRORS::DEFINE_RECURSION_LIMIT("define recursion limit exceeded", token, depth));
                     walker.Next();
                     continue;
                 }
-                auto opened_define_tokens = expandDirectives(getDefineTokens(token, defines), depth + 1);
+                auto opened_define_tokens = expandDirectives(getDefineTokens(token, defines), depth + 1, env);
                 open_tokens.insert(open_tokens.end(), opened_define_tokens.begin(), opened_define_tokens.end());
                 walker.Next();
                 continue;
@@ -1063,12 +1464,15 @@ struct Preprocessor {
                 }
 
                 auto pasted_body = concatTokens(substituted_body);
-                auto expanded_body = expandDirectives(pasted_body, depth + 1);
+                // Счётчики изолированы на одно раскрытие макроса: повторный вызов
+                // начинается с чистой таблицы и не видит значения прошлого вызова.
+                PPCounterEnv macro_counters;
+                auto expanded_body = expandDirectives(pasted_body, depth + 1, &macro_counters);
                 open_tokens.insert(open_tokens.end(), expanded_body.begin(), expanded_body.end());
                 continue;
             }
 
-            open_tokens.push_back(token);
+            ppEmitToken(open_tokens, token, env);
             walker.Next();
         }
         return open_tokens;

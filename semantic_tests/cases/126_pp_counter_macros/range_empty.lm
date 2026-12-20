@@ -1,0 +1,16 @@
+// @name: pp counters generate empty range when a > b
+// @run: both
+// @out_lines:
+// | 0
+#macro generate_list(a, b) {
+    #counter I = a;
+    {
+    #while (#get_counter(I) <= b) {
+        I
+        #if (#get_counter(I) != b) {,}
+        #inc I;
+    }
+    }
+}
+let a: Array:[i64] = generate_list(5, 3);
+echo sizeof(a);

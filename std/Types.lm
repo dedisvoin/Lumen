@@ -50,7 +50,7 @@ final strict let CallableObject: Type = Func;
 //? копирующий foreach цикл по любому обьекту
 //? у которого реализована перегрузка __of__
 #macro foreach(box, iterable) {
-    for (strict let box: iterable.T; of iterable;)
+    for (let box; of iterable;)
 }
 
 //? не копирующий foreach цикл по любому обьекту
@@ -59,6 +59,16 @@ final strict let CallableObject: Type = Func;
     for (ref let box; of iterable;)
 }
 
+#macro range(a, b) {
+    #counter I = a;
+    {
+    #while (#get_counter(I) <= b) {
+        I
+        #if (#get_counter(I) != b) {,}
+        #inc I;
+    }
+    }
+} 
 
 /*? 
 Обёртка "compile-time" результата: значение и его тип.

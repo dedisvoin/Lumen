@@ -1,0 +1,24 @@
+// @name: pp counters generate inclusive range 0..3
+// @run: both
+// @out_lines:
+// | 4
+// | 0
+// | 1
+// | 2
+// | 3
+#macro generate_list(a, b) {
+    #counter I = a;
+    {
+    #while (#get_counter(I) <= b) {
+        I
+        #if (#get_counter(I) != b) {,}
+        #inc I;
+    }
+    }
+}
+let a: Array:[i64] = generate_list(0, 3);
+echo sizeof(a);
+echo a[0];
+echo a[1];
+echo a[2];
+echo a[3];

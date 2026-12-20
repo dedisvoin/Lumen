@@ -1,0 +1,9 @@
+// @name: get_counter on undeclared counter is an error
+// @run: -r
+// @error: error[208]
+
+
+
+#counter I = #get_counter(Nope);
+let x = 1;
+echo x;
