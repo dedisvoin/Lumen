@@ -587,6 +587,43 @@ namespace PREPROCESSOR_ERRORS {
         err.special_message = String("Limit: ") + String(limit);
         return err;
     }
+
+    BaseError PP_ERROR_DIRECTIVE(const Token token, const String& msg) noexcept {
+        return BaseError(msg, token)
+            .withType(MessageType::PreprocessorError)
+            .withCode(212)
+            .withHint("Fix the condition or remove the #error directive.");
+    }
+
+    BaseError PP_WARNING_DIRECTIVE(const Token token, const String& msg) noexcept {
+        auto err = BaseError(msg, token)
+            .withType(MessageType::Warning)
+            .withCode(213)
+            .asWarning();
+        err.special_message = msg;
+        return err;
+    }
+
+    BaseError PP_BREAK_OUTSIDE_LOOP(const Token token) noexcept {
+        return BaseError("#break is not allowed outside of a #while/#foreach", token)
+            .withType(MessageType::PreprocessorError)
+            .withCode(214)
+            .withHint("Use #break only inside a #while or #foreach block.");
+    }
+
+    BaseError PP_CONTINUE_OUTSIDE_LOOP(const Token token) noexcept {
+        return BaseError("#continue is not allowed outside of a #while/#foreach", token)
+            .withType(MessageType::PreprocessorError)
+            .withCode(215)
+            .withHint("Use #continue only inside a #while or #foreach block.");
+    }
+
+    BaseError PP_FOREACH_INVALID(const Token token, const String& message) noexcept {
+        return BaseError("Invalid #foreach: " + message, token)
+            .withType(MessageType::PreprocessorError)
+            .withCode(216)
+            .withHint("Syntax: #foreach (name in iterable) { ... }");
+    }
 }
 
 struct ErrorContainer {

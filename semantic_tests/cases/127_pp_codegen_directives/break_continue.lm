@@ -1,0 +1,18 @@
+﻿// @name: #break and #continue in #while
+// @run: both
+// @out_lines:
+// | 1
+// | 2
+// | 4
+// | 5
+
+#macro m() {
+#counter I = 0;
+#while (#get_counter(I) < 10) {
+#inc I;
+#if (#get_counter(I) == 3) { #continue }
+#if (#get_counter(I) == 6) { #break }
+I
+}
+}
+m()

@@ -1,0 +1,13 @@
+// @name: include provides macro+define used with ifdef/if
+// @run: both
+// @out_lines:
+// | 7
+// | 8
+// | ok
+
+#include "semantic_tests/cases/128_pp_directives_combo/combo_header2.inc"
+#include "semantic_tests/cases/128_pp_directives_combo/combo_header2.inc"
+
+echo ADD1(6);
+echo BASE2;
+#ifdef BASE2 { echo "ok"; }

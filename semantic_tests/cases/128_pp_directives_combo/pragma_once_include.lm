@@ -1,0 +1,11 @@
+// @name: #pragma once prevents double include side effects
+// @run: both
+// @out_lines:
+// | 42
+// | 42
+
+#include "semantic_tests/cases/128_pp_directives_combo/once_lib.inc"
+#include "semantic_tests/cases/128_pp_directives_combo/once_lib.inc"
+
+echo ONCE_VAL;
+echo ONCE_VAL;

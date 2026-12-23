@@ -1,0 +1,23 @@
+// @name: #ifdef/#elifdef mixed with #if #defined and counter
+// @run: both
+// @out_lines:
+// | picked-B
+// | 2
+
+#define B = 1;
+
+#ifdef A {
+echo "picked-A";
+} #elifdef B {
+echo "picked-B";
+} #else {
+echo "picked-none";
+}
+
+#macro showC() {
+#counter C = 0;
+#inc C;
+#inc C;
+#if (#defined(B) && #get_counter(C) == 2) { echo C; }
+}
+showC()

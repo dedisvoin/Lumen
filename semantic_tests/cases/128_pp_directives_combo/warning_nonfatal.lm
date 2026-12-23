@@ -1,0 +1,7 @@
+// @name: #warning is non-fatal
+// @run: both
+// @contains: 7
+
+#warning "this is just a warning"
+let x = 7;
+echo x;

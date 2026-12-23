@@ -1,0 +1,1084 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Lumen — Язык программирования следующего поколения</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@300;400;500;600;700&family=Fira+Code:wght@400;500&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --bg: #0a0a0f;
+            --bg-secondary: #12121a;
+            --fg: #e8e8f0;
+            --muted: #6b6b80;
+            --accent: #00d4aa;
+            --accent-glow: rgba(0, 212, 170, 0.4);
+            --card: #1a1a24;
+            --border: #2a2a3a;
+            --error: #ff4757;
+            --success: #00d4aa;
+            --warning: #ffa502;
+        }
+
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }
+
+        html {
+            font-family: 'Space Grotesk', sans-serif;
+            scroll-behavior: smooth;
+        }
+
+        body {
+            background: var(--bg);
+            color: var(--fg);
+            line-height: 1.6;
+            overflow-x: hidden;
+        }
+
+        /* Background pattern */
+        .bg-pattern {
+            position: fixed;
+            inset: 0;
+            background-image: 
+                linear-gradient(180deg, rgba(0,0,0,0.8) 0%, transparent 50%),
+                linear-gradient(90deg, rgba(0,0,0,0.6) 0%, transparent 50%);
+            pointer-events: none;
+            z-index: 0;
+        }
+
+            .bg-pattern::before {
+                content: '';
+                position: absolute;
+                top: -50%;
+                left: -50%;
+                width: 200%;
+                height: 200%;
+                background-image: 
+                    radial-gradient(circle at 30% 20%, rgba(0, 212, 170, 0.03) 0%, transparent 50%),
+                    radial-gradient(circle at 70% 80%, rgba(100, 100, 255, 0.03) 0%, transparent 50%);
+                animation: bgShift 20s ease-in-out infinite;
+            }
+
+            @keyframes bgShift {
+                0%, 100% { transform: translate(0, 0) scale(1); }
+                33% { transform: translate(30px, 20px) scale(1.1); }
+                66% { transform: translate(-20px, -30px) scale(0.9); }
+            }
+
+        /* Noise texture */
+        .noise {
+            position: fixed;
+            inset: 0;
+            pointer-events: none;
+            z-index: 1;
+            opacity: 0.02;
+            background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='noise'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23noise)'/%3E%3C/svg%3E");
+            animation: noiseAnimate 25s linear infinite;
+        }
+
+            @keyframes noiseAnimate {
+                0% { background-position: 0 0; }
+                100% { background-position: -16px -16px; }
+            }
+
+        /* Container */
+        .container {
+            position: relative;
+            z-index: 10;
+            max-width: 1200px;
+            margin: 0 auto;
+            padding: 0 20px;
+        }
+
+        /* Navigation */
+        nav {
+            position: fixed;
+            top: 0;
+            left: 0;
+            right: 0;
+            height: 80px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 0 40px;
+            z-index: 100;
+            background: rgba(10, 10, 15, 0.8);
+            backdrop-filter: blur(20px);
+            border-bottom: 1px solid var(--border);
+            transition: transform 0.3s ease;
+        }
+
+            nav.hidden {
+                transform: translateY(-100%);
+            }
+
+            .logo {
+                font-family: 'Space Grotesk', sans-serif;
+                font-weight: 700;
+                font-size: 1.5rem;
+                letter-spacing: -0.5px;
+                color: var(--fg);
+                text-decoration: none;
+                display: flex;
+                align-items: center;
+                gap: 10px;
+            }
+
+                .logo svg {
+                    width: 32px;
+                    height: 32px;
+                    fill: var(--accent);
+                }
+
+            .nav-links {
+                display: flex;
+                gap: 40px;
+                list-style: none;
+            }
+
+                .nav-links a {
+                    color: var(--muted);
+                    text-decoration: none;
+                    font-size: 0.875rem;
+                    font-weight: 500;
+                    letter-spacing: 0.5px;
+                    transition: color 0.2s ease;
+                    position: relative;
+                }
+
+                    .nav-links a::after {
+                        content: '';
+                        position: absolute;
+                        bottom: -4px;
+                        left: 0;
+                        width: 0;
+                        height: 2px;
+                        background: var(--accent);
+                        transition: width 0.3s ease;
+                    }
+
+                    .nav-links a:hover {
+                        color: var(--fg);
+                    }
+
+                    .nav-links a:hover::after {
+                        width: 100%;
+                    }
+
+            .nav-cta {
+                display: inline-flex;
+                align-items: center;
+                gap: 8px;
+                padding: 12px 24px;
+                background: var(--accent);
+                color: var(--bg);
+                font-weight: 600;
+                border-radius: 4px;
+                text-decoration: none;
+                font-size: 0.875rem;
+                transition: transform 0.2s ease, box-shadow 0.2s ease;
+            }
+
+                .nav-cta:hover {
+                    transform: translateY(-2px);
+                    box-shadow: 0 8px 25px var(--accent-glow);
+                }
+
+        /* Hero Section */
+        .hero {
+            min-height: 100vh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 120px 20px 40px;
+            position: relative;
+            z-index: 1;
+        }
+
+            .hero-content {
+                max-width: 900px;
+                text-align: center;
+            }
+
+            .hero-tagline {
+                font-size: 0.875rem;
+                letter-spacing: 3px;
+                text-transform: uppercase;
+                color: var(--muted);
+                margin-bottom: 24px;
+            }
+
+            .hero-title {
+                font-size: clamp(2.5rem, 8vw, 6rem);
+                font-weight: 700;
+                line-height: 1.1;
+                margin-bottom: 32px;
+                letter-spacing: -2px;
+            }
+
+            .hero-title .accent {
+                color: var(--accent);
+                position: relative;
+                display: inline-block;
+            }
+
+                .hero-title .accent::after {
+                    content: '';
+                    position: absolute;
+                    left: 0;
+                    bottom: 8px;
+                    width: 100%;
+                    height: 4px;
+                    background: var(--accent);
+                    opacity: 0.5;
+                    transform: scaleX(0);
+                    transform-origin: left;
+                    animation: titleUnderline 0.8s ease forwards 0.6s;
+                }
+
+            @keyframes titleUnderline {
+                to { transform: scaleX(1); }
+            }
+
+            .hero-description {
+                font-size: 1.25rem;
+                color: var(--muted);
+                max-width: 600px;
+                margin: 0 auto 48px;
+                line-height: 1.8;
+            }
+
+            .hero-features {
+                display: flex;
+                justify-content: center;
+                gap: 24px;
+                flex-wrap: wrap;
+                margin-top: 48px;
+            }
+
+            .hero-feature {
+                display: flex;
+                align-items: center;
+                gap: 12px;
+                color: var(--muted);
+                font-size: 0.9375rem;
+                transition: color 0.2s ease;
+            }
+
+                .hero-feature:hover {
+                    color: var(--fg);
+                }
+
+        /* Stats Section */
+        .stats {
+            padding: 80px 20px;
+            background: var(--bg-secondary);
+            border-top: 1px solid var(--border);
+            border-bottom: 1px solid var(--border);
+            position: relative;
+            z-index: 1;
+        }
+
+            .stats-grid {
+                display: grid;
+                grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+                gap: 32px;
+                max-width: 1200px;
+                margin: 0 auto;
+            }
+
+            .stat-item {
+                text-align: center;
+            }
+
+                .stat-number {
+                    font-size: 3rem;
+                    font-weight: 700;
+                    color: var(--accent);
+                    line-height: 1;
+                    margin-bottom: 8px;
+                    display: block;
+                }
+
+                .stat-label {
+                    font-size: 0.875rem;
+                    color: var(--muted);
+                    letter-spacing: 1px;
+                }
+
+        /* Features Section */
+        .features {
+            padding: 120px 20px;
+            position: relative;
+            z-index: 1;
+        }
+
+            .section-title {
+                font-size: 2.5rem;
+                font-weight: 700;
+                text-align: center;
+                margin-bottom: 8px;
+            }
+
+            .section-subtitle {
+                font-size: 1.125rem;
+                color: var(--muted);
+                text-align: center;
+                margin-bottom: 60px;
+            }
+
+            .features-grid {
+                display: grid;
+                grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+                gap: 32px;
+                max-width: 1200px;
+                margin: 0 auto;
+            }
+
+            .feature-card {
+                background: var(--card);
+                border: 1px solid var(--border);
+                border-radius: 8px;
+                padding: 40px 32px;
+                transition: all 0.3s ease;
+                position: relative;
+                overflow: hidden;
+            }
+
+                .feature-card::before {
+                    content: '';
+                    position: absolute;
+                    top: 0;
+                    left: 0;
+                    width: 3px;
+                    height: 0;
+                    background: var(--accent);
+                    transition: height 0.4s ease;
+                }
+
+                .feature-card:hover {
+                    border-color: var(--accent);
+                    transform: translateY(-4px);
+                }
+
+                    .feature-card:hover::before {
+                        height: 100%;
+                    }
+
+                .feature-card:hover .feature-icon {
+                    animation: float 3s ease-in-out infinite;
+                }
+
+            .feature-icon {
+                width: 48px;
+                height: 48px;
+                background: var(--accent-glow);
+                border-radius: 12px;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                margin-bottom: 24px;
+                transition: all 0.3s ease;
+            }
+
+                .feature-icon svg {
+                    width: 24px;
+                    height: 24px;
+                    fill: var(--accent);
+                }
+
+            .feature-card h3 {
+                font-size: 1.25rem;
+                margin-bottom: 16px;
+            }
+
+            .feature-card p {
+                color: var(--muted);
+                font-size: 0.9375rem;
+                line-height: 1.8;
+            }
+
+        /* Syntax Highlighting Demo */
+        .syntax-demo {
+            padding: 120px 20px;
+            position: relative;
+            z-index: 1;
+            background: var(--bg-secondary);
+            border-top: 1px solid var(--border);
+            border-bottom: 1px solid var(--border);
+        }
+
+            .demo-container {
+                max-width: 1200px;
+                margin: 0 auto;
+                padding: 0 20px;
+            }
+
+            .code-wrapper {
+                background: #1a1a24;
+                border-radius: 8px;
+                overflow: hidden;
+                margin-top: 40px;
+            }
+
+            .code-header {
+                display: flex;
+                align-items: center;
+                gap: 12px;
+                padding: 12px 16px;
+                background: #2a2a3a;
+                font-family: 'Fira Code', monospace;
+                font-size: 0.75rem;
+                color: var(--muted);
+            }
+
+                .code-header span {
+                    color: var(--accent);
+                }
+
+            .code-content {
+                max-height: 500px;
+                overflow: auto;
+                font-family: 'Fira Code', monospace;
+                font-size: 0.8125rem;
+                color: var(--fg);
+                line-height: 1.7;
+            }
+
+                .code-content .token {
+                    display: inline-block;
+                    padding: 2px 6px;
+                    margin: 2px;
+                }
+
+                .code-content .token.keyword { color: #bb86fc; }
+                .code-content .token.type { color: #00d4aa; }
+                .code-content .token.string { color: #ffa502; }
+                .code-content .token.comment { color: #6b6b80; font-style: italic; }
+                .code-content .token.number { color: #ff6b6b; }
+                .code-content .token.function { color: #4ade80; }
+                .code-content .token.operator { color: #f8b400; }
+
+        /* CTA Section */
+        .cta {
+            padding: 120px 20px;
+            position: relative;
+            z-index: 1;
+            overflow: hidden;
+        }
+
+            .cta::before {
+                content: '';
+                position: absolute;
+                top: -50%;
+                left: -50%;
+                width: 200%;
+                height: 200%;
+                background: radial-gradient(circle at var(--cx, 50% var(--cy, 50%)), var(--accent) 0%, transparent 50%);
+                opacity: 0.08;
+                animation: ctaPulse 4s ease-in-out infinite;
+            }
+
+            @keyframes ctaPulse {
+                0%, 100% { opacity: 0.08; }
+                50% { opacity: 0.15; }
+            }
+
+            .cta-content {
+                max-width: 800px;
+                text-align: center;
+                position: relative;
+                z-index: 1;
+            }
+
+            .cta-title {
+                font-size: 3rem;
+                font-weight: 700;
+                margin-bottom: 24px;
+                letter-spacing: -2px;
+            }
+
+            .cta-description {
+                font-size: 1.25rem;
+                color: var(--muted);
+                margin-bottom: 40px;
+                max-width: 600px;
+                margin-left: auto;
+                margin-right: auto;
+            }
+
+            .cta-button {
+                display: inline-block;
+                padding: 18px 48px;
+                background: var(--accent);
+                color: var(--bg);
+                font-weight: 600;
+                font-size: 1rem;
+                text-decoration: none;
+                border-radius: 4px;
+                transition: transform 0.2s ease, box-shadow 0.2s ease;
+                letter-spacing: 1px;
+            }
+
+                .cta-button:hover {
+                    transform: translateY(-2px);
+                    box-shadow: 0 12px 30px var(--accent-glow);
+                }
+
+        /* Footer */
+        footer {
+            padding: 60px 20px;
+            background: var(--bg-secondary);
+            border-top: 1px solid var(--border);
+            position: relative;
+            z-index: 1;
+        }
+
+            .footer-grid {
+                display: grid;
+                grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+                gap: 40px;
+                max-width: 1200px;
+                margin: 0 auto;
+            }
+
+            .footer-about .logo {
+                margin-bottom: 20px;
+            }
+
+            .footer-about p {
+                color: var(--muted);
+                font-size: 0.9375rem;
+                line-height: 1.8;
+                max-width: 280px;
+            }
+
+            .footer-links h4 {
+                font-size: 0.875rem;
+                color: var(--fg);
+                margin-bottom: 24px;
+            }
+
+            .footer-links ul {
+                list-style: none;
+            }
+
+                .footer-links li {
+                    margin-bottom: 12px;
+                }
+
+                    .footer-links a {
+                        color: var(--muted);
+                        text-decoration: none;
+                        font-size: 0.875rem;
+                        transition: color 0.2s ease;
+                    }
+
+                        .footer-links a:hover {
+                            color: var(--accent);
+                        }
+
+            .footer-bottom {
+                padding-top: 40px;
+                margin-top: 40px;
+                border-top: 1px solid var(--border);
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+                flex-wrap: wrap;
+                gap: 20px;
+            }
+
+                .footer-bottom p {
+                    color: var(--muted);
+                    font-size: 0.8125rem;
+                }
+
+                .footer-socials a {
+                    width: 40px;
+                    height: 40px;
+                    background: var(--card);
+                    border-radius: 50%;
+                    display: inline-flex;
+                    align-items: center;
+                    justify-content: center;
+                    margin-left: 8px;
+                    color: var(--muted);
+                    text-decoration: none;
+                    font-size: 1.125rem;
+                    transition: background 0.2s ease, color 0.2s ease;
+                }
+
+                    .footer-socials a:hover {
+                        background: var(--accent);
+                        color: var(--bg);
+                    }
+
+        /* Animations */
+        @keyframes fadeUp {
+            from {
+                opacity: 0;
+                transform: translateY(40px);
+            }
+            to {
+                opacity: 1;
+                transform: translateY(0);
+            }
+        }
+
+        @keyframes fadeIn {
+            from { opacity: 0; }
+            to { opacity: 1; }
+        }
+
+        @keyframes scaleIn {
+            from {
+                opacity: 0;
+                transform: scale(0.95);
+            }
+            to {
+                opacity: 1;
+                transform: scale(1);
+            }
+        }
+
+        @keyframes float {
+            0%, 100% { transform: translateY(0); }
+            50% { transform: translateY(-8px); }
+        }
+
+        @keyframes slideIn {
+            from {
+                opacity: 0;
+                transform: translateX(-30px);
+            }
+            to {
+                opacity: 1;
+                transform: translateX(0);
+            }
+        }
+
+        .reveal {
+            opacity: 0;
+            transform: translateY(40px);
+            animation: fadeUp 0.8s ease forwards;
+        }
+
+        .reveal-delay-1 { animation-delay: 0.1s; }
+        .reveal-delay-2 { animation-delay: 0.2s; }
+        .reveal-delay-3 { animation-delay: 0.3s; }
+        .reveal-delay-4 { animation-delay: 0.4s; }
+        .reveal-delay-5 { animation-delay: 0.5s; }
+
+        .reveal-left { animation: slideIn 0.6s ease forwards; }
+        .reveal-left-delay-1 { animation-delay: 0.1s; }
+        .reveal-left-delay-2 { animation-delay: 0.2s; }
+        .reveal-left-delay-3 { animation-delay: 0.3s; }
+
+        .reveal-scale { animation: scaleIn 0.5s ease forwards; }
+
+        /* Reduced motion */
+        @media (prefers-reduced-motion: reduce) {
+            *, *::before, *::after {
+                animation-duration: 0.01ms !important;
+                animation-iteration-count: 1 !important;
+                transition-duration: 0.01ms !important;
+            }
+        }
+
+        /* Mobile menu button */
+        .menu-btn {
+            display: none;
+            background: none;
+            border: none;
+            cursor: pointer;
+            padding: 8px;
+        }
+
+            .menu-btn svg {
+                width: 28px;
+                height: 28px;
+                fill: var(--fg);
+            }
+
+        @media (max-width: 768px) {
+            .nav-links {
+                position: fixed;
+                top: 80px;
+                left: 0;
+                right: 0;
+                background: rgba(10, 10, 15, 0.98);
+                flex-direction: column;
+                align-items: center;
+                gap: 24px;
+                padding: 32px 20px;
+                height: calc(100vh - 80px);
+                transform: translateY(-100%);
+                transition: transform 0.4s ease;
+            }
+
+                .nav-links.active {
+                    transform: translateY(0);
+                }
+
+            .menu-btn {
+                display: block;
+            }
+
+            .hero-title {
+                font-size: 3rem;
+            }
+
+            .hero-description {
+                font-size: 1.1rem;
+            }
+
+            .stats-grid {
+                grid-template-columns: 1fr 1fr;
+            }
+
+            .footer-bottom {
+                flex-direction: column;
+                text-align: center;
+            }
+        }
+    </style>
+</head>
+<body>
+    <!-- Background elements -->
+    <div class="bg-pattern"></div>
+    <div class="noise"></div>
+
+    <!-- Navigation -->
+    <nav>
+        <div class="container">
+            <a href="#" class="logo">
+                <svg viewBox="0 0 24 24"><path d="M12 1L3 5v6c0 5 3 13 5 13l4-3c5 5-4 13-4 13s-9-8-9-8L12 1zM3 9v8c0 3 2 7 5 7l4-3c3-3 5-4 8-4S18 6 15 6L3 9z"/></svg>
+                Lumen
+            </a>
+            <button class="menu-btn" aria-label="Открыть меню">
+                <svg viewBox="0 0 24 24"><path d="M3 12h18M3 6h18M3 18h18"/></svg>
+            </button>
+            <ul class="nav-links">
+                <li><a href="#features">Функции</a></li>
+                <li><a href="#syntax">Синтаксис</a></li>
+                <li><a href="#benchmarks">Бенчмарки</a></li>
+                <li><a href="#cta">Скачать</a></li>
+            </ul>
+        </div>
+    </nav>
+
+    <!-- Hero Section -->
+    <section class="hero">
+        <div class="container">
+            <div class="hero-content">
+                <p class="hero-tagline">Язык программирования следующего поколения</p>
+                <h1 class="hero-title">
+                    <span class="accent">Lumen</span> — динамическая типизация с reified Type
+                </h1>
+                <p class="hero-description">
+                    Компилируемый и интерпретируемый язык с динамической системой типов,
+                    где значения хранят свой тип во время выполнения. Транслируется в C++
+                    для нативной производительности.
+                </p>
+                <div class="hero-features">
+                    <div class="hero-feature">
+                        <svg viewBox="0 0 24 24"><path d="M12 3v2l5 8H5v3h8l-5 8v6h2v-6L3 23V10l5-8H19v3h2v-6L12 3z"/></svg>
+                        Компиляция в C++
+                    </div>
+                    <div class="hero-feature">
+                        <svg viewBox="0 0 24 24"><path d="M12 3v2l5 8H5v3h8l-5 8v6h2v-6L3 23V10l5-8H19v3h2v-6L12 3z"/></svg>
+                        Интерпретатор
+                    </div>
+                    <div class="hero-feature">
+                        <svg viewBox="0 0 24 24"><path d="M12 3v2l5 8H5v3h8l-5 8v6h2v-6L3 23V10l5-8H19v3h2v-6L12 3z"/></svg>
+                        Genteрики
+                    </div>
+                    <div class="hero-feature">
+                        <svg viewBox="0 0 24 24"><path d="M12 3v2l5 8H5v3h8l-5 8v6h2v-6L3 23V10l5-8H19v3h2v-6L12 3z"/></svg>
+                        LSP-поддержка
+                    </div>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- Stats Section -->
+    <section class="stats">
+        <div class="container">
+            <div class="stats-grid">
+                <div class="stat-item reveal">
+                    <div class="stat-number" data-target="130">0</div>
+                    <div class="stat-label">семантических тестов</div>
+                </div>
+                <div class="stat-item reveal reveal-delay-1">
+                    <div class="stat-number" data-target="93">0</div>
+                    <div class="stat-label">ключевых слов</div>
+                </div>
+                <div class="stat-item reveal reveal-delay-2">
+                    <div class="stat-number" data-target="10">0</div>
+                    <div class="stat-label">лет активной разработки</div>
+                </div>
+                <div class="stat-item reveal reveal-delay-3">
+                    <div class="stat-number" data-target="3000">0</div>
+                    <div class="stat-label">линейных строк кода</div>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- Features Section -->
+    <section id="features" class="features">
+        <div class="container">
+            <h2 class="section-title">Почему Lumen?</h2>
+            <p class="section-subtitle">Настоящая динамическая типизация с производительностью C++</p>
+
+            <div class="features-grid">
+                <div class="feature-card reveal reveal-left-delay-1">
+                    <div class="feature-icon">
+                        <svg viewBox="0 0 24 24"><path d="M9 16c1.4 0 3.5.7 3.5 2S10.4 22 12 22s3.5-.7 3.5-2V6h2V4c0-1.1-.9-2-2-2H4c-1.1 0-2 .9-2 2v8zM14 6H6v2h8v2h4v2h2V6zM14 4h-4V2h4v2z"/></svg>
+                    </div>
+                    <h3>Динамическая типизация</h3>
+                    <p>Значения хранят свой Type во время выполнения. Автоматический вывод типов через `auto`, union-типы `A | B` и nullable `?T`. Полная обратная 호환ность с C++ рантаймом.</p>
+                </div>
+
+                <div class="feature-card reveal reveal-left-delay-2">
+                    <div class="feature-icon">
+                        <svg viewBox="0 0 24 24"><path d="M12 3v2l5 8H5v3h8l-5 8v6h2v-6L3 23V10l5-8H19v3h2v-6L12 3z"/></svg>
+                    </div>
+                    <h3>Генерация C++</h3>
+                    <p>Компилируйте в нативный код через g++ или используйте интерпретатор. Флаг `-build` создает standalone exe. Оптимизация -O1/-O2/-O3 через g++.</p>
+                </div>
+
+                <div class="feature-card reveal reveal-left-delay-3">
+                    <div class="feature-icon">
+                        <svg viewBox="0 0 24 24"><path d="M9 16c1.4 0 3.5.7 3.5 2S10.4 22 12 22s3.5-.7 3.5-2V6h2V4c0-1.1-.9-2-2-2H4c-1.1 0-2 .9-2 2v8zM14 6H6v2h8v2h4v2h2V6zM14 4h-4V2h4v2z"/></svg>
+                    </div>
+                    <h3>Generic-система</h3>
+                    <p> `fn f[T: Type](x: T) -> T`, `struct[FirstT, SecondT] Duo`. Явный инстанцирование через `:[...]`. Параметры по умолчанию и выбор перегрузки `:<name>[...]`.</p>
+                </div>
+
+                <div class="feature-card reveal reveal-left-delay-4">
+                    <div class="feature-icon">
+                        <svg viewBox="0 0 24 24"><path d="M12 3v2l5 8H5v3h8l-5 8v6h2v-6L3 23V10l5-8H19v3h2v-6L12 3z"/></svg>
+                    </div>
+                    <h3>LSP-интеграция</h3>
+                    <p>Lumen-lsp сервер обеспечивает диагностику, автодополнение, under-hint'ы и семантические токены. Работает через stdio, настраиваемый через SolarIDE.</p>
+                </div>
+
+                <div class="feature-card reveal reveal-left-delay-5">
+                    <div class="feature-icon">
+                        <svg viewBox="0 0 24 24"><path d="M9 16c1.4 0 3.5.7 3.5 2S10.4 22 12 22s3.5-.7 3.5-2V6h2V4c0-1.1-.9-2-2-2H4c-1.1 0-2 .9-2 2v8zM14 6H6v2h8v2h4v2h2V6zM14 4h-4V2h4v2z"/></svg>
+                    </div>
+                    <h3>Препроцессор</h3>
+                    <p>`#define`, `#macro`, `#include`, `#ifdef`, `#while`, `#counter`/`#inc`/`#get_counter`. Компиляторное выполнение с счётчиками и генерацией списков.</p>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- Syntax Demo Section -->
+    <section id="syntax" class="syntax-demo">
+        <div class="container">
+            <h2 class="section-title">Пример синтаксиса</h2>
+            <p class="section-subtitle">Динамический и статический код в гармонии</p>
+
+            <div class="code-wrapper">
+                <div class="code-header">
+                    <span>Lumen код:</span>
+                </div>
+                <div class="code-content" id="codeContent">
+                    <span class="token keyword">struct</span> <span class="token type">Point</span> <span class="token operator">{</span>
+                        <span class="token keyword">strict</span> <span class="token type">let</span> <span class="token variable">x</span><span class="token operator">:</span> <span class="token type">f64</span><span class="token operator">;</span>
+                        <span class="token keyword">strict</span> <span class="token type">let</span> <span class="token variable">y</span><span class="token operator">:</span> <span class="token type">f64</span><span class="token operator">;</span>
+
+                        <span class="token keyword">static</span> <span class="token keyword">fn</span> <span class="token variable">origin</span><span class="token operator">(</span><span class="token operator">)</span> <span class="token operator">-></span> <span class="token type">Point</span> <span class="token operator">:</span> <span class="token operator">{</span>
+                            <span class="token keyword">ret</span> <span class="token type">Point</span> <span class="token operator">{</span> <span class="token variable">x</span><span class="token operator">:</span> <span class="number">0.0</span><span class="operator">,</span> <span class="token variable">y</span><span class="operator">:</span> <span class="number">0.0</span> <span class="operator">}</span><span class="operator">;</span>
+                        <span class="token operator">}</span>
+
+                        <span class="token keyword">fn</span> <span class="token variable">translate</span><span class="token operator">(</span><span class="token variable">self</span><span class="operator">,</span> <span class="token variable">dx</span><span class="operator">:</span> <span class="token type">f64</span><span class="operator">,</span> <span class="token variable">dy</span><span class="operator">:</span> <span class="token type">f64</span><span class="operator">)</span> <span class="token operator">:</span> <span class="token operator">}</span> <span class="token operator">{</span>
+                            <span class="token variable">self</span><span class="operator">.</span><span class="token variable">x</span> <span class="operator">=</span> <span class="token variable">self</span><span class="operator">.</span><span class="token variable">x</span> <span class="operator">+</span> <span class="variable">dx</span><span class="operator">;</span>
+                            <span class="token variable">self</span><span class="operator">.</span><span class="token variable">y</span> <span class="operator">=</span> <span class="token variable">self</span><span class="operator">.</span><span class="token variable">y</span> <span class="operator">+</span> <span class="variable">dy</span><span class="operator">;</span>
+                        <span class="token operator">}</span>
+                    <span class="token operator">}</span>
+                </div>
+            </div>
+
+            <div class="code-wrapper" style="margin-top: 60px;">
+                <div class="code-header">
+                    <span>Использование:</span>
+                </div>
+                <div class="code-content">
+                    <span class="token keyword">let</span> <span class="token variable">p</span> <span class="token operator">=</span> <span class="token type">Point</span><span class="operator">(</span><span class="number">10</span><span class="operator">,</span> <span class="number">20</span><span class="operator">)</span><span class="operator">;</span>
+                    <span class="token echo">echo</span> <span class="token variable">p</span><span class="operator">.</span><span class="token variable">x</span><span class="operator">;</span> <span class="comment">// 10</span>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- CTA Section -->
+    <section id="cta" class="cta">
+        <div class="container">
+            <div class="cta-content">
+                <h2 class="cta-title">Начни писать на Lumen прямо сейчас</h2>
+                <p class="cta-description">
+                    Скачайте компилятор, установите SolarIDE или попробуйте онлайн-версию. 
+                    Уперется в мощь динамической типизации уже сегодня.
+                </p>
+                <a href="#" class="cta-button">Скачать Lumenc компилятор</a>
+            </div>
+        </div>
+    </section>
+
+    <!-- Footer -->
+    <footer>
+        <div class="container">
+            <div class="footer-grid">
+                <div class="footer-about">
+                    <a href="#" class="logo">
+                        <svg viewBox="0 0 24 24"><path d="M12 1L3 5v6c0 5 3 13 5 13l4-3c5 5-4 13-4 13s-9-8-9-8L12 1zM3 9v8c0 3 2 7 5 7l4-3c3-3 5-4 8-4S18 6 15 6L3 9z"/></svg>
+                        Lumen
+                    </a>
+                    <p>Мощный язык программирования с динамической типизацией и транспиляцией в C++.</p>
+                </div>
+
+                <div class="footer-links">
+                    <h4>Ресурсы</h4>
+                    <ul>
+                        <li><a href="https://github.com/lumen-lang/lumen">GitHub</a></li>
+                        <li><a href="#">Документация</a></li>
+                        <li><a href="#">Стандартная библиотека</a></li>
+                        <li><a href="#">LSP сервер</a></li>
+                    </ul>
+                </div>
+
+                <div class="footer-links">
+                    <h4>Сообщество</h4>
+                    <ul>
+                        <li><a href="#">Discord</a></li>
+                        <li><a href="#">Reddit</a></li>
+                        <li><a href="#">Stack Overflow</a></li>
+                    </ul>
+                </div>
+            </div>
+
+            <div class="footer-bottom">
+                <p>© 2024 Lumen Language Project. Released under the MIT License.</p>
+                <div class="footer-socials">
+                    <a href="#">🐦</a>
+                    <a href="#">💬</a>
+                    <a href="#">📦</a>
+                </div>
+            </div>
+        </div>
+    </footer>
+
+    <script>
+        // Initialize all elements on load
+        document.addEventListener('DOMContentLoaded', function() {
+            // Animate stat numbers
+            animateStats();
+            
+            // Reveal elements on scroll
+            initReveal();
+            
+            // Mobile navigation
+            initMobileNav();
+            
+            // Smooth scroll for anchor links
+            initSmoothScroll();
+        });
+
+        function animateStats() {
+            const statNumbers = document.querySelectorAll('.stat-number');
+            
+            statNumbers.forEach(num => {
+                const target = parseInt(num.getAttribute('data-target'));
+                const duration = 2000;
+                const start = performance.now();
+                
+                function updateCounter(currentTime) {
+                    const elapsed = currentTime - start;
+                    const progress = Math.min(elapsed / duration, 1);
+                    // Easing function
+                    const easeOut = 1 - Math.pow(1 - progress, 3);
+                    const current = Math.floor(target * easeOut);
+                    num.textContent = current;
+                    
+                    if (progress < 1) {
+                        requestAnimationFrame(updateCounter);
+                    }
+                }
+                
+                // Start observing when element is in viewport
+                const observer = new IntersectionObserver((entries) => {
+                    if (entries[0].isIntersecting) {
+                        requestAnimationFrame(updateCounter);
+                        observer.unobserve(num);
+                    }
+                });
+                
+                observer.observe(num);
+            });
+        }
+
+        function initReveal() {
+            const reveals = document.querySelectorAll('.reveal');
+            
+            const revealObserver = new IntersectionObserver((entries) => {
+                entries.forEach(entry => {
+                    if (entry.isIntersecting) {
+                        // Add delay classes
+                        const delay = entry.target.dataset.revealDelay;
+                        if (delay) {
+                            entry.target.style.animationDelay = delay + 's';
+                        }
+                        
+                        // Trigger animation
+                        entry.target.style.opacity = '1';
+                        entry.target.style.transform = 'translateY(0)';
+                        revealObserver.unobserve(entry.target);
+                    }
+                });
+            }, { threshold: 0.1 });
+            
+            reveals.forEach(el => {
+                el.style.opacity = '0';
+                el.style.transform = 'translateY(40px)';
+                revealObserver.observe(el);
+            });
+        }
+
+        function initMobileNav() {
+            const menuBtn = document.querySelector('.menu-btn');
+            const navLinks = document.querySelector('.nav-links');
+            
+            if (menuBtn && navLinks) {
+                menuBtn.addEventListener('click', function() {
+                    navLinks.classList.toggle('active');
+                });
+            }
+        }
+
+        function initSmoothScroll() {
+            document.querySelectorAll('a[href^="#"]').forEach(anchor => {
+                anchor.addEventListener('click', function(e) {
+                    e.preventDefault();
+                    const targetId = this.getAttribute('href');
+                    if (targetId === '#') return;
+                    
+                    const targetElement = document.querySelector(targetId);
+                    if (targetElement) {
+                        targetElement.scrollIntoView({ behavior: 'smooth' });
+                    }
+                });
+            });
+        }
+    </script>
+</body>
+</html>

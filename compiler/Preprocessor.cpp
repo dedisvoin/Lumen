@@ -45,9 +45,26 @@ struct PPCounter {
 
 struct PPCounterEnv {
     std::vector<PPCounter> counters;
+    // Аргументы макроса (имя -> плоские токены подстановки) и разбиение
+    // вариадик-аргументов на элементы для #foreach.
+    std::vector<std::pair<String, std::vector<Token>>> macro_args;
+    std::vector<std::pair<String, std::vector<std::vector<Token>>>> macro_arg_items;
+    bool break_flag = false;
+    bool continue_flag = false;
+    int loop_depth = 0;
 
     PPCounter* find(const String& name) noexcept {
         for (auto& c : counters) if (c.name_token.value == name) return &c;
+        return nullptr;
+    }
+
+    std::vector<Token>* findArg(const String& name) {
+        for (auto& kv : macro_args) if (kv.first == name) return &kv.second;
+        return nullptr;
+    }
+
+    std::vector<std::vector<Token>>* findArgItems(const String& name) {
+        for (auto& kv : macro_arg_items) if (kv.first == name) return &kv.second;
         return nullptr;
     }
 };
@@ -101,6 +118,9 @@ struct Preprocessor {
     int includes_pulled = 0;
     int defines_seen = 0;
     int macros_seen = 0;
+    // Монотонный глобальный счётчик препроцессора (__COUNTER__): растёт на
+    // протяжении всей компиляции и даёт уникальные номера между раскрытиями.
+    long long pp_global_counter = 0;
 
     // Реестр файлов с #pragma once на всю компиляцию: общий для корневого
     // препроцессора и всех вложенных (#include), поэтому файл, включённый
@@ -138,7 +158,7 @@ struct Preprocessor {
         String op = toks[pos].value;
         if (pos + 1 < toks.size() && toks[pos + 1].type == TypeOfToken::OPERATOR) {
             String two = op + toks[pos + 1].value;
-            if (two == "==" || two == "!=" || two == "<=" || two == ">=") return two;
+            if (two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "&&" || two == "||") return two;
         }
         return op;
     }
@@ -167,6 +187,7 @@ struct Preprocessor {
             return std::strtoll(t.value.to_utf8().c_str(), nullptr, 0);
         }
 
+        // #get_counter(NAME)
         if (t.type == TypeOfToken::DIRECTIVE && t.value == "get_counter") {
             pos++;
             if (pos >= toks.size() || toks[pos].type != TypeOfToken::BRACE_LEFT) {
@@ -185,6 +206,7 @@ struct Preprocessor {
                 return 0;
             }
             pos++;
+            if (name.value == "__COUNTER__") return pp_global_counter++;
             PPCounter* c = env ? env->find(name.value) : nullptr;
             if (!c) {
                 reportError(PREPROCESSOR_ERRORS::COUNTER_NOT_FOUND(name));
@@ -192,6 +214,31 @@ struct Preprocessor {
                 return 0;
             }
             return c->value;
+        }
+
+        // #defined(NAME) / defined(NAME) -> 1/0
+        if ((t.type == TypeOfToken::DIRECTIVE && t.value == "defined") ||
+            (t.type == TypeOfToken::LITERAL && t.value == "defined")) {
+            pos++;
+            bool has_paren = (pos < toks.size() && toks[pos].type == TypeOfToken::BRACE_LEFT);
+            if (has_paren) pos++;
+            if (pos >= toks.size() || toks[pos].type != TypeOfToken::LITERAL) {
+                ppCondError(ok, t, "expected name inside defined(...)");
+                return 0;
+            }
+            Token name = toks[pos];
+            pos++;
+            if (has_paren) {
+                if (pos >= toks.size() || toks[pos].type != TypeOfToken::BRACE_RIGHT) {
+                    ppCondError(ok, t, "expected ')' after defined(name)");
+                    return 0;
+                }
+                pos++;
+            }
+            bool is_def = false;
+            for (auto& d : defines) if (d.name_token.value == name.value) { is_def = true; break; }
+            if (!is_def) for (auto& m : macros) if (m.name_token.value == name.value) { is_def = true; break; }
+            return is_def ? 1 : 0;
         }
 
         if (t.type == TypeOfToken::BRACE_LEFT) {
@@ -207,6 +254,7 @@ struct Preprocessor {
         }
 
         if (t.type == TypeOfToken::LITERAL) {
+            if (t.value == "__COUNTER__") { pos++; return pp_global_counter++; }
             PPCounter* c = env ? env->find(t.value) : nullptr;
             if (c) {
                 pos++;
@@ -289,6 +337,29 @@ struct Preprocessor {
         return left >= right;
     }
 
+    long long ppParseNot(const std::vector<Token>& toks, size_t& pos, PPCounterEnv* env, int def_depth, bool& ok) noexcept {
+        if (ppConsumeOp(toks, pos, "!")) return !ppParseNot(toks, pos, env, def_depth, ok);
+        return ppParseCompare(toks, pos, env, def_depth, ok);
+    }
+
+    long long ppParseAnd(const std::vector<Token>& toks, size_t& pos, PPCounterEnv* env, int def_depth, bool& ok) noexcept {
+        long long left = ppParseNot(toks, pos, env, def_depth, ok);
+        while (ok && ppConsumeOp(toks, pos, "&&")) {
+            long long right = ppParseNot(toks, pos, env, def_depth, ok);
+            left = (left && right) ? 1 : 0;
+        }
+        return left;
+    }
+
+    long long ppParseOr(const std::vector<Token>& toks, size_t& pos, PPCounterEnv* env, int def_depth, bool& ok) noexcept {
+        long long left = ppParseAnd(toks, pos, env, def_depth, ok);
+        while (ok && ppConsumeOp(toks, pos, "||")) {
+            long long right = ppParseAnd(toks, pos, env, def_depth, ok);
+            left = (left || right) ? 1 : 0;
+        }
+        return left;
+    }
+
     bool ppEvalCondition(const std::vector<Token>& toks, PPCounterEnv* env, const Token& err_token) noexcept {
         if (toks.empty()) {
             reportError(PREPROCESSOR_ERRORS::CONDITION_INVALID(err_token, "empty condition"));
@@ -296,7 +367,7 @@ struct Preprocessor {
         }
         size_t pos = 0;
         bool ok = true;
-        long long value = ppParseCompare(toks, pos, env, 0, ok);
+        long long value = ppParseOr(toks, pos, env, 0, ok);
         if (ok && pos < toks.size()) {
             ppCondError(ok, toks[pos], "unexpected token '" + toks[pos].value + "'");
         }
@@ -319,6 +390,21 @@ struct Preprocessor {
         return body;
     }
 
+    // Подстановка одного имени токена в теле (для #foreach).
+    static std::vector<Token> ppSubstituteName(const std::vector<Token>& body, const String& name,
+                                               const std::vector<Token>& value) noexcept {
+        std::vector<Token> out;
+        out.reserve(body.size());
+        for (const auto& t : body) {
+            if (t.type == TypeOfToken::LITERAL && t.value == name) {
+                out.insert(out.end(), value.begin(), value.end());
+            } else {
+                out.push_back(t);
+            }
+        }
+        return out;
+    }
+
     static std::vector<Token> ppReadCurveBody(Walker& walker) noexcept {
         std::vector<Token> body;
         int depth = 1;
@@ -334,15 +420,23 @@ struct Preprocessor {
         return body;
     }
 
-    // Голое имя счётчика в потоке заменяется NUMBER с текущим значением.
+    // Голое имя счётчика / __COUNTER__ в потоке заменяется NUMBER.
     void ppEmitToken(std::vector<Token>& out, const Token& token, PPCounterEnv* env) noexcept {
-        if (env && token.type == TypeOfToken::LITERAL) {
-            PPCounter* c = env->find(token.value);
-            if (c) {
-                Token num(TypeOfToken::NUMBER, std::to_string(c->value), token.position);
+        if (token.type == TypeOfToken::LITERAL) {
+            if (token.value == "__COUNTER__") {
+                Token num(TypeOfToken::NUMBER, std::to_string(pp_global_counter++), token.position);
                 num.position.size = (int)num.value.size();
                 out.push_back(num);
                 return;
+            }
+            if (env) {
+                PPCounter* c = env->find(token.value);
+                if (c) {
+                    Token num(TypeOfToken::NUMBER, std::to_string(c->value), token.position);
+                    num.position.size = (int)num.value.size();
+                    out.push_back(num);
+                    return;
+                }
             }
         }
         out.push_back(token);
@@ -658,6 +752,7 @@ struct Preprocessor {
         };
 
         while (!walker.isOuted()) {
+            if (env && (env->break_flag || env->continue_flag)) break;
             auto token = walker.safeGet();
 
             // Предопределённые макросы: подставляем как токены в точке использования.
@@ -670,6 +765,11 @@ struct Preprocessor {
 
             if (token.type == TypeOfToken::DIRECTIVE && token.value == "else") {
                 reportError(PREPROCESSOR_ERRORS::ELSE_WITHOUT_IFDEF(token));
+                walker.Next();
+                continue;
+            }
+            if (token.type == TypeOfToken::DIRECTIVE && token.value == "elif") {
+                reportError(PREPROCESSOR_ERRORS::WAITING("unexpected #elif without matching #if", token, "#if", "#if (<condition>) { ... } #elif (<condition>) { ... }"));
                 walker.Next();
                 continue;
             }
@@ -1133,6 +1233,52 @@ struct Preprocessor {
                 continue;
             }
 
+            // ---------- #error / #warning "msg" ----------
+            if (token.type == TypeOfToken::DIRECTIVE && (token.value == "error" || token.value == "warning")) {
+                Token dir_tok = token;
+                bool is_err = (token.value == "error");
+                walker.Next();
+                String msg;
+                // Читаем до ';' или до конца строки директивы (токены на другой строке).
+                int dir_line = dir_tok.position.line;
+                while (!walker.Check(TypeOfToken::OPERATOR, ";")
+                       && !walker.CheckType(TypeOfToken::END_OF_FILE)
+                       && !walker.isOuted()) {
+                    Token t = walker.safeGet();
+                    if (t.position.line != dir_line && !msg.empty()) break;
+                    dir_line = t.position.line;
+                    if (t.type == TypeOfToken::STRING) msg += t.value;
+                    else {
+                        if (!msg.empty()) msg += " ";
+                        msg += t.value;
+                    }
+                    walker.Next();
+                }
+                if (walker.Check(TypeOfToken::OPERATOR, ";")) walker.Next();
+                if (msg.empty()) msg = is_err ? "#error" : "#warning";
+                if (is_err) reportError(PREPROCESSOR_ERRORS::PP_ERROR_DIRECTIVE(dir_tok, msg));
+                else reportError(PREPROCESSOR_ERRORS::PP_WARNING_DIRECTIVE(dir_tok, msg));
+                continue;
+            }
+
+            // ---------- #break / #continue ----------
+            if (token.type == TypeOfToken::DIRECTIVE && token.value == "break") {
+                Token dir_tok = token;
+                walker.Next();
+                if (walker.Check(TypeOfToken::OPERATOR, ";")) walker.Next();
+                if (!env || env->loop_depth <= 0) { reportError(PREPROCESSOR_ERRORS::PP_BREAK_OUTSIDE_LOOP(dir_tok)); continue; }
+                env->break_flag = true;
+                continue;
+            }
+            if (token.type == TypeOfToken::DIRECTIVE && token.value == "continue") {
+                Token dir_tok = token;
+                walker.Next();
+                if (walker.Check(TypeOfToken::OPERATOR, ";")) walker.Next();
+                if (!env || env->loop_depth <= 0) { reportError(PREPROCESSOR_ERRORS::PP_CONTINUE_OUTSIDE_LOOP(dir_tok)); continue; }
+                env->continue_flag = true;
+                continue;
+            }
+
             // ---------- #counter <name> = <integer expression>; ----------
             if (token.type == TypeOfToken::DIRECTIVE && token.value == "counter") {
                 walker.Next();
@@ -1197,35 +1343,133 @@ struct Preprocessor {
                 continue;
             }
 
-            // ---------- #if (<condition>) { ... } [#else { ... }] ----------
+            // ---------- #dec <name>; ----------
+            if (token.type == TypeOfToken::DIRECTIVE && token.value == "dec") {
+                walker.Next();
+                if (!walker.CheckType(TypeOfToken::LITERAL)) {
+                    reportError(PREPROCESSOR_ERRORS::WAITING("expected counter name", walker.safeGet(), "<name>", "#dec <name>;"));
+                    while (!walker.Check(TypeOfToken::OPERATOR, ";") && !walker.CheckType(TypeOfToken::END_OF_FILE) && !walker.isOuted()) walker.Next();
+                    if (walker.Check(TypeOfToken::OPERATOR, ";")) walker.Next();
+                    continue;
+                }
+                Token counter_name = walker.safeGet();
+                walker.Next();
+                if (walker.Check(TypeOfToken::OPERATOR, ";")) walker.Next();
+                else {
+                    reportError(PREPROCESSOR_ERRORS::WAITING("expected ';'", walker.safeGet(), ";", "#dec <name>;"));
+                    while (!walker.Check(TypeOfToken::OPERATOR, ";") && !walker.CheckType(TypeOfToken::END_OF_FILE) && !walker.isOuted()) walker.Next();
+                    if (walker.Check(TypeOfToken::OPERATOR, ";")) walker.Next();
+                }
+                PPCounter* counter = env->find(counter_name.value);
+                if (counter) counter->value--;
+                else reportError(PREPROCESSOR_ERRORS::COUNTER_NOT_FOUND(counter_name));
+                continue;
+            }
+
+            // ---------- #set <name> = <integer expression>; ----------
+            if (token.type == TypeOfToken::DIRECTIVE && token.value == "set") {
+                walker.Next();
+                if (!walker.CheckType(TypeOfToken::LITERAL)) {
+                    reportError(PREPROCESSOR_ERRORS::WAITING("expected counter name", walker.safeGet(), "<name>", "#set <name> = <integer expression>;"));
+                    while (!walker.Check(TypeOfToken::OPERATOR, ";") && !walker.CheckType(TypeOfToken::END_OF_FILE) && !walker.isOuted()) walker.Next();
+                    if (walker.Check(TypeOfToken::OPERATOR, ";")) walker.Next();
+                    continue;
+                }
+                Token counter_name = walker.safeGet();
+                walker.Next();
+                if (!walker.Check(TypeOfToken::OPERATOR, "=")) {
+                    reportError(PREPROCESSOR_ERRORS::WAITING("expected '='", walker.safeGet(), "=", "#set <name> = <integer expression>;"));
+                    while (!walker.Check(TypeOfToken::OPERATOR, ";") && !walker.CheckType(TypeOfToken::END_OF_FILE) && !walker.isOuted()) walker.Next();
+                    if (walker.Check(TypeOfToken::OPERATOR, ";")) walker.Next();
+                    continue;
+                }
+                walker.Next();
+                std::vector<Token> init_tokens;
+                while (!walker.Check(TypeOfToken::OPERATOR, ";") && !walker.CheckType(TypeOfToken::END_OF_FILE) && !walker.isOuted()) {
+                    init_tokens.push_back(walker.safeGet());
+                    walker.Next();
+                }
+                if (walker.Check(TypeOfToken::OPERATOR, ";")) walker.Next();
+                else reportError(PREPROCESSOR_ERRORS::WAITING("expected ';'", walker.safeGet(), ";", "#set <name> = <integer expression>;"));
+
+                PPCounter* counter = env->find(counter_name.value);
+                if (!counter) {
+                    reportError(PREPROCESSOR_ERRORS::COUNTER_NOT_FOUND(counter_name));
+                    continue;
+                }
+                size_t pos = 0;
+                bool ok = true;
+                long long value = ppParseCompare(init_tokens, pos, env, 0, ok);
+                if (ok && pos < init_tokens.size()) {
+                    ppCondError(ok, init_tokens[pos], "unexpected token '" + init_tokens[pos].value + "'");
+                }
+                if (ok) counter->value = value;
+                continue;
+            }
+
+            // ---------- #if (<condition>) { ... } [#elif (<condition>) { ... }]* [#else { ... }] ----------
             if (token.type == TypeOfToken::DIRECTIVE && token.value == "if") {
                 Token if_token = token;
-                walker.Next();
-                if (!walker.CheckType(TypeOfToken::BRACE_LEFT)) {
-                    reportError(PREPROCESSOR_ERRORS::WAITING("expected '('", walker.safeGet(), "(", "#if (<condition>) { ... }"));
-                    continue;
-                }
-                walker.Next();
-                auto condition = ppReadParenBody(walker);
-                if (!walker.CheckType(TypeOfToken::BRACE_RIGHT)) {
-                    reportError(PREPROCESSOR_ERRORS::WAITING("expected ')'", walker.safeGet(), ")", "#if (<condition>) { ... }"));
-                    continue;
-                }
-                walker.Next();
-                if (!walker.CheckType(TypeOfToken::BRACE_LEFT_CURVE)) {
-                    reportError(PREPROCESSOR_ERRORS::WAITING("expected '{'", walker.safeGet(), "{", "#if (<condition>) { ... }"));
-                    continue;
-                }
-                walker.Next();
-                auto then_body = ppReadCurveBody(walker);
-                if (!walker.CheckType(TypeOfToken::BRACE_RIGHT_CURVE)) {
-                    reportError(PREPROCESSOR_ERRORS::WAITING("expected '}'", walker.safeGet(), "}", "#if (<condition>) { ... }"));
-                    continue;
-                }
-                walker.Next();
+                bool any_matched = false;
+                bool done = false;
 
-                std::vector<Token> else_body;
-                bool has_else = false;
+                auto parseOneIfBranch = [&](Token& branch_tok, std::vector<Token>& cond_out, std::vector<Token>& body_out) -> bool {
+                    walker.Next();
+                    if (!walker.CheckType(TypeOfToken::BRACE_LEFT)) {
+                        reportError(PREPROCESSOR_ERRORS::WAITING("expected '('", walker.safeGet(), "(", "#if/#elif (<condition>) { ... }"));
+                        return false;
+                    }
+                    walker.Next();
+                    cond_out = ppReadParenBody(walker);
+                    if (!walker.CheckType(TypeOfToken::BRACE_RIGHT)) {
+                        reportError(PREPROCESSOR_ERRORS::WAITING("expected ')'", walker.safeGet(), ")", "#if/#elif (<condition>) { ... }"));
+                        return false;
+                    }
+                    walker.Next();
+                    if (!walker.CheckType(TypeOfToken::BRACE_LEFT_CURVE)) {
+                        reportError(PREPROCESSOR_ERRORS::WAITING("expected '{'", walker.safeGet(), "{", "#if/#elif (<condition>) { ... }"));
+                        return false;
+                    }
+                    walker.Next();
+                    body_out = ppReadCurveBody(walker);
+                    if (!walker.CheckType(TypeOfToken::BRACE_RIGHT_CURVE)) {
+                        reportError(PREPROCESSOR_ERRORS::WAITING("expected '}'", walker.safeGet(), "}", "#if/#elif (<condition>) { ... }"));
+                        return false;
+                    }
+                    walker.Next();
+                    (void)branch_tok;
+                    return true;
+                };
+
+                // first #if
+                {
+                    std::vector<Token> condition, body;
+                    if (!parseOneIfBranch(if_token, condition, body)) continue;
+                    if (ppEvalCondition(condition, env, if_token)) {
+                        auto expanded = expandDirectives(body, depth, env);
+                        open_tokens.insert(open_tokens.end(), expanded.begin(), expanded.end());
+                        any_matched = true;
+                    }
+                    done = any_matched;
+                }
+
+                // #elif chains
+                while (walker.safeGet().type == TypeOfToken::DIRECTIVE && walker.safeGet().value == "elif") {
+                    Token elif_tok = walker.safeGet();
+                    std::vector<Token> condition, body;
+                    if (!parseOneIfBranch(elif_tok, condition, body)) { done = true; break; }
+                    if (!done) {
+                        if (ppEvalCondition(condition, env, elif_tok)) {
+                            auto expanded = expandDirectives(body, depth, env);
+                            open_tokens.insert(open_tokens.end(), expanded.begin(), expanded.end());
+                            any_matched = true;
+                            done = true;
+                        }
+                    }
+                    // if done, branch was parsed but discarded
+                }
+
+                // optional #else
                 if (walker.safeGet().type == TypeOfToken::DIRECTIVE && walker.safeGet().value == "else") {
                     walker.Next();
                     if (!walker.CheckType(TypeOfToken::BRACE_LEFT_CURVE)) {
@@ -1233,20 +1477,113 @@ struct Preprocessor {
                         continue;
                     }
                     walker.Next();
-                    else_body = ppReadCurveBody(walker);
+                    auto else_body = ppReadCurveBody(walker);
                     if (!walker.CheckType(TypeOfToken::BRACE_RIGHT_CURVE)) {
                         reportError(PREPROCESSOR_ERRORS::WAITING("expected '}'", walker.safeGet(), "}", "#else { ... }"));
                         continue;
                     }
                     walker.Next();
-                    has_else = true;
+                    if (!done) {
+                        auto expanded = expandDirectives(else_body, depth, env);
+                        open_tokens.insert(open_tokens.end(), expanded.begin(), expanded.end());
+                    }
+                }
+                continue;
+            }
+
+            // ---------- #foreach (name in iterable...) { ... } ----------
+            if (token.type == TypeOfToken::DIRECTIVE && token.value == "foreach") {
+                Token fe_tok = token;
+                walker.Next();
+                if (!walker.CheckType(TypeOfToken::BRACE_LEFT)) {
+                    reportError(PREPROCESSOR_ERRORS::PP_FOREACH_INVALID(fe_tok, "expected '('"));
+                    continue;
+                }
+                walker.Next();
+                auto header = ppReadParenBody(walker);
+                if (!walker.CheckType(TypeOfToken::BRACE_RIGHT)) {
+                    reportError(PREPROCESSOR_ERRORS::PP_FOREACH_INVALID(fe_tok, "expected ')'"));
+                    continue;
+                }
+                walker.Next();
+                if (!walker.CheckType(TypeOfToken::BRACE_LEFT_CURVE)) {
+                    reportError(PREPROCESSOR_ERRORS::WAITING("expected '{'", walker.safeGet(), "{", "#foreach (name in iterable) { ... }"));
+                    continue;
+                }
+                walker.Next();
+                auto body = ppReadCurveBody(walker);
+                if (!walker.CheckType(TypeOfToken::BRACE_RIGHT_CURVE)) {
+                    reportError(PREPROCESSOR_ERRORS::WAITING("expected '}'", walker.safeGet(), "}", "#foreach (name in iterable) { ... }"));
+                    continue;
+                }
+                walker.Next();
+
+                // parse header: <name> in <iterable...>
+                if (header.size() < 3 || header[0].type != TypeOfToken::LITERAL ||
+                    !(header[1].type == TypeOfToken::LITERAL && header[1].value == "in")) {
+                    reportError(PREPROCESSOR_ERRORS::PP_FOREACH_INVALID(fe_tok, "expected 'name in iterable'"));
+                    continue;
+                }
+                String iter_name = header[0].value;
+                std::vector<Token> iter_tokens(header.begin() + 2, header.end());
+
+                std::vector<std::vector<Token>> items;
+                bool resolved = false;
+                // Case 1: iterable is a single name that maps to macro-arg items/define.
+                if (iter_tokens.size() == 1 && iter_tokens[0].type == TypeOfToken::LITERAL) {
+                    String iterable = iter_tokens[0].value;
+                    auto* arg_items = env ? env->findArgItems(iterable) : nullptr;
+                    if (arg_items) {
+                        items = *arg_items;
+                        resolved = true;
+                    } else {
+                        std::vector<Token>* flat = env ? env->findArg(iterable) : nullptr;
+                        std::vector<Token> flat_owned;
+                        if (!flat) {
+                            for (auto& d : defines) if (d.name_token.value == iterable) { flat_owned = d.tokens; flat = &flat_owned; break; }
+                        }
+                        if (flat) { iter_tokens = *flat; /* fall through to split */ }
+                        else {
+                            // unknown single name: treat as one-item iterable (the name token itself)
+                            items.push_back(iter_tokens);
+                            resolved = true;
+                        }
+                    }
+                }
+                // Case 2: split token sequence by top-level commas.
+                if (!resolved) {
+                    std::vector<Token> cur;
+                    int pd=0, cd=0;
+                    for (auto& t : iter_tokens) {
+                        if (t.type==TypeOfToken::BRACE_LEFT) pd++;
+                        else if (t.type==TypeOfToken::BRACE_RIGHT) pd--;
+                        else if (t.type==TypeOfToken::BRACE_LEFT_CURVE) cd++;
+                        else if (t.type==TypeOfToken::BRACE_RIGHT_CURVE) cd--;
+                        if (t.type==TypeOfToken::OPERATOR && t.value=="," && pd==0 && cd==0) {
+                            if (!cur.empty()) items.push_back(cur);
+                            cur.clear();
+                        } else {
+                            cur.push_back(t);
+                        }
+                    }
+                    if (!cur.empty()) items.push_back(cur);
                 }
 
-                bool condition_true = ppEvalCondition(condition, env, if_token);
-                const auto& chosen = condition_true ? then_body : else_body;
-                if (condition_true || has_else) {
-                    auto expanded = expandDirectives(chosen, depth, env);
+                // Бесконечный #foreach невозможен (итерируем конечный список), но
+                // ставим общий лимит на всякий случай.
+                env->loop_depth++;
+                int iteration = 0;
+                for (size_t i = 0; i < items.size() && iteration < MAX_PP_WHILE_ITERATIONS; i++, iteration++) {
+                    env->continue_flag = false;
+                    auto substituted = ppSubstituteName(body, iter_name, items[i]);
+                    auto pasted = concatTokens(substituted);
+                    auto expanded = expandDirectives(pasted, depth, env);
                     open_tokens.insert(open_tokens.end(), expanded.begin(), expanded.end());
+                    if (env->break_flag) { env->break_flag = false; break; }
+                }
+                env->loop_depth--;
+                if (iteration == MAX_PP_WHILE_ITERATIONS) {
+                    reportError(PREPROCESSOR_ERRORS::WHILE_ITERATION_LIMIT(fe_tok, MAX_PP_WHILE_ITERATIONS));
                 }
                 continue;
             }
@@ -1278,13 +1615,21 @@ struct Preprocessor {
                 }
                 walker.Next();
 
+                env->loop_depth++;
                 int iteration = 0;
+                bool broke = false;
                 for (; iteration < MAX_PP_WHILE_ITERATIONS; iteration++) {
                     if (!ppEvalCondition(condition, env, while_token)) break;
+                    env->continue_flag = false;
                     auto expanded = expandDirectives(body, depth, env);
                     open_tokens.insert(open_tokens.end(), expanded.begin(), expanded.end());
+                    if (env->break_flag) { env->break_flag = false; broke = true; break; }
+                    if (env->continue_flag) { env->continue_flag = false; }
                 }
-                if (iteration == MAX_PP_WHILE_ITERATIONS) {
+                if (!broke) env->break_flag = false;
+                env->continue_flag = false;
+                env->loop_depth--;
+                if (iteration == MAX_PP_WHILE_ITERATIONS && !broke) {
                     reportError(PREPROCESSOR_ERRORS::WHILE_ITERATION_LIMIT(while_token, MAX_PP_WHILE_ITERATIONS));
                 }
                 continue;
@@ -1379,6 +1724,7 @@ struct Preprocessor {
                 }
 
                 std::vector<std::vector<Token>> resolved_args;
+                std::vector<std::vector<std::vector<Token>>> resolved_arg_items;
                 int call_idx = 0;
                 bool args_ok = true;
 
@@ -1392,10 +1738,12 @@ struct Preprocessor {
                             break;
                         }
                         resolved_args.push_back(call_args[call_idx]);
+                        resolved_arg_items.push_back({call_args[call_idx]});
                         call_idx++;
                     }
                     else if (macro_arg.is_infinite_variadic()) {
                         std::vector<Token> var_tokens;
+                        std::vector<std::vector<Token>> items;
                         bool first = true;
                         for (int j = call_idx; j < call_args.size(); j++) {
                             if (!first) {
@@ -1406,8 +1754,10 @@ struct Preprocessor {
                             }
                             first = false;
                             var_tokens.insert(var_tokens.end(), call_args[j].begin(), call_args[j].end());
+                            items.push_back(call_args[j]);
                         }
                         resolved_args.push_back(var_tokens);
+                        resolved_arg_items.push_back(items);
                         call_idx = call_args.size();
                     }
                     else {
@@ -1418,6 +1768,7 @@ struct Preprocessor {
                             break;
                         }
                         std::vector<Token> var_tokens;
+                        std::vector<std::vector<Token>> items;
                         for (int j = 0; j < need; j++) {
                             if (j > 0) {
                                 Token comma;
@@ -1426,9 +1777,11 @@ struct Preprocessor {
                                 var_tokens.push_back(comma);
                             }
                             var_tokens.insert(var_tokens.end(), call_args[call_idx].begin(), call_args[call_idx].end());
+                            items.push_back(call_args[call_idx]);
                             call_idx++;
                         }
                         resolved_args.push_back(var_tokens);
+                        resolved_arg_items.push_back(items);
                     }
                 }
 
@@ -1467,6 +1820,10 @@ struct Preprocessor {
                 // Счётчики изолированы на одно раскрытие макроса: повторный вызов
                 // начинается с чистой таблицы и не видит значения прошлого вызова.
                 PPCounterEnv macro_counters;
+                for (int i = 0; i < macro.args_tokens.size(); i++) {
+                    macro_counters.macro_args.push_back({macro.args_tokens[i].token.value, resolved_args[i]});
+                    macro_counters.macro_arg_items.push_back({macro.args_tokens[i].token.value, resolved_arg_items[i]});
+                }
                 auto expanded_body = expandDirectives(pasted_body, depth + 1, &macro_counters);
                 open_tokens.insert(open_tokens.end(), expanded_body.begin(), expanded_body.end());
                 continue;

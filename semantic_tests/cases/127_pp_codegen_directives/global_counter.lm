@@ -1,0 +1,11 @@
+﻿// @name: global __COUNTER__ is monotonic across expansions
+// @run: both
+// @out_lines:
+// | 0
+// | 1
+// | 2
+
+#macro id() { __COUNTER__ }
+echo id();
+echo id();
+echo id();

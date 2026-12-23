@@ -1,0 +1,14 @@
+// @name: #foreach inline list with nested #if/#defined
+// @run: both
+// @out_lines:
+// | 1
+// | skip
+// | 3
+
+#define SKIP2 = 1;
+#macro m() {
+#foreach (x in 1, 2, 3) {
+#if (#defined(SKIP2) && x == 2) { echo "skip"; } #else { echo x; }
+}
+}
+m()

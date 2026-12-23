@@ -1,0 +1,21 @@
+// @name: token paste with macro args and __COUNTER__
+// @run: both
+// @out_lines:
+// | 10
+// | 20
+// | 1
+// | 1
+
+#macro make_var(name, val) {
+let v_$$name = val;
+}
+make_var(a, 10)
+make_var(b, 20)
+echo v_a;
+echo v_b;
+
+#macro uniq() { __COUNTER__ }
+let u1 = uniq();
+let u2 = uniq();
+echo u2 - u1;
+echo 1;

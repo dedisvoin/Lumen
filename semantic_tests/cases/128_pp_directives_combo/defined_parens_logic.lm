@@ -1,0 +1,11 @@
+// @name: defined() in #if with parens and arithmetic
+// @run: both
+// @out_lines:
+// | 1
+// | 2
+// | 3
+
+#define X = 10;
+#if (defined(X) && (X > 5)) { echo 1; } #else { echo 0; }
+#if (!defined(Y) && (X == 10)) { echo 2; }
+#if ((1 + 2) == 3 && #defined(X)) { echo 3; }

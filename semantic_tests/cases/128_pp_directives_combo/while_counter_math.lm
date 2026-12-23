@@ -1,0 +1,16 @@
+// @name: while with counter math and comparisons
+// @run: both
+// @out_lines:
+// | 3
+// | 2
+// | 1
+// | 0
+
+#macro m() {
+#counter I = 3;
+#while (#get_counter(I) >= 0) {
+echo I;
+#dec I;
+}
+}
+m()

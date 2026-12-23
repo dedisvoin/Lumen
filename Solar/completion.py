@@ -171,8 +171,30 @@ _DYNAMIC_PATTERNS = (
 
 # Специальные описания директив (показываются в списке справа от слова)
 _DIRECTIVE_DESCRIPTIONS = {
-    #"#define": "макроопределение: #define NAME = value",
-    #"#macro": "макрофункция: #macro NAME(...)",
+    "#define": "Define a preprocessor constant/macro (#define NAME = value;)",
+    "#macro": "Define a preprocessor macro (#macro name(args) { ... })",
+    "#ifdef": "Conditional compilation if defined (#ifdef NAME { ... })",
+    "#ifndef": "Conditional compilation if not defined (#ifndef NAME { ... })",
+    "#elifdef": "Else-if branch for preprocessor conditions (#elifdef NAME { ... })",
+    "#undef": "Undefine a preprocessor macro/constant (#undef NAME)",
+    "#else": "Else branch for preprocessor conditions",
+    "#include": "Include another source file (#include \"file.lm\";)",
+    "#cppinclude": "Include a C/C++ header in generated output (#cppinclude \"file.h\")",
+    "#pragma": "Compiler/preprocessor pragma (#pragma once)",
+    "#if": "Value preprocessor conditional (#if (<cond>) { ... } #else { ... })",
+    "#elif": "Value preprocessor elif branch (#elif (<cond>) { ... })",
+    "#while": "Compile-time preprocessor loop (#while (<cond>) { ... })",
+    "#counter": "Declare integer preprocessor counter (#counter I = <expr>;)",
+    "#inc": "Increment preprocessor counter (#inc I;)",
+    "#dec": "Decrement preprocessor counter (#dec I;)",
+    "#set": "Set preprocessor counter value (#set I = <expr>;)",
+    "#get_counter": "Read preprocessor counter value (#get_counter(I))",
+    "#defined": "Check if a name is defined in conditions (#defined(NAME))",
+    "#error": "Emit a preprocessor error (#error \"msg\")",
+    "#warning": "Emit a preprocessor warning (#warning \"msg\")",
+    "#break": "Break out of #while/#foreach",
+    "#continue": "Continue next iteration of #while/#foreach",
+    "#foreach": "Iterate over a list/variadic args (#foreach (x in items) { ... })",
 }
 
 # Задержка пересборки слов после изменения текста (динамические слова)

@@ -1,0 +1,24 @@
+// @name: #foreach with nested #while/#counter
+// @run: both
+// @out_lines:
+// | 1
+// | 1
+// | 2
+// | 1
+// | 2
+// | 3
+
+#macro repeat(n) {
+#counter J = 1;
+#while (#get_counter(J) <= n) {
+echo J;
+#inc J;
+}
+}
+
+#macro m() {
+#foreach (x in 1, 2, 3) {
+repeat(x)
+}
+}
+m()

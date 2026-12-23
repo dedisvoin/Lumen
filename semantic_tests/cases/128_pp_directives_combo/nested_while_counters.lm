@@ -1,0 +1,26 @@
+// @name: nested #while with independent counters
+// @run: both
+// @out_lines:
+// | 1
+// | 1
+// | 1
+// | 2
+// | 2
+// | 1
+// | 2
+// | 2
+
+#macro grid() {
+#counter I = 1;
+#counter J = 1;
+#while (#get_counter(I) <= 2) {
+#set J = 1;
+#while (#get_counter(J) <= 2) {
+echo I;
+echo J;
+#inc J;
+}
+#inc I;
+}
+}
+grid()

@@ -1,0 +1,20 @@
+// @name: #while with #break/#continue/#dec/#set
+// @run: both
+// @out_lines:
+// | 5
+// | 4
+// | 2
+// | 1
+// | done
+
+#macro countdown() {
+#counter I = 6;
+#while (#get_counter(I) > 0) {
+#dec I;
+#if (#get_counter(I) == 3) { #continue }
+#if (#get_counter(I) == 0) { #break }
+echo I;
+}
+echo "done";
+}
+countdown()

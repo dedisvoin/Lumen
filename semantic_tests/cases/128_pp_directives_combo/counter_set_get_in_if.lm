@@ -1,0 +1,19 @@
+// @name: #counter + #set with expr + counter in conditions
+// @run: both
+// @out_lines:
+// | 6
+// | 3
+// | 1
+// | boom
+
+#macro m() {
+#counter X = 2;
+#set X = #get_counter(X) * 3;
+echo X;
+#set X = #get_counter(X) / 2;
+echo X;
+#set X = #get_counter(X) - 2;
+echo X;
+#if (#get_counter(X) == 1) { echo "boom"; } #else { echo "no"; }
+}
+m()

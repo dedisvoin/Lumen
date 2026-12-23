@@ -1,0 +1,28 @@
+// @name: variadic #foreach + counter accumulation
+// @run: both
+// @out_lines:
+// | 10
+// | 20
+// | 30
+// | 60
+
+#macro emit_scaled(args...) {
+#counter IDX = 1;
+#foreach (x in args) {
+echo (IDX * 10);
+#inc IDX;
+}
+}
+
+#macro sum_scaled(args...) {
+#counter IDX = 1;
+#counter ACC = 0;
+#foreach (x in args) {
+#set ACC = #get_counter(ACC) + (IDX * 10);
+#inc IDX;
+}
+echo ACC;
+}
+
+emit_scaled(a, b, c)
+sum_scaled(a, b, c)

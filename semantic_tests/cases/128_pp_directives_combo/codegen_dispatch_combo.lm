@@ -1,0 +1,20 @@
+// @name: codegen combo - macro paste + if/elif + counter + foreach
+// @run: both
+// @out_lines:
+// | 10
+// | 20
+// | 30
+// | 60
+
+#macro make_getter(name, val) {
+fn get_$$name() -> i64 : { ret val; }
+}
+
+make_getter(a, 10)
+make_getter(b, 20)
+make_getter(c, 30)
+
+echo get_a();
+echo get_b();
+echo get_c();
+echo get_a() + get_b() + get_c();

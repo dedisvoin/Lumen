@@ -1,0 +1,30 @@
+// @name: #if/#elif with #defined and && || !
+// @run: both
+// @out_lines:
+// | 2
+// | 10
+// | ok
+
+#define FOO = 1;
+
+#if (#defined(FOO) && !#defined(BAR)) {
+echo 2;
+} #elif (#defined(BAR)) {
+echo 99;
+} #else {
+echo 0;
+}
+
+#if (!#defined(FOO) || #defined(BAR)) {
+echo 0;
+} #elif (#defined(FOO) && 1) {
+echo 10;
+}
+
+#if (0) {
+echo "bad";
+} #elif (0) {
+echo "bad2";
+} #else {
+echo "ok";
+}

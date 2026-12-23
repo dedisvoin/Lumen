@@ -1,0 +1,12 @@
+// @name: #foreach iterates over define token list
+// @run: both
+// @out_lines:
+// | 1
+// | 2
+// | 3
+
+#define NUMS = 1, 2, 3;
+#macro emit() {
+#foreach (n in NUMS) { echo n; }
+}
+emit()

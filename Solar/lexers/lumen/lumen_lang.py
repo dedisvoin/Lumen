@@ -135,7 +135,9 @@ class LumenLangLexer(QsciLexerCustom):
                       'Array', 'Tuple'}
         self.literals = {'true', 'false', 'null', 'self', 'this'}
         self.directives = {'#define', '#macro', '#ifdef', '#elifdef', '#undef',
-                           '#else', '#ifndef', '#include', '#cppinclude', '#pragma'}
+                           '#else', '#ifndef', '#include', '#cppinclude', '#pragma',
+                           '#if', '#elif', '#while', '#counter', '#inc', '#dec', '#set', '#get_counter',
+                           '#defined', '#error', '#warning', '#break', '#continue', '#foreach'}
         # Операторы-ключевые слова (new/del/typeof/...) красим как обычные
         # ключевые слова: в компайлере это KEYWORD-токены, как `let`/`if`.
         self.special_keywords: Set[str] = set()

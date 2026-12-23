@@ -1,0 +1,12 @@
+﻿// @name: #foreach over inline list
+// @run: both
+// @out_lines:
+// | 1
+// | 2
+// | 3
+
+#macro m() {
+#foreach (x in 1, 2, 3) { x
+}
+}
+m()

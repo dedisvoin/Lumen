@@ -1,0 +1,10 @@
+// @name: include + ifndef guard block + macro
+// @run: both
+// @out_lines:
+// | 100
+// | 142
+
+#include "semantic_tests/cases/128_pp_directives_combo/guard_header.inc"
+
+echo BASE;
+echo ADD_BASE(42);

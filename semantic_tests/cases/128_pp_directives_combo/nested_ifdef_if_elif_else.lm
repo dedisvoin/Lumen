@@ -1,0 +1,20 @@
+// @name: nested #ifdef with #if/#elif/#else and #defined
+// @run: both
+// @out_lines:
+// | A
+// | B2
+// | C
+
+#define A = 1;
+#define MODE = 2;
+
+#ifdef A {
+echo "A";
+#if (MODE == 1) { echo "B1"; }
+#elif (MODE == 2) { echo "B2"; }
+#else { echo "B3"; }
+}
+
+#ifndef NOPE {
+#if (#defined(A) && #defined(MODE)) { echo "C"; }
+}

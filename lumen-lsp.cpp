@@ -1089,6 +1089,10 @@ static JsonValue buildCompletion(const string& text, const string& path, int lsp
             {"#define",KIND_DIRECTIVE},{"#macro",KIND_DIRECTIVE},{"#ifdef",KIND_DIRECTIVE},{"#elifdef",KIND_DIRECTIVE},{"#undef",KIND_DIRECTIVE},
             {"#else",KIND_DIRECTIVE},{"#ifndef",KIND_DIRECTIVE},{"#include",KIND_DIRECTIVE},
             {"#cppinclude",KIND_DIRECTIVE},{"#pragma",KIND_DIRECTIVE},
+            {"#if",KIND_DIRECTIVE},{"#elif",KIND_DIRECTIVE},{"#while",KIND_DIRECTIVE},{"#counter",KIND_DIRECTIVE},
+            {"#inc",KIND_DIRECTIVE},{"#dec",KIND_DIRECTIVE},{"#set",KIND_DIRECTIVE},{"#get_counter",KIND_DIRECTIVE},
+            {"#defined",KIND_DIRECTIVE},{"#error",KIND_DIRECTIVE},{"#warning",KIND_DIRECTIVE},
+            {"#break",KIND_DIRECTIVE},{"#continue",KIND_DIRECTIVE},{"#foreach",KIND_DIRECTIVE},
         };
         for (const auto& si : kStatics)
             if (matchPrefix(si.name) && !da.global_context.has_variable(String(si.name)))
@@ -1251,9 +1255,15 @@ static bool wordAt(const std::string& text, size_t pos,
     if (pos > text.size()) return false;
     size_t s = pos;
     while (s > 0 && isIdentChar(text[s-1])) s--;
+    // Включаем ведущий '#', чтобы hover/resolve находил директивы целиком
+    // ("#counter"/"#if"/...) а не внутреннее слово ("counter"/"if").
+    if (s > 0 && text[s-1] == '#' && (s == pos || isIdentChar(text[s]))) s--;
     size_t e = pos;
+    // Курсор прямо на '#': захватываем '#'+идентификатор.
+    if (s < text.size() && text[s] == '#' && e == s) e = s + 1;
     while (e < text.size() && isIdentChar(text[e])) e++;
     if (s == e) return false;
+    if (e == s + 1 && text[s] == '#') return false;
     start = s; end = e;
     word = text.substr(s, e - s);
     return true;

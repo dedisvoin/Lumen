@@ -1,0 +1,15 @@
+// @name: #break/#continue inside #foreach
+// @run: both
+// @out_lines:
+// | 1
+// | 3
+// | 4
+
+#macro m() {
+#foreach (x in 1, 2, 3, 4, 5) {
+#if (x == 2) { #continue }
+#if (x == 5) { #break }
+echo x;
+}
+}
+m()

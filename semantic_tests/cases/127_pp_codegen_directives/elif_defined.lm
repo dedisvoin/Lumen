@@ -1,0 +1,15 @@
+﻿// @name: #elif value chain selects first true branch
+// @run: both
+// @out_lines:
+// | 2
+
+#define A = 1;
+#define B = 1;
+#if (#defined(A) && 0) {
+let x = 1;
+} #elif (#defined(B)) {
+let x = 2;
+} #else {
+let x = 3;
+}
+echo x;

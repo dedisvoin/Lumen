@@ -1,0 +1,11 @@
+// @name: #undef removes macro then redefine
+// @run: both
+// @out_lines:
+// | 1
+// | 2
+
+#macro F() { 1 }
+echo F();
+#undef F
+#macro F() { 2 }
+echo F();

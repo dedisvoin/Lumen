@@ -1,0 +1,26 @@
+// @name: combo include + ifdef/ifndef/elifdef/else/undef
+// @run: both
+// @out_lines:
+// | 1
+// | 2
+// | 3
+// | 4
+
+#include "semantic_tests/cases/128_pp_directives_combo/combo_header.inc"
+
+#ifdef FEAT_A { echo 1; }
+#ifndef FEAT_MISSING { echo 2; }
+
+#undef FEAT_A
+#define FEAT_B = 1;
+
+#ifdef FEAT_A {
+  echo 99;
+} #elifdef FEAT_B {
+  echo 3;
+} #else {
+  echo 98;
+}
+
+#undef FEAT_B
+#ifdef FEAT_B { echo 97; } #else { echo 4; }

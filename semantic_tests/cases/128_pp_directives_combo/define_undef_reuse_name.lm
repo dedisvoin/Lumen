@@ -1,0 +1,15 @@
+// @name: #define/#undef reuse same name with different value
+// @run: both
+// @out_lines:
+// | 1
+// | 2
+// | 3
+
+#define X = 1;
+echo X;
+#undef X
+#define X = 2;
+echo X;
+#undef X
+#define X = 3;
+echo X;

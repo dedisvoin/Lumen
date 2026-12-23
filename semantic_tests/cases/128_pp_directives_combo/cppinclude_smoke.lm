@@ -1,0 +1,7 @@
+// @name: #cppinclude emits include and does not break build
+// @run: both
+// @out_lines:
+// | 1
+
+#cppinclude "semantic_tests/cases/128_pp_directives_combo/cpp_helper.hpp"
+echo 1;

@@ -1,0 +1,32 @@
+// @name: ifdef/ifndef/elifdef/else/undef chain
+// @run: both
+// @out_lines:
+// | A
+// | C
+// | D
+// | E
+
+#define A = 1;
+#define B = 1;
+#undef B
+
+#ifdef A {
+echo "A";
+}
+
+#ifdef B {
+echo "B_BAD";
+} #elifdef A {
+echo "C";
+}
+
+#ifndef B {
+echo "D";
+} #else {
+echo "D_BAD";
+}
+
+#undef A
+#ifndef A {
+echo "E";
+}

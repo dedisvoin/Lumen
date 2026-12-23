@@ -1,0 +1,22 @@
+// @name: macro generates #if/#elif chain using args
+// @run: both
+// @out_lines:
+// | small
+// | medium
+// | big
+
+#macro classify(name, v) {
+fn name() -> str : {
+#if (v < 10) { ret "small"; }
+#elif (v < 100) { ret "medium"; }
+#else { ret "big"; }
+}
+}
+
+classify(f1, 3)
+classify(f2, 50)
+classify(f3, 200)
+
+echo f1();
+echo f2();
+echo f3();

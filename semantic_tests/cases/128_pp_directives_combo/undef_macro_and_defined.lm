@@ -1,0 +1,13 @@
+// @name: #undef macro + #defined sees macros
+// @run: both
+// @out_lines:
+// | yes
+// | no
+// | 7
+
+#macro F() { 1 }
+#if (#defined(F)) { echo "yes"; } #else { echo "no"; }
+#undef F
+#if (#defined(F)) { echo "yes"; } #else { echo "no"; }
+#macro F() { 7 }
+echo F();

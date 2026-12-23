@@ -1,0 +1,13 @@
+﻿// @name: #foreach over variadic macro args
+// @run: both
+// @out_lines:
+// | 10
+// | 20
+// | 30
+
+#macro sum3(args...) {
+#foreach (x in args) {
+echo x;
+}
+}
+sum3(10, 20, 30)

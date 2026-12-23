@@ -1,0 +1,13 @@
+﻿// @name: #set and #dec mutate counter
+// @run: both
+// @out_lines:
+// | 13
+
+#macro m() {
+#counter I = 5;
+#dec I;
+#dec I;
+#set I = #get_counter(I) + 10;
+I
+}
+echo m();

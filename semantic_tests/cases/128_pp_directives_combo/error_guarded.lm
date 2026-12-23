@@ -1,0 +1,11 @@
+// @name: #error fires only when condition matches
+// @run: -r
+// @error: error[212]
+
+#define NEED = 0;
+#if (!#defined(NEED)) {
+#error "NEED missing"
+} #elif (NEED == 0) {
+#error "NEED must be non-zero"
+}
+let x = 1;

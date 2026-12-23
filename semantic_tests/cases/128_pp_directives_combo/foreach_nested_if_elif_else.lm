@@ -1,0 +1,16 @@
+// @name: #foreach items classified by nested #if/#elif/#else
+// @run: both
+// @out_lines:
+// | one
+// | two
+// | other
+// | other
+
+#macro classify(args...) {
+#foreach (x in args) {
+#if (x == 1) { echo "one"; }
+#elif (x == 2) { echo "two"; }
+#else { echo "other"; }
+}
+}
+classify(1, 2, 5, 9)

@@ -1,0 +1,6 @@
+﻿// @name: #error stops preprocessing
+// @run: -r
+// @error: error[212]
+
+#error "boom"
+let x = 1;
