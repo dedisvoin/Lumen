@@ -35,6 +35,7 @@ DEFAULTS: dict = {
     "general.ui_font_size": UI_FONT_SIZE,
     "editor.code_font_family": "",
     "editor.code_font_size": CODE_FONT_SIZE,
+    "editor.line_spacing": 0,
     "editor.tab_width": DEFAULT_TAB_WIDTH,
     "editor.eol_mode": "lf",
     "editor.show_line_numbers": True,

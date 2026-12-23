@@ -1,192 +1,155 @@
-"""
-CodeSnap renderer
-"""
-from typing import List
-from PyQt6.QtCore import Qt, QRect, QPointF
-from PyQt6.QtGui import QColor, QPainter, QFont, QFontMetrics, QPainterPath
+"""Общая раскладка для предпросмотра CodeSnap и полноразмерного PNG."""
+from itertools import groupby
+from math import ceil
+from pathlib import Path
+
+from PyQt6.QtCore import QPointF, QRectF, QSize, Qt
+from PyQt6.QtGui import (
+    QColor, QFont, QFontMetricsF, QImage, QLinearGradient, QPainter,
+    QPen, QRadialGradient, QTextCharFormat, QTextLayout, QTextOption,
+)
+
+from Solar.font_settings import code_font_family, ui_font_family
+
+
+BACKDROPS = {
+    "Лагуна": ("#a7f1cf", "#4dbec8", "#304eac", "#c5e1ff"),
+    "Закат": ("#ffe2a5", "#f78c72", "#943971", "#f9c5e3"),
+    "Графит": ("#b0baca", "#68758a", "#273346", "#d0d9e8"),
+}
 
 
 class CodeSnapRenderer:
-    def __init__(self):
-        pass
+    BORDER = 44
+    PAD = 25
+    HEADER = 46
 
-    def _resolve_style(self, style: int, data, theme_colors):
-        """Return (QColor, bold, italic) for a style id."""
-        meta = getattr(data, 'style_meta', None) or {}
-        m = meta.get(style)
-        if m is None:
-            m = meta.get(str(style))
-        if isinstance(m, dict):
-            fg = m.get('fg')
-            if fg:
-                try:
-                    return QColor(fg), bool(m.get('bold')), bool(m.get('italic'))
-                except Exception:
-                    pass
-        # fallback to theme fg
-        try:
-            if theme_colors is not None and getattr(theme_colors, 'fg', None):
-                fg = theme_colors.fg
-                return (QColor(fg) if not isinstance(fg, QColor) else QColor(fg)), False, False
-        except Exception:
-            pass
-        return QColor('#d4d4d4'), False, False
+    def __init__(self, data, theme):
+        self.theme = theme
+        self.title = Path(data.file_path).name if data.file_path else "Untitled"
+        self.font = QFont(data.font_family or code_font_family())
+        self.font.setPixelSize(18)
+        self.font.setStyleHint(QFont.StyleHint.Monospace)
+        fm = QFontMetricsF(self.font)
+        self.leading = ceil(fm.height() * 1.32)
+        option = QTextOption()
+        option.setTabStopDistance(fm.horizontalAdvance(" ") * data.tab_width)
+        option.setFlags(QTextOption.Flag.IncludeTrailingSpaces)
+        option.setTextDirection(Qt.LayoutDirection.LeftToRight)
+        formats = {}
+        for sid, meta in (data.style_meta or {}).items():
+            fmt = QTextCharFormat()
+            fmt.setForeground(QColor(meta.get("fg") or theme.fg))
+            if meta.get("bold"):
+                fmt.setFontWeight(QFont.Weight.Bold)
+            fmt.setFontItalic(bool(meta.get("italic")))
+            formats[sid] = fmt
 
-    def _style_to_color(self, style: int, theme_colors):
-        if theme_colors is None:
-            # fallback
-            return QColor('#d4d4d4')
-        # try common mappings used by themes
-        # many themes have: keyword, string, number, comment, function, type
-        try:
-            if hasattr(theme_colors, 'keyword') and style in (1, 5, 6):
-                return QColor(theme_colors.keyword)
-            if hasattr(theme_colors, 'string') and style in (3, 4):
-                return QColor(theme_colors.string)
-            if hasattr(theme_colors, 'number') and style == 2:
-                return QColor(theme_colors.number)
-            if hasattr(theme_colors, 'comment') and style in (1,):
-                # sometimes comment different; try
-                pass
-            if hasattr(theme_colors, 'comment') and style == 7:
-                return QColor(theme_colors.comment)
-            if hasattr(theme_colors, 'function') and style == 8:
-                return QColor(theme_colors.function)
-            if hasattr(theme_colors, 'type') and style == 9:
-                return QColor(theme_colors.type)
-        except Exception:
-            pass
-        # default
-        if hasattr(theme_colors, 'fg'):
-            return QColor(theme_colors.fg)
-        return QColor('#d4d4d4')
+        self.lines = []
+        offset = 0
+        widest = 0
+        if data.text.count("\n") > 1200:
+            raise ValueError("Для снимка выделите фрагмент поменьше")
+        for i, text in enumerate(data.text.split("\n")):
+            number = data.line_numbers[i] if data.line_numbers else data.line_from + i + 1
+            layout = QTextLayout(text, self.font)
+            layout.setTextOption(option)
+            # Python считает символы, диапазоны QTextLayout заданы в UTF-16.
+            ranges = []
+            col = utf16 = 0
+            styles = (data.styles or [])[offset:offset + len(text)]
+            for sid, run in groupby(styles):
+                end = col + sum(1 for _ in run)
+                length = len(text[col:end].encode("utf-16-le")) // 2
+                if sid in formats:
+                    span = QTextLayout.FormatRange()
+                    span.start, span.length, span.format = utf16, length, formats[sid]
+                    ranges.append(span)
+                col, utf16 = end, utf16 + length
+            offset += len(text) + 1
+            layout.setFormats(ranges)
+            layout.setCacheEnabled(True)
+            layout.beginLayout()
+            line = layout.createLine()
+            line.setLineWidth(1_000_000)
+            layout.endLayout()
+            widest = max(widest, line.naturalTextWidth())
+            self.leading = max(self.leading, ceil(line.height()) + 4)
+            self.lines.append((str(number), layout))
 
-    def draw(self, painter: QPainter, rect: QRect, data, settings: dict, theme_colors):
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.save()
-
-        bg_color = QColor(theme_colors.bg) if theme_colors and settings.get('use_theme_bg', True) else QColor('#1e1e1e')
-        card_bg = QColor(bg_color)
-
-        padding = settings.get('padding', 16)
-        radius = 12 if settings.get('rounded', True) else 0
-
-        if settings.get('shadow', True):
-            shadow_rect = rect.adjusted(4, 4, -4, -4)
-            path_shadow = QPainterPath()
-            path_shadow.addRoundedRect(float(shadow_rect.x()), float(shadow_rect.y()), float(shadow_rect.width()), float(shadow_rect.height()), float(radius + 2), float(radius + 2))
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(0, 0, 0, 60))
-            painter.drawPath(path_shadow)
-
-        card_rect = rect.adjusted(padding // 2, padding // 2, -padding // 2, -padding // 2)
-        path = QPainterPath()
-        path.addRoundedRect(float(card_rect.x()), float(card_rect.y()), float(card_rect.width()), float(card_rect.height()), float(radius), float(radius))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(card_bg)
-        painter.drawPath(path)
-
-        header_h = 0
-        if settings.get('macos_style', False):
-            header_h = 28
-            header_rect = card_rect.adjusted(0, 0, 0, -(card_rect.height() - header_h))
-            path_h = QPainterPath()
-            bl = header_rect.bottomLeft()
-            br = header_rect.bottomRight()
-            tr = header_rect.topRight()
-            tl = header_rect.topLeft()
-            r = radius
-            path_h.moveTo(float(bl.x()), float(bl.y()))
-            path_h.lineTo(float(br.x()), float(br.y()))
-            path_h.lineTo(float(tr.x()) - r, float(tr.y()))
-            path_h.quadTo(float(tr.x()), float(tr.y()), float(tr.x()), float(tr.y()) + r)
-            path_h.lineTo(float(tl.x()), float(tl.y()) + r)
-            path_h.quadTo(float(tl.x()), float(tl.y()), float(tl.x()) + r, float(tl.y()))
-            path_h.closeSubpath()
-            painter.setBrush(QColor(card_bg.lighter(110)) if card_bg.lightness() < 128 else QColor(card_bg.darker(110)))
-            painter.drawPath(path_h)
-            dot_r = 6
-            dot_y = header_rect.center().y()
-            colors_dots = [QColor('#ff5f56'), QColor('#ffbd2e'), QColor('#27c93f')]
-            for i, c in enumerate(colors_dots):
-                painter.setBrush(c)
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.drawEllipse(QPointF(header_rect.left() + 12 + i * (dot_r * 2 + 4), float(dot_y)), float(dot_r), float(dot_r))
-            if settings.get('show_filename', True) and data and getattr(data, 'file_path', None):
-                title = data.file_path.split('\\')[-1].split('/')[-1]
-            else:
-                title = ''
-            if title:
-                font_t = painter.font()
-                font_t.setPointSize(max(8, font_t.pointSize() - 1))
-                painter.setFont(font_t)
-                if theme_colors and hasattr(theme_colors, 'fg'):
-                    painter.setPen(QColor(theme_colors.fg))
-                else:
-                    painter.setPen(QColor('#cccccc'))
-                painter.drawText(header_rect, Qt.AlignmentFlag.AlignCenter, title)
-
-        code_rect = card_rect.adjusted(12, 12 + header_h, -12, -12)
-
-        fam = getattr(data, 'font_family', None) or "Consolas"
-        size = int(getattr(data, 'font_size', None) or 9)
-        font = QFont(fam, size)
-        painter.setFont(font)
-        fm = QFontMetrics(font)
-        line_h = fm.height() + 2
-
-        text = data.text if data else ''
-        lines = text.splitlines()
-        show_ln = settings.get('show_line_numbers', True)
-        ln_width = 0
-        if show_ln:
-            max_ln = (getattr(data, 'line_from', 0) + len(lines)) if data else len(lines)
-            ln_width = fm.horizontalAdvance(str(max_ln)) + 18
-
-        styles = getattr(data, 'styles', None) if data else None
-        y_cur = code_rect.top() + 4
-        char_offset = 0
-        for i, l in enumerate(lines):
-            ln_num = (getattr(data, 'line_from', 0) + i + 1)
-            if show_ln:
-                if theme_colors and hasattr(theme_colors, 'comment'):
-                    painter.setPen(QColor(theme_colors.comment))
-                else:
-                    painter.setPen(QColor('#6a9955'))
-                painter.drawText(QRect(code_rect.left(), y_cur, ln_width - 10, line_h), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, str(ln_num))
-
-            x_cur = code_rect.left() + ln_width
-            if styles and len(styles) > char_offset:
-                j = 0
-                while j < len(l):
-                    st = styles[char_offset + j] if (char_offset + j) < len(styles) else 0
-                    col, bold, italic = self._resolve_style(st, data, theme_colors)
-                    # apply bold/italic per span if needed
-                    if bold or italic:
-                        f2 = QFont(font)
-                        f2.setBold(bold)
-                        f2.setItalic(italic)
-                        painter.setFont(f2)
-                        fm2 = QFontMetrics(f2)
-                    else:
-                        painter.setFont(font)
-                        fm2 = fm
-                    painter.setPen(col)
-                    ch = l[j]
-                    w = fm2.horizontalAdvance(ch)
-                    painter.drawText(QRect(x_cur, y_cur, w + 2, line_h), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, ch)
-                    x_cur += w
-                    j += 1
-                painter.setFont(font)
-                char_offset += len(l) + 1  # +newline
-            else:
-                painter.setFont(font)
-                painter.setPen(QColor(theme_colors.fg) if (theme_colors and hasattr(theme_colors, 'fg')) else QColor('#d4d4d4'))
-                painter.drawText(QRect(x_cur, y_cur, code_rect.width() - ln_width, line_h), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, l)
-                char_offset += len(l) + 1
-
-            y_cur += line_h
-            if y_cur > code_rect.bottom():
+        self.gutter = ceil(max(fm.horizontalAdvance(n) for n, _ in self.lines)) + 22
+        width = max(340, ceil(widest) + self.gutter + 2 * self.PAD + 4)
+        height = self.HEADER + 2 * self.PAD + len(self.lines) * self.leading
+        self.size = QSize(width + self.BORDER * 2, height + self.BORDER * 2)
+        # Не выделяем неограниченный буфер при случайном Ctrl+A.
+        for scale in (2, 1):
+            w, h = self.size.width() * scale, self.size.height() * scale
+            if max(w, h) <= 30000 and w * h <= 32_000_000:
+                self.export_size = QSize(w, h)
                 break
+        else:
+            raise ValueError("Для снимка выделите фрагмент поменьше")
 
-        painter.restore()
+    def draw(self, p, colors):
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        frame = QRectF(0, 0, self.size.width(), self.size.height())
+        gradient = QLinearGradient(frame.topLeft(), frame.bottomRight())
+        for stop, color in zip((0, .46, 1), colors):
+            gradient.setColorAt(stop, QColor(color))
+        p.fillRect(frame, gradient)
+        light = QRadialGradient(frame.topRight(), frame.width() * .8)
+        light.setColorAt(0, QColor(colors[3]))
+        light.setColorAt(1, QColor(255, 255, 255, 0))
+        p.fillRect(frame, light)
+
+        b = self.BORDER
+        card = frame.adjusted(b, b, -b, -b)
+        p.setPen(Qt.PenStyle.NoPen)
+        for step in range(48, 0, -1):
+            blur = step / 2
+            p.setBrush(QColor(13, 19, 40, 1 + (48 - step) // 16))
+            p.drawRoundedRect(card.adjusted(-blur, 9 - blur, blur, 9 + blur),
+                              15 + blur, 15 + blur)
+        p.setBrush(self.theme.editor_bg_color)
+        p.setPen(QPen(QColor(255, 255, 255, 90), 1))
+        p.drawRoundedRect(card, 15, 15)
+        p.setPen(Qt.PenStyle.NoPen)
+        for i, color in enumerate(("#ff7169", "#ffc655", "#54d58d")):
+            p.setBrush(QColor(color))
+            p.drawEllipse(QPointF(b + 23 + i * 17, b + self.HEADER / 2), 5, 5)
+        fg = self.theme.fg_color
+        title_font = QFont(ui_font_family())
+        title_font.setPixelSize(14)
+        title_font.setWeight(QFont.Weight.DemiBold)
+        p.setFont(title_font)
+        p.setPen(fg)
+        title = p.fontMetrics().elidedText(self.title, Qt.TextElideMode.ElideMiddle,
+                                           int(card.width()) - 148)
+        p.drawText(QRectF(b, b, card.width(), self.HEADER), Qt.AlignmentFlag.AlignCenter, title)
+        divider = QColor(fg)
+        divider.setAlpha(32)
+        p.fillRect(QRectF(b, b + self.HEADER, card.width(), 1), divider)
+
+        p.setFont(self.font)
+        y = b + self.HEADER + self.PAD
+        for number, layout in self.lines:
+            p.setPen(QColor(self.theme.muted))
+            p.drawText(QRectF(b + self.PAD, y, self.gutter - 22, self.leading),
+                       Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, number)
+            p.setPen(fg)
+            dy = (self.leading - layout.lineAt(0).height()) / 2
+            layout.draw(p, QPointF(b + self.PAD + self.gutter, y + dy))
+            y += self.leading
+        p.restore()
+
+    def image(self, colors):
+        image = QImage(self.export_size, QImage.Format.Format_RGB32)
+        if image.isNull():
+            raise MemoryError("Недостаточно памяти для снимка")
+        scale = self.export_size.width() / self.size.width()
+        with QPainter(image) as p:
+            p.scale(scale, scale)
+            self.draw(p, colors)
+        return image

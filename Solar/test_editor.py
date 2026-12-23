@@ -208,6 +208,93 @@ class EditorTests(unittest.TestCase):
         self.assertTrue(tab.isModified())
         self.assertTrue(recovered.close())
 
+    def test_codesnap_follows_other_tabs_and_keeps_editor_focus(self):
+        self.window.resize(1000, 620)
+        self.window.show()
+        self.ed.setFocus()
+        self.app.processEvents()
+        tiles = self.window.tile_manager
+        snap = tiles.open_codesnap(self.ed)
+        self.assertFalse(snap.btn_save.isEnabled())
+        self.assertFalse(snap.btn_save.icon().isNull())
+        self.assertEqual(len(tiles.panes()), 2)
+        self.assertIs(tiles.open_codesnap(self.ed), snap)
+        self.ed.setSelection(0, 0, 0, 2)
+        QTest.qWait(120)
+        self.assertEqual(snap.data.text, "ab")
+        self.assertTrue(self.ed.hasFocus())
+        other = self.pane.add_editor(content='// hidden\r\n\techo "Привет 🌞";\r\necho 42;',
+                                     language_id="lumenlang")
+        other.setSelection(1, 0, 2, 8)
+        QTest.qWait(120)
+        data = snap.data
+        self.assertEqual(data.text, '\techo "Привет 🌞";\necho 42;')
+        self.assertEqual(data.line_numbers, [2, 3])
+        self.assertEqual(len(data.styles), len(data.text))
+        self.assertEqual(data.styles[-3], other.SendScintilla(
+            other.SCI_GETSTYLEAT, other.positionFromLineIndex(2, 5)))
+        self.assertNotEqual(data.styles[-3], data.styles[data.text.index("П")])
+        self.assertTrue(snap.btn_save.isEnabled())
+        self.assertIs(self.pane.current_editor(), other)
+        other.setSelection(0, 0, 0, 0)
+        QTest.qWait(120)
+        self.assertFalse(snap.btn_save.isEnabled())
+        self.assertIsNone(snap.data)
+        self.assertEqual(len(tiles.serialize()["sizes"]), 1)
+        other.selectAll()
+        tiles.panes()[1]._close_tab(0)
+        QTest.qWait(100)
+        self.assertEqual(tiles.panes(), [self.pane])
+
+    def test_codesnap_multiple_ranges_and_large_selection_recovery(self):
+        self.ed.setText("fn hidden\nsecret\nret 42;")
+        self.ed.setSelection(0, 0, 0, 2)
+        a = self.ed.positionFromLineIndex(2, 0)
+        self.ed.SendScintilla(self.ed.SCI_ADDSELECTION, a + 3, a)
+        snap = self.window.tile_manager.open_codesnap(self.ed)
+        self.assertEqual(snap.data.text, "fn\nret")
+        self.assertEqual(snap.data.line_numbers, [1, 3])
+        self.assertEqual(len(snap.data.styles), len(snap.data.text))
+        self.assertEqual(len(snap.preview.renderer.lines), 2)
+        self.ed.setText("echo 0;\n" * 2000)
+        self.ed.selectAll()
+        snap.follow(self.ed, immediate=True)
+        self.assertFalse(snap.btn_save.isEnabled())
+        self.ed.setSelection(0, 0, 3, 0)
+        snap.follow(self.ed, immediate=True)
+        self.assertTrue(snap.btn_save.isEnabled())
+
+    def test_codesnap_exports_full_frame_and_handles_cancel_and_failure(self):
+        from PyQt6.QtGui import QImage
+        from Solar.codesnap.renderer import BACKDROPS
+        self.ed.setText("echo 123;\n" * 36 + 'echo "end";')
+        self.ed.selectAll()
+        snap = self.window.tile_manager.open_codesnap(self.ed)
+        snap.swatches.buttons()[1].click()
+        renderer = snap.preview.renderer
+        self.assertEqual(len(renderer.lines), 37)
+        path = self.root / "code.png"
+        with patch("Solar.codesnap.tab.QFileDialog") as dialog:
+            dialog.return_value.selectedFiles.return_value = [str(path)]
+            dialog.return_value.exec.return_value = 0
+            snap.btn_save.click()
+            self.assertFalse(path.exists())
+            dialog.return_value.exec.return_value = 1
+            snap.btn_save.click()
+            image = QImage(str(path))
+            self.assertFalse(image.isNull())
+            self.assertEqual(image.size(), renderer.export_size)
+            self.assertGreater(image.height(), snap.preview.height())
+            expected = renderer.image(BACKDROPS[snap.preview.backdrop])
+            self.assertEqual(image, expected)
+            original = path.read_bytes()
+            with patch("Solar.codesnap.tab.QSaveFile") as output, \
+                    patch.object(themed_dialogs, "warning") as warn:
+                output.return_value.open.return_value = False
+                snap.btn_save.click()
+                warn.assert_called_once()
+            self.assertEqual(path.read_bytes(), original)
+
     def test_fold_markers_use_physical_pixels_and_restore_scale(self):
         from math import ceil
         from PyQt6.QtGui import QColor
@@ -232,6 +319,66 @@ class EditorTests(unittest.TestCase):
                 row = [stem.pixelColor(x, 0).red() for x in range(stem.width())]
                 self.assertEqual(set(row), {0, 255})
                 self.assertEqual(row.count(255), round(dpr))
+
+    def test_line_spacing_settings(self):
+        from Solar import settings_store
+        from Solar.constants import MAX_LINE_SPACING
+        from Solar.settings_dialog import SettingsDialog
+        path = self.root / "settings.json"
+        store = settings_store.SettingsStore(path)
+        self.enterContext(patch.object(settings_store, "_app_settings", store))
+        main = MainWindow()
+        self.addCleanup(sip.delete, main)
+        pane = main.tile_manager.panes()[0]
+        editor = pane.current_editor()
+        child = DetachedWindow(main.theme_manager, main.lexer_manager, main.current_theme)
+        self.addCleanup(sip.delete, child)
+        detached = child.tile_manager.panes()[0].add_editor()
+        detached.zoomIn()
+        base, child_base = editor.textHeight(0), detached.textHeight(0)
+        dialog = SettingsDialog(main.theme_manager, main.current_theme, main)
+        self.addCleanup(sip.delete, dialog)
+        key = "editor.line_spacing"
+        spin = next(c.spin for k, c in dialog._controls if k == key)
+        self.assertEqual((spin.minimum(), spin.maximum(), spin.value()),
+                         (0, MAX_LINE_SPACING, 0))
+        spin.setValue(7)
+        dialog._apply_btn.click()
+        self.app.processEvents()
+        self.assertEqual(editor.textHeight(0), base + 7)
+        self.assertEqual(detached.textHeight(0), child_base + 7)
+        self.assertEqual(settings_store.SettingsStore(path).get_int(key), 7)
+        new = pane.add_editor()
+        new.zoomIn()
+        self.assertEqual(new.SendScintilla(new.SCI_GETEXTRAASCENT), 3)
+        self.assertEqual(new.SendScintilla(new.SCI_GETEXTRADESCENT), 4)
+        spin.setValue(0)
+        dialog._apply_btn.click()
+        self.assertEqual(editor.textHeight(0), base)
+        self.assertEqual(detached.textHeight(0), child_base)
+        dialog.reject()
+        child.close()
+        main.close()
+
+    def test_title_menu_items_fit_with_tall_font(self):
+        from Solar import settings_store
+        store = settings_store.SettingsStore(self.root / "settings.json")
+        self.enterContext(patch.object(settings_store, "_app_settings", store))
+        main = MainWindow()
+        self.addCleanup(sip.delete, main)
+        main.show()
+        self.app.processEvents()
+        bar = main._menubar
+        # Имитируем небольшой запас по высоте независимо от шрифтов в CI.
+        main.titleBar.setFixedHeight(bar.fontMetrics().height() + 6)
+        self.app.processEvents()
+        self.assertTrue(bar.isVisible())
+        self.assertEqual([a.text() for a in bar.actions()], ["File", "Editor", "Run", "Help"])
+        for action in bar.actions():
+            rect = bar.actionGeometry(action)
+            self.assertTrue(bar.rect().contains(rect), action.text())
+            self.assertIs(bar.actionAt(rect.center()), action)
+        main.close()
 
     def test_theme_menu_previews_without_applying(self):
         from Solar import settings_store

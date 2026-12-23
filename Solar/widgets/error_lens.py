@@ -314,6 +314,7 @@ class ErrorLensOverlay(QObject):
             first = ed.SendScintilla(SCI_GETFIRSTVISIBLELINE)
             visible = ed.SendScintilla(SCI_LINESONSCREEN)
             cw = ed.SendScintilla(SCI_TEXTWIDTH, 0, b"0") or 1
+            bottom = line_h - ed.SendScintilla(ed.SCI_GETEXTRADESCENT)
             for line, start, end, severity, _msg in self._diag_ranges:
                 if not (first - 1 <= line <= first + visible + 1):
                     continue
@@ -326,7 +327,7 @@ class ErrorLensOverlay(QObject):
                       + sh_e + cw)
                 y = ed.SendScintilla(SCI_POINTYFROMPOSITION, 0, start)
                 color = self._err if severity <= 1 else self._warn
-                y0 = y + line_h - 2 if line_h >= 3 else y
+                y0 = y + max(0, bottom - 2)
                 p.fillRect(int(x0), int(y0), int(max(x1 - x0, 2)), 2, color)
         except Exception:
             pass  # редактор уничтожен
@@ -453,6 +454,7 @@ class ErrorLensOverlay(QObject):
         caret_line = ed.SendScintilla(SCI_LINEFROMPOSITION, caret)
         x_end = ed.SendScintilla(SCI_POINTXFROMPOSITION, 0, line_end)
         y = ed.SendScintilla(SCI_POINTYFROMPOSITION, 0, hints[0][0])
+        text_y = y + ed.SendScintilla(ed.SCI_GETEXTRAASCENT)
 
         cum = 0
         first_pos = None
@@ -467,7 +469,7 @@ class ErrorLensOverlay(QObject):
                     p.setBrush(hint_bg)
                     p.drawRect(int(x), int(y), int(hw), line_h)
                 p.setPen(QPen(hc))
-                p.drawText(int(x), int(y) + p.fontMetrics().ascent(), text)
+                p.drawText(int(x), int(text_y) + p.fontMetrics().ascent(), text)
                 continue
             x = ed.SendScintilla(SCI_POINTXFROMPOSITION, 0, pos) + cum
             hint_widths.append((pos, hw))
@@ -483,8 +485,8 @@ class ErrorLensOverlay(QObject):
                 p.setBrush(hint_bg)
                 p.drawRect(int(x), int(y), int(hw), line_h)
             p.setPen(QPen(hc))
-            p.drawText(int(x), int(y) + p.fontMetrics().ascent(), text)
-            self._draw_shifted_tail(p, ed, line, pos, x + hw, y)
+            p.drawText(int(x), int(text_y) + p.fontMetrics().ascent(), text)
+            self._draw_shifted_tail(p, ed, line, pos, x + hw, text_y)
             cum += hw
 
         # Каретка в сдвигаемой области: Scintilla рисует её на старом месте.
@@ -653,7 +655,8 @@ class ErrorLensOverlay(QObject):
             c = QColor(color)
             c.setAlpha(_ALPHA)
             p.setPen(QPen(c))
-            p.drawText(int(x), int(y) + fm.ascent(), text)
+            baseline = y + ed.SendScintilla(ed.SCI_GETEXTRAASCENT) + fm.ascent()
+            p.drawText(int(x), int(baseline), text)
         except RuntimeError:
             pass  # редактор уничтожен
 

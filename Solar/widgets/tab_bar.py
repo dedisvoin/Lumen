@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
 
 from Solar.widgets.code_editor import CodeEditor
 from Solar.widgets.terminal import TerminalWidget
+from Solar.codesnap.tab import CodeSnapTab
 from Solar.widgets.diagnostics_widget import DiagnosticsWidget
 from Solar.widgets.symbols_widget import SymbolsWidget
 from Solar.widgets.lsp_servers_widget import LspServersWidget
@@ -188,8 +189,8 @@ class DraggableTabBar(QTabBar):
             elif isinstance(widget, SymbolsWidget):
                 # Вкладка символов — такая же эфемерная, переносится живьём
                 tab_data["widget_id"] = id(widget)
-            elif isinstance(widget, LspServersWidget):
-                # Вкладка LSP-серверов — эфемерная, переносится живьём
+            elif isinstance(widget, (LspServersWidget, CodeSnapTab)):
+                # Служебная вкладка переносится живьём.
                 tab_data["widget_id"] = id(widget)
         tab_data["title"] = tab_text
 

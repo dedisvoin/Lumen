@@ -17,6 +17,8 @@
   info      — статичный текст
 """
 
+from Solar.constants import MAX_LINE_SPACING
+
 # Действия кнопок (обрабатываются SettingsDialog)
 ACTION_RESET_ALL = "reset_all"
 ACTION_RESTART_LSP = "restart_lsp"
@@ -78,6 +80,15 @@ SCHEMA: list = [
                 "max": 40,
                 "unit": " pt",
                 "help": "Code font size for all open editors.",
+            },
+            {
+                "key": "editor.line_spacing",
+                "label": "Line spacing",
+                "type": "spin",
+                "min": 0,
+                "max": MAX_LINE_SPACING,
+                "unit": " px",
+                "help": "Extra space between lines of code. Use 0 for the font’s default spacing.",
             },
             {
                 "key": "editor.tab_width",

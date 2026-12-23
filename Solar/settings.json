@@ -16,7 +16,7 @@
   "lsp.basedpyright_args": "",
   "themes.current": "Velvet Tide",
   "lsp.python_path": "C:\\Users\\Ivan\\AppData\\Local\\Programs\\Python\\Python313\\python.exe",
-  "general.ui_font_family": "Consolas",
+  "general.ui_font_family": "Segoe UI",
   "editor.code_font_family": "Fira Code",
   "lsp.clangd.error_lens": true,
   "lsp.clangd.hover": true,
@@ -88,5 +88,6 @@
     "D:\\AAAAAA\\informatic\\semestr_5\\FUNC\\labs\\laba11",
     "D:\\AAAAAA\\informatic\\semestr_5\\FUNC\\labs\\laba10",
     "D:\\AAAAAA\\informatic\\semestr_5\\EVM\\LB5"
-  ]
+  ],
+  "editor.line_spacing": 5
 }

@@ -125,7 +125,7 @@ class _RoundedTitleMenuBar(QMenuBar):
         if self._hover_action is not None:
             rect = self.actionGeometry(self._hover_action)
             if rect.isValid() and not rect.isNull():
-                r = rect.adjusted(5, 7, -5, -3)
+                r = rect.adjusted(4, 1, -4, -1)
                 if r.width() > 0 and r.height() > 0:
                     c = QColor(self._hover_color)
                     painter.setBrush(c)
@@ -499,16 +499,16 @@ class MainWindow(FramelessWindow):
 
         # Menu bar — inline inside the title bar
         self._menubar = _RoundedTitleMenuBar(self.titleBar)
-        self._menubar.setStyleSheet(
-            "QMenuBar { background: transparent; border: none; }"
-        )
         self._menubar.setSizePolicy(
             QSizePolicy.Policy.Minimum,
             QSizePolicy.Policy.Preferred,
         )
 
+        # Центрируем саму строку меню. Когда высота текста с отступами
+        # превышает высоту тайтл-бара, Qt скрывает все пункты в overflow.
         self.titleBar.hBoxLayout.insertWidget(
-            3, self._menubar, 0, Qt.AlignmentFlag.AlignLeft
+            3, self._menubar, 0,
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
         )
         # Убираем стартовый отступ 10px и ставим свой: логотип не должен
         # прилипать к краю окна
@@ -594,11 +594,6 @@ class MainWindow(FramelessWindow):
         self._menu_dwm_filter = _MenuDwmRoundedFilter(self)
         QApplication.instance().installEventFilter(self._menu_dwm_filter)
         self._setup_statusbar()
-
-        # Global font
-        font = QFont("Consolas", 10)
-        font.setStyleHint(QFont.StyleHint.Monospace)
-        self.setFont(font)
 
         self._status_timer = QTimer(self)
         self._status_timer.timeout.connect(self._update_status)
@@ -1712,15 +1707,16 @@ class MainWindow(FramelessWindow):
             }}
             StandardTitleBar QMenuBar {{
                 background: transparent;
+                color: {fg};
                 border: none;
                 padding: 0;
+                font-family: '{ui_font_family()}';
                 font-size: {MENU_FONT_SIZE}pt;
             }}
             StandardTitleBar QMenuBar::item {{
                 color: {fg};
-                padding: 7px 12px 4px 12px;
+                padding: 2px 12px;
                 background: transparent;
-                font-size: {MENU_FONT_SIZE}pt;
             }}
             StandardTitleBar QMenuBar::item:selected {{
                 background: transparent;

@@ -127,6 +127,8 @@ class MenuBuilder:
         w.addAction(bookmark_action)
 
         view_menu.addSeparator()
+        view_menu.addAction("CodeSnap", lambda: w.tile_manager.open_codesnap(
+            w._get_current_editor()))
         # Список диагностик (ошибки/предупреждения) — как Problems в VS Code
         diagnostics_action = QAction("Diagnostics", w)
         diagnostics_action.triggered.connect(w._toggle_diagnostics_tab)

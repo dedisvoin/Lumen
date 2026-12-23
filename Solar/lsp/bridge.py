@@ -804,6 +804,9 @@ class LspEditorBridge(QObject):
             # clear stale state. Any edits that arrived between set_spans_keep_stale
             # and SCI_COLOURISE were handled by stale-shift in _collect().
             lexer.clear_stale()
+            # Токены сервера могут прийти уже после выделения фрагмента.
+            if ed.hasSelectedText() and ed.hasFocus():
+                ed._on_selection_changed_codesnap()
             if _log.isEnabledFor(logging.DEBUG):
                 _post_hash = []
                 for _li in range(min(5, ed.SendScintilla(SCI_LINEFROMPOSITION,

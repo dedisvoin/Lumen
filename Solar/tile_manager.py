@@ -197,10 +197,40 @@ class TileManager:
             except RuntimeError:
                 continue
 
+    def open_codesnap(self, editor=None):
+        """Одна вкладка на окно. При выделении оставляем фокус в коде."""
+        pane = next((p for p in self.panes() if p.current_editor() is editor
+                     and editor is not None), None) or self.get_active_pane()
+        if pane is None:
+            return
+        editor = pane.current_editor()
+        for other in self.panes():
+            index = other._find_codesnap_tab()
+            if index is not None:
+                tab = other.tabs.widget(index)
+                other.tabs.setCurrentIndex(index)
+                break
+        else:
+            other = self.split_pane(pane, "right", codesnap=True)
+            tab = other.tabs.currentWidget() if other else pane.add_codesnap_tab()
+        if editor is not None:
+            if editor.hasSelectedText():
+                tab.follow(editor, immediate=True)
+            if pane.current_editor() is editor:
+                editor.setFocus()
+        return tab
+
+    def update_codesnap(self, editor):
+        # Учитываем и вкладки, перемещённые между панелями.
+        for pane in self.panes():
+            index = pane._find_codesnap_tab()
+            if index is not None:
+                pane.tabs.widget(index).follow(editor)
+
     def split_pane(self, pane: EditorPane, direction: str,
                    file_path: Optional[str] = None,
                    data: Optional[dict] = None,
-                   source=None):
+                   source=None, *, codesnap=False):
         """Разделяет панель в указанном направлении."""
         self._clean_dead_panes()
         if not self._is_pane_alive(pane):
@@ -274,7 +304,9 @@ class TileManager:
         self._panes.append(new_pane)
 
         existing_editor = None
-        if file_path:
+        if codesnap:
+            new_pane.add_codesnap_tab()
+        elif file_path:
             existing_editor = self.find_editor_by_path(file_path)
             if existing_editor is not None:
                 self.activate_editor(existing_editor)
@@ -486,13 +518,15 @@ class TileManager:
         def walk(w):
             try:
                 if isinstance(w, QSplitter):
-                    children = []
+                    children, sizes = [], []
+                    widths = w.sizes()
                     for i in range(w.count()):
                         child = w.widget(i)
                         if child:
                             child_data = walk(child)
                             if child_data is not None:
                                 children.append(child_data)
+                                sizes.append(int(widths[i]))
                     if not children:
                         return None
                     return {
@@ -501,7 +535,7 @@ class TileManager:
                             "h" if w.orientation() == Qt.Orientation.Horizontal
                             else "v"
                         ),
-                        "sizes": [int(s) for s in w.sizes()],
+                        "sizes": sizes,
                         "children": children,
                     }
                 if isinstance(w, EditorPane):

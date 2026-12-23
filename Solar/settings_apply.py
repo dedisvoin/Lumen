@@ -55,6 +55,7 @@ def apply_editor_defaults(editor):
     from PyQt6.Qsci import QsciScintilla
     store = app_settings()
     size = store.get_int("editor.code_font_size", CODE_FONT_SIZE)
+    editor.set_line_spacing(store.get_int("editor.line_spacing"))
     editor.zoomTo(size - CODE_FONT_SIZE)
 
     editor.setTabWidth(store.get_int("editor.tab_width", 4))
@@ -364,6 +365,13 @@ def apply_settings(window):
                     editor.apply_theme(cur)
         except RuntimeError:
             continue
+    # В отстыкованных окнах сохраняем собственный зум вкладок.
+    from Solar.detached_window import all_detached_windows
+    for detached in all_detached_windows():
+        if detached is not window:
+            for editor in iter_editors(detached):
+                editor.set_line_spacing(store.get_int("editor.line_spacing"))
+
     for term in iter_terminals(window):
         try:
             term.set_font_size(store.get_int("terminal.font_size", 11))

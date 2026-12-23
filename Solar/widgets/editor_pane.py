@@ -16,6 +16,7 @@ from PyQt6.QtWidgets import (
 )
 
 from Solar.documents import confirm_close, path_key
+from Solar.codesnap.tab import CodeSnapTab
 from Solar.widgets.code_editor import CodeEditor
 from Solar.widgets.breadcrumbs import BreadcrumbsBar
 from Solar.widgets.diagnostics_widget import DiagnosticsWidget
@@ -343,72 +344,16 @@ class EditorPane(QWidget):
                                     activate=activate)
 
     def _find_codesnap_tab(self) -> Optional[int]:
-        from Solar.codesnap.tab import CodeSnapTab
         for i in range(self.tabs.count()):
-            if isinstance(self._unpack(self.tabs.widget(i)), CodeSnapTab):
+            if isinstance(self.tabs.widget(i), CodeSnapTab):
                 return i
         return None
 
-    def has_codesnap_tab(self) -> bool:
-        return self._find_codesnap_tab() is not None
-
-    def _accept_codesnap_widget(self, widget, data: dict):
-        from Solar.codesnap.tab import CodeSnapTab
-        if isinstance(widget, CodeSnapTab):
-            try:
-                widget.setParent(self)
-            except Exception:
-                pass
-            title = data.get('title') or 'CodeSnap'
-            tab_data = dict(data)
-            tab_data['type'] = 'codesnap'
-            return self._add_tab_widget(widget, title, tab_data)
-        return self.add_codesnap_tab(getattr(widget, 'data', None), activate=True)
-
-    def add_codesnap_tab(self, data, activate: bool = True):
-        from Solar.codesnap.tab import CodeSnapTab
-        title = "codesnap"
-        theme = getattr(self, 'current_theme', None)
-        widget = CodeSnapTab(self, data, self.theme_manager, theme)
-        try:
-            if hasattr(widget, 'apply_theme') and theme:
-                widget.apply_theme(theme)
-        except Exception:
-            pass
-        return self._add_tab_widget(widget, title, {"type": "codesnap", "title": title}, activate=activate)
-
-    def show_codesnap_for_data(self, data, activate: bool = False):
-        # Create or update the CodeSnap tab for current selection.
-        idx = self._find_codesnap_tab()
-        title = "codesnap"
-        if idx is None:
-            return self.add_codesnap_tab(data, activate=activate)
-        w = self._unpack(self.tabs.widget(idx))
-        try:
-            if hasattr(w, 'set_data'):
-                w.set_data(data)
-            else:
-                w.data = data
-                if hasattr(w, 'preview'):
-                    w.preview.data = data
-                    w.preview.update()
-            if hasattr(w, 'apply_theme') and getattr(self, 'current_theme', None):
-                w.apply_theme(self.current_theme)
-        except Exception:
-            pass
-        try:
-            self.tabs.setTabText(idx, title)
-            td = self._tab_data(self.tabs, idx)
-            td['type'] = 'codesnap'
-            td['title'] = title
-        except Exception:
-            pass
-        if activate:
-            try:
-                self.tabs.setCurrentIndex(idx)
-            except Exception:
-                pass
-        return w
+    def add_codesnap_tab(self, data=None, activate: bool = True):
+        widget = CodeSnapTab(self, data, self.theme_manager, self.current_theme)
+        return self._add_tab_widget(widget, "CodeSnap",
+                                    {"type": "codesnap", "title": "CodeSnap"},
+                                    activate=activate)
 
     def _set_diag_show_warnings(self, checked: bool):
         """Сохраняет состояние тогла варнингов между открытиями вкладки."""
@@ -891,7 +836,6 @@ class EditorPane(QWidget):
 
     def _take_codesnap_widget(self, data: dict, source):
         from PyQt6.QtWidgets import QTabBar, QTabWidget
-        from Solar.codesnap.tab import CodeSnapTab
         if not isinstance(source, QTabBar):
             return None
         tab_widget = source.parent()
@@ -915,7 +859,6 @@ class EditorPane(QWidget):
         return widget
 
     def _accept_codesnap_widget_live(self, widget, data: dict):
-        from Solar.codesnap.tab import CodeSnapTab
         if isinstance(widget, CodeSnapTab):
             try:
                 widget.setParent(self)
@@ -1087,7 +1030,7 @@ class EditorPane(QWidget):
                 widget.apply_theme(theme_name)
             elif isinstance(widget, SymbolsWidget):
                 widget.apply_theme(theme_name)
-            elif isinstance(widget, LspServersWidget):
+            elif isinstance(widget, (LspServersWidget, CodeSnapTab)):
                 widget.apply_theme(theme_name)
 
     def activate_editor(self, editor: CodeEditor) -> bool:
