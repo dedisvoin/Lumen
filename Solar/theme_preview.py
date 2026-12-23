@@ -14,9 +14,9 @@ ThemePreview — настоящее превью темы: read-only редак�
 
 from typing import Optional
 
-from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QColor, QFont, QFontMetrics
-from PyQt6.QtWidgets import QFrame, QVBoxLayout
+from PyQt6.QtCore import QEvent, QPoint, QRect, QRectF, Qt
+from PyQt6.QtGui import QColor, QFont, QFontMetrics, QGuiApplication, QPainter
+from PyQt6.QtWidgets import QComboBox, QFrame, QMenu, QVBoxLayout, QWidget
 from PyQt6.Qsci import QsciScintilla
 
 from Solar.constants import (
@@ -24,6 +24,7 @@ from Solar.constants import (
 )
 from Solar.font_settings import code_font_family
 from Solar.lexer_manager import LexerManager
+from Solar.lexers.lumen.lumen_lang import LumenLangLexer
 from Solar.scintilla_constants import (
     SCI_SETHSCROLLBAR, SCI_SETVSCROLLBAR, SCI_TEXTHEIGHT,
     SCI_SETXOFFSET, SCI_GOTOPOS,
@@ -97,7 +98,6 @@ class ThemePreview(QFrame):
     def __init__(self, theme_manager: ThemeManager, parent=None):
         super().__init__(parent)
         self._theme_manager = theme_manager
-        self._lexer_manager = LexerManager(theme_manager)
         self._current_theme: Optional[str] = None
 
         # Рамку и скругление рисует QSS по всему окну (как у попапа)
@@ -136,6 +136,9 @@ class ThemePreview(QFrame):
         self._margin_font.setFixedPitch(True)
         ed.setMarginsFont(self._margin_font)
         self.editor = ed
+        ed.installEventFilter(self)
+        self._lexer = LexerManager(theme_manager).get_lexer("python", ed)
+        ed.setLexer(self._lexer)
         self.update_margin_width()
 
         # Скролл не нужен: весь образец виден сразу
@@ -176,16 +179,10 @@ class ThemePreview(QFrame):
         self._current_theme = theme_name
 
         ed = self.editor
-        lexer = self._lexer_manager.get_lexer("python", ed)
-        ed.setLexer(lexer)
-        manager.apply_theme(ed, theme_name, lexer)
+        manager.apply_theme(ed, theme_name, self._lexer, preview=True)
 
         tc = ThemeColors.from_theme_manager(manager, theme_name)
-        line_height = ed.SendScintilla(SCI_TEXTHEIGHT, 0)
-        manager.apply_fold_icons(
-            ed, tc.editor_bg_color, tc.fg_color, line_height,
-            dpr=ed.devicePixelRatioF(),
-            width=FOLD_ICON_SIZE)
+        self._refresh_fold_icons(tc)
 
         # Демо: caret-line и выделение
         colors = theme.get("colors", {})
@@ -225,6 +222,19 @@ class ThemePreview(QFrame):
     # ------------------------------------------------------------------
     # Внутреннее
     # ------------------------------------------------------------------
+    def _refresh_fold_icons(self, tc: ThemeColors):
+        ed = self.editor
+        self._theme_manager.apply_fold_icons(
+            ed, tc.editor_bg_color, tc.fg_color, ed.SendScintilla(SCI_TEXTHEIGHT, 0),
+            dpr=ed.devicePixelRatioF(), width=FOLD_ICON_SIZE)
+
+    def eventFilter(self, source, event):
+        if (event.type() == QEvent.Type.DevicePixelRatioChange
+                and source is self.editor and self._current_theme):
+            self._refresh_fold_icons(ThemeColors.from_theme_manager(
+                self._theme_manager, self._current_theme))
+        return super().eventFilter(source, event)
+
     def update_margin_width(self):
         fm = QFontMetrics(self._margin_font)
         self.editor.setMarginWidth(2, fm.horizontalAdvance("9999") + 6)
@@ -256,3 +266,149 @@ class ThemePreview(QFrame):
         # "ok" на строке 16
         editor.SendScintilla(SCI_SETINDICATORCURRENT, _WARN_IND)
         editor.SendScintilla(SCI_INDICATORFILLRANGE, self._pos(16, 8), 2)
+
+
+_SAMPLE = """// time.lm
+fn hours(d: i64) -> i64 : {
+    ret d * 24;
+}
+
+echo "Hours in a week";
+echo hours(7);"""
+
+
+class ThemePreviewPopup(QWidget):
+    """Плашка рядом с открытым меню или списком тем. Не забирает ввод."""
+
+    _HEADER = 40
+    _GAP = 8
+
+    def __init__(self, manager: ThemeManager, owner: QMenu | QComboBox):
+        super().__init__(owner, Qt.WindowType.ToolTip |
+                         Qt.WindowType.FramelessWindowHint |
+                         Qt.WindowType.WindowDoesNotAcceptFocus |
+                         Qt.WindowType.WindowTransparentForInput)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self._manager = manager
+        self._name = ""
+        self._owner = owner
+        if isinstance(owner, QMenu):
+            owner.hovered.connect(self._menu_hovered)
+            owner.aboutToHide.connect(self.hide)
+            owner.installEventFilter(self)
+        else:
+            owner.highlighted.connect(self._combo_highlighted)
+            owner.view().installEventFilter(self)
+
+        ed = _PreviewScintilla(self)
+        ed.setFrameShape(QFrame.Shape.NoFrame)
+        ed.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        ed.setAcceptDrops(False)
+        ed.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        ed.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        ed.setMarginWidth(1, 0)
+        ed.setMarginLineNumbers(0, True)
+        ed.setMarginWidth(0, 27)
+        ed.setMarginsFont(QFont(code_font_family(), 9))
+        ed.setCaretWidth(0)
+        ed.setCaretLineVisible(True)
+        ed.SendScintilla(ed.SCI_SETCARETLINEVISIBLEALWAYS, 1)
+        ed.SendScintilla(ed.SCI_SETMARGINLEFT, 0, 10)
+        ed.SendScintilla(ed.SCI_SETEXTRAASCENT, 2)
+        ed.SendScintilla(ed.SCI_SETEXTRADESCENT, 2)
+        ed._font_size = _PREVIEW_FONT_SIZE
+        self._lexer = LumenLangLexer(ed)
+        ed.setLexer(self._lexer)
+        ed.setText(_SAMPLE)
+        ed.setCursorPosition(2, 0)
+        ed.setReadOnly(True)
+        self.editor = ed
+
+    def eventFilter(self, source, event):
+        if event.type() in (QEvent.Type.Hide, QEvent.Type.Leave):
+            self.hide()
+        elif event.type() in (QEvent.Type.Show, QEvent.Type.Enter):
+            # При возврате на ту же строку Qt не повторяет highlighted.
+            if isinstance(self._owner, QComboBox):
+                row = source.currentIndex().row()
+                self._combo_highlighted(row if row >= 0 else self._owner.currentIndex())
+            elif source.activeAction() is not None:
+                self._menu_hovered(source.activeAction())
+        return False
+
+    def _menu_hovered(self, action):
+        menu = self._owner
+        if menu.isVisible():
+            self._show_theme(action.text(), menu, menu.actionGeometry(action))
+
+    def _combo_highlighted(self, row):
+        combo = self._owner
+        view = combo.view()
+        if view.isVisible():
+            index = combo.model().index(row, combo.modelColumn())
+            self._show_theme(combo.itemText(row), view.viewport(), view.visualRect(index))
+
+    def _show_theme(self, name: str, source: QWidget, item: QRect):
+        if name not in self._manager.themes or not item.isValid():
+            self.hide()
+            return
+        if name != self._name:
+            self._name = name
+            self._colors = ThemeColors.from_theme_manager(self._manager, name)
+            ed = self.editor
+            self._manager.apply_theme(ed, name, self._lexer, preview=True)
+            # CodeEditor использует отдельный фон области кода и номеров.
+            paper = self._colors.editor_bg_color
+            ed.setPaper(paper)
+            ed.setMarginsBackgroundColor(paper)
+            self._lexer.setDefaultPaper(paper)
+            self._lexer.setPaper(paper, -1)
+            metrics = QFontMetrics(self._lexer.font(self._lexer.STYLE_DEFAULT))
+            code_width = max(map(metrics.horizontalAdvance, _SAMPLE.splitlines()))
+            width = max(320, code_width + 68)
+            height = ed.SendScintilla(SCI_TEXTHEIGHT, 0) * ed.lines()
+            ed.setGeometry(6, self._HEADER + 6, width - 12, height)
+            ed.SendScintilla(SCI_SETXOFFSET, 0)
+            self.resize(width, self._HEADER + height + 16)
+            self.update()
+
+        anchor = source.mapToGlobal(item.center())
+        screen = QGuiApplication.screenAt(anchor) or source.screen()
+        bounds = screen.availableGeometry()
+        frame = source.window().frameGeometry()
+        x = frame.right() + 1 + self._GAP
+        left = frame.left() - self.width() - self._GAP
+        if x + self.width() > bounds.right() + 1:
+            if left >= bounds.left() or anchor.x() > bounds.center().x():
+                x = left
+        y = anchor.y() - self.height() // 2
+        self.move(max(bounds.left(), min(x, bounds.right() - self.width() + 1)),
+                  max(bounds.top(), min(y, bounds.bottom() - self.height() + 1)))
+        self.show()
+
+    def paintEvent(self, event):
+        tc = self._colors
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setBrush(tc.editor_bg_color)
+        painter.setPen(QColor(tc.border))
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 10, 10)
+        painter.drawLine(1, self._HEADER, self.width() - 2, self._HEADER)
+        font = QFont(self.font())
+        font.setPixelSize(14)
+        font.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(font)
+        painter.setPen(tc.fg_color)
+        title = QRect(15, 0, self.width() - 118, self._HEADER)
+        text = painter.fontMetrics().elidedText(
+            self._name, Qt.TextElideMode.ElideRight, title.width())
+        painter.drawText(title, Qt.AlignmentFlag.AlignVCenter, text)
+        lexer = self._lexer
+        painter.setPen(Qt.PenStyle.NoPen)
+        for i, style in enumerate((lexer.STYLE_KEYWORD, lexer.STYLE_FUNCTION,
+                                   lexer.STYLE_TYPE, lexer.STYLE_STRING, lexer.STYLE_NUMBER)):
+            painter.setBrush(lexer.color(style))
+            painter.drawEllipse(QPoint(self.width() - 84 + 16 * i, self._HEADER // 2), 5, 5)
+        painter.end()

@@ -12,6 +12,7 @@ from PyQt6.QtGui import QAction
 from PyQt6.QtWidgets import QMenu
 
 from Solar.shortcuts import bind_shortcut
+from Solar.theme_preview import ThemePreviewPopup
 
 
 class MenuBuilder:
@@ -152,6 +153,7 @@ class MenuBuilder:
 
         view_menu.addSeparator()
         self.theme_menu = view_menu.addMenu("Theme")
+        self.theme_preview = ThemePreviewPopup(w.theme_manager, self.theme_menu)
 
         view_menu.addSeparator()
 
@@ -217,7 +219,12 @@ class MenuBuilder:
         каждому меню и подменю напрямую.
         """
         for menu in self._iter_menus(self.window._menubar):
-            menu.setStyleSheet(qss)
+            # Не даём длинному списку тем разрастись в несколько колонок
+            # на узком экране, где рядом должна поместиться плашка.
+            if menu is self.theme_menu:
+                menu.setStyleSheet(qss + "QMenu { menu-scrollable: 1; }")
+            else:
+                menu.setStyleSheet(qss)
 
     def populate_recent(self, folders, on_open):
         """Пересобирает подменю Recent: путь после \\t — справа от названия."""
@@ -240,7 +247,7 @@ class MenuBuilder:
         """Пересобирает подменю Theme из списка тем окна."""
         self.theme_menu.clear()
         for name in self.window.theme_manager.get_theme_names():
-            action = QAction(name, self.window)
+            action = QAction(name, self.theme_menu)
             action.setCheckable(True)
             action.triggered.connect(
                 lambda checked, n=name: on_apply(n)

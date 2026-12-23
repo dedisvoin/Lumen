@@ -239,6 +239,12 @@ class LspServer(QObject):
                 )
                 return
             req_id = msg.get("id")
+            if method == "workspace/diagnostic/refresh":
+                if req_id is not None:
+                    self._send({"jsonrpc": "2.0", "id": req_id, "result": None})
+                for uri in list(self._opened):
+                    self.pull_diagnostics(uri)
+                return
             if req_id is not None:
                 # Входящий запрос от сервера — без ответа сервер повиснет.
                 # workspace/configuration отдаём нашими settings, остальное
@@ -248,11 +254,6 @@ class LspServer(QObject):
                 else:
                     self._send({"jsonrpc": "2.0", "id": req_id, "result": {}})
                 return
-            # workspace/diagnostic/refresh — состояние диагностik изменилось,
-            # pull-клиент обязан сам запросить актуальные
-            if method == "workspace/diagnostic/refresh":
-                for uri in list(self._opened):
-                    self.pull_diagnostics(uri)
             return
         req_id = msg.get("id")
         # Ответ на initialize (послан в конструкторе до готовности менеджера)
@@ -341,6 +342,9 @@ class LspServer(QObject):
         self._versions[uri] = self._versions.get(uri, 0) + 1
         return self._versions[uri]
 
+    def document_version(self, uri):
+        return self._versions.get(uri) if uri in self._opened else None
+
     def open_document(self, uri: str, text: str):
         if uri in self._opened:
             self.did_change(uri, text)
@@ -390,6 +394,12 @@ class LspServer(QObject):
             return
         self._opened.remove(uri)
         self._doc_text.pop(uri, None)
+        if not self.ready:
+            def keep(item):
+                doc = (item[1] or {}).get("textDocument", {})
+                return doc.get("uri") != uri
+            self._deferred = list(filter(keep, self._deferred))
+            self._deferred_reqs = list(filter(keep, self._deferred_reqs))
         if self.ready:
             self.notify("textDocument/didClose",
                         {"textDocument": {"uri": uri}})

@@ -20,6 +20,7 @@ __pycache__
 .vscode
 .pytest_cache
 editor/sessions/session.json
+Solar/sessions/
 editor/settings.json
 pp.lm
 *.lisp

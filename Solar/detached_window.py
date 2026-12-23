@@ -11,6 +11,7 @@ DetachedWindow — отдельное frameless-окно редактора.
 import ctypes
 import os
 
+from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QAction, QColor, QPalette
 from PyQt6.QtWidgets import QApplication, QVBoxLayout, QWidget
 
@@ -287,11 +288,6 @@ class DetachedWindow(FramelessWindow):
             self, "Save As", "", self.theme_manager, self.current_theme)
         if path:
             if editor.save_file(path):
-                new_lang = editor.lexer_manager.get_language_id(path)
-                if new_lang != editor.language_id:
-                    cur_line, cur_idx = editor.getCursorPosition()
-                    editor.set_language(new_lang)
-                    editor.setCursorPosition(cur_line, cur_idx)
                 self._update_tab_title(editor)
 
     # ---- тема ----
@@ -351,6 +347,14 @@ class DetachedWindow(FramelessWindow):
                 pass
 
     def closeEvent(self, event):
+        from Solar.documents import confirm_close
+        from Solar.settings_apply import iter_editors
+        if not getattr(self, "_close_confirmed", False):
+            if not confirm_close(self, iter_editors(self)):
+                event.ignore()
+                return
+        self._closed = True
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
         # Попап поиска файлов: закрываем до выхода, чтобы фоновое
         # сканирование остановилось (см. MainWindow.closeEvent)
         popup = self._file_finder_popup

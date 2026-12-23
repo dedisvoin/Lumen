@@ -16,7 +16,8 @@ from PyQt6.QtWidgets import (
 
 import json
 import os
-import threading
+import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -149,7 +150,9 @@ class TasksController:
         self._task_idx = 0
         self._wait_check = None
         self._wait_started = 0.0
-        self._task_thread = None
+        self._process = None
+        self._status_dir = None
+        self._task_shell = None
         # Папка активного файла таска — для резолва относительных OPEN: путей
         self._task_base_dir = None
         # Нужен ли терминал (есть ли шаги term); если нет — новую вкладку
@@ -215,11 +218,8 @@ class TasksController:
     def run(self, data: dict):
         """Выполняет команды таска строго по очереди.
 
-        Обычная команда пишется в ближайший терминал, и очередь ждёт
-        появления нового промпта (команда завершилась); команда с
-        префиксом CMD: (регистр не важен) выполняется на фоне через
-        os.system() — её поток блокируется до завершения, поэтому
-        следующая команда стартует только после неё.
+        Команда терминала пишет статус завершения в отдельный временный
+        файл. CMD: запускается отдельным процессом с проверкой кода выхода.
 
         @AT_FILE — путь файла из активной вкладки,
         @AT_FILE_NAME — его имя без расширения (main.cpp -> main).
@@ -234,7 +234,10 @@ class TasksController:
                 w.theme_manager, w.current_theme,
             )
             return
-        self._cancel_task()
+        if self._task_timer is not None and self._task_timer.isActive():
+            themed_warning(w, "Run Task", "A task is already running.",
+                           w.theme_manager, w.current_theme)
+            return
         self._last = data
         TaskStore.save_last(data)
         self._task_base_dir = os.path.dirname(file_path) if file_path else None
@@ -267,11 +270,10 @@ class TasksController:
             # Вывод таска должен быть виден: сбрасываем прокрутку вниз, даже
             # если пользователь был проскроллен вверх по scrollback.
             terminal.scroll_to_bottom()
-            if self._task_steps and self._task_steps[0][0] == "term" \
-                    and terminal.last_prompt_block() == -1:
-                # Оболочка ещё не вывела первый промпт — ждём её готовности,
-                # иначе первый промпт будет принят за завершение команды
-                self._task_steps.insert(0, ("ready", None))
+            if not terminal.is_running():
+                self._fail("The terminal shell is not running.")
+                return
+            self._task_shell = terminal._pty
         self._task_terminal = terminal
         self._task_idx = 0
         self._wait_check = None
@@ -310,7 +312,6 @@ class TasksController:
             pass  # вкладка терминала уже закрыта
 
     def _cancel_task(self):
-        """Останавливает текущую очередь таска (повторный запуск)."""
         if self._task_timer is not None:
             self._task_timer.stop()
         terminal = self._task_terminal
@@ -321,89 +322,107 @@ class TasksController:
                 pass
         self._task_steps = []
         self._wait_check = None
-        self._task_thread = None
         self._task_terminal = None
+        self._task_shell = None
         self._task_progress_shown = None
+        proc, self._process = self._process, None
+        if proc is not None and proc.poll() is None:
+            try:
+                if os.name == "nt":
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                                   creationflags=subprocess.CREATE_NO_WINDOW,
+                                   capture_output=True, timeout=2)
+                if proc.poll() is None:
+                    proc.kill()
+            except (OSError, subprocess.TimeoutExpired):
+                proc.kill()
+        self._clean_status()
+
+    def _clean_status(self):
+        if self._status_dir is not None:
+            self._status_dir.cleanup()
+            self._status_dir = None
+
+    def _fail(self, message):
+        self._cancel_task()
+        w = self.window
+        themed_warning(w, "Task stopped", message, w.theme_manager, w.current_theme)
+
+    @staticmethod
+    def _with_status(command, status, powershell):
+        # The shell writes only after the interactive command returns.
+        if powershell:
+            path = str(status).replace("'", "''")
+            return (command + "; if ($?) { $rc = '0' } else { $rc = '1' }; "
+                    f"[IO.File]::WriteAllText('{path}', $rc)")
+        return command + f' && (echo 0 >"{status}") || (echo 1 >"{status}")'
+
+    def _terminal_result(self):
+        status = Path(self._status_dir.name) / "exit"
+        try:
+            value = status.read_text(encoding="ascii").strip()
+        except (OSError, UnicodeError):
+            return None
+        return int(value) if value in ("0", "1") else None
 
     def _task_tick(self):
-        """Тик очереди: ждёт завершения текущего шага, затем следующий.
-
-        Все проверки лёгкие и в главном потоке; долгие ожидания
-        (os.system в фоновом потоке, работа программы в терминале) не
-        блокируют UI — тикаем раз в 80 мс до готовности или таймаута.
-        """
         terminal = self._task_terminal
-        if terminal is None:
-            if self._needs_terminal:
-                # Терминал закрылся посреди таска, требующего его — стоп
-                self._cancel_task()
-                return
-            # Иначе терминал и не требовался (CMD:/OPEN:/SLEEP:) — идём дальше
+        if self._needs_terminal and (terminal is None or not terminal.is_running()
+                                     or terminal._pty is not self._task_shell):
+            self._fail("The terminal was closed or restarted.")
+            return
         self._update_task_tab()
         if self._wait_check is not None:
-            if self._wait_check():
-                self._wait_check = None
-            elif time.monotonic() - self._wait_started > _TASK_STEP_TIMEOUT_S:
-                self._wait_check = None  # таймаут — идём дальше
-            else:
+            # None = running, 0 = success, nonzero = failure.
+            result = self._wait_check()
+            if result is None:
+                if time.monotonic() - self._wait_started > _TASK_STEP_TIMEOUT_S:
+                    self._fail("Step timed out. Remaining steps skipped. "
+                               "Check the terminal for any running command.")
                 return
+            if result != 0:
+                self._fail(f"Step {self._task_idx} failed (status {result}).")
+                return
+            self._wait_check = None
+            self._process = None
+            self._clean_status()
         if self._task_idx >= len(self._task_steps):
             self._cancel_task()
-            try:
+            if terminal is not None:
                 terminal.focus_input()
-            except (RuntimeError, AttributeError):
-                pass  # вкладка терминала уже закрыта
             return
         kind, command = self._task_steps[self._task_idx]
         self._task_idx += 1
+        self._wait_started = time.monotonic()
         if kind == "open":
-            # OPEN: — открываем файл в новой вкладке и сразу идём дальше,
-            # ожидание завершения не нужно
-            self._open_in_new_tab(command)
+            if not self._open_in_new_tab(command):
+                self._fail(f"Could not open {command}")
             return
         if kind == "sleep":
-            # SLEEP: 0.5 — пауза в секундах перед следующим шагом. Ждём
-            # через тот же механизм _wait_check, что и обычные шаги.
             try:
-                secs = float(command)
-            except (ValueError, TypeError):
-                secs = 0.0
-            if secs > 0:
-                self._wait_started = time.monotonic()
-                self._wait_check = \
-                    lambda: time.monotonic() - self._wait_started >= secs
-            return
-        if kind == "ready":
-            # Ждём первый промпт оболочки (терминал подключился)
-            marker = terminal.last_prompt_block()
+                seconds = float(command)
+            except ValueError:
+                self._fail(f"Invalid delay: {command}")
+                return
             self._wait_check = lambda: (
-                terminal.has_new_prompt(marker) or not terminal.is_running()
-            )
-            self._wait_started = time.monotonic()
+                0 if time.monotonic() - self._wait_started >= seconds else None)
             return
-        if kind == "bg":
-            # os.system блокирует поток до завершения команды — завершение
-            # шага определяем по выходу из потока (daemon, чтобы не
-            # держать приложение при закрытии)
-            self._task_thread = None
-            if command:
-                thread = threading.Thread(
-                    target=os.system, args=(command,), daemon=True
-                )
-                self._task_thread = thread
-                thread.start()
-            self._wait_check = lambda: (
-                self._task_thread is None
-                or not self._task_thread.is_alive()
-            )
-            self._wait_started = time.monotonic()
-            return
-        terminal._write(command + "\r")
-        marker = terminal.last_prompt_block()
-        self._wait_check = lambda: (
-            terminal.has_new_prompt(marker) or not terminal.is_running()
-        )
-        self._wait_started = time.monotonic()
+        try:
+            if kind == "bg":
+                self._process = subprocess.Popen(
+                    command, shell=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                self._wait_check = self._process.poll
+            else:
+                self._status_dir = tempfile.TemporaryDirectory(
+                    prefix="solar-task-", ignore_cleanup_errors=True)
+                path = Path(self._status_dir.name) / "exit"
+                line = self._with_status(command, path, terminal._is_powershell)
+                if not terminal._write(line + "\r"):
+                    self._fail("Could not write to the terminal.")
+                    return
+                self._wait_check = self._terminal_result
+        except (OSError, ValueError) as err:
+            self._fail(str(err))
 
     @staticmethod
     def _substitute(line: str, file_path) -> str:
@@ -433,8 +452,9 @@ class TasksController:
         pane = tile.get_active_pane()
         if pane is None and tile._panes:
             pane = tile._panes[0]
-        if pane is not None:
-            pane.add_editor(file_path=path)
+        if pane is None or not os.path.isfile(path):
+            return False
+        return not pane.add_editor(file_path=os.path.abspath(path))._load_failed
 
     def run_last(self):
         """Alt+Shift+T: повторный запуск последнего таска, иначе список."""

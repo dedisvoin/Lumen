@@ -73,6 +73,7 @@ class FindBar(QWidget):
         super().__init__(parent)
         self._editor = editor
         self._theme_manager = editor.theme_manager
+        self._navigated = False
         self._matches = []       # [(byte_pos, byte_len), ...]
         self._current = -1
         self._theme = None
@@ -209,6 +210,8 @@ class FindBar(QWidget):
     def _run_search(self):
         if not self.isVisible() or self._editor is None:
             return
+        self._debounce.stop()
+        self._navigated = False
         editor = self._editor
         query = self._search.text()
         self._clear_highlights()
@@ -257,21 +260,19 @@ class FindBar(QWidget):
     # --- навигация ---
 
     def find_next(self):
-        if not self._matches:
-            self._run_search()
-        if not self._matches:
-            return
-        self._current = (self._current + 1) % len(self._matches)
-        self._goto_current()
+        self._navigate(1)
 
     def find_previous(self):
-        if not self._matches:
+        self._navigate(-1)
+
+    def _navigate(self, direction):
+        if self._debounce.isActive() or not self._matches:
             self._run_search()
         if not self._matches:
             return
-        if self._current < 0:
-            self._current = 0
-        self._current = (self._current - 1) % len(self._matches)
+        if self._navigated or direction < 0:
+            self._current = (self._current + direction) % len(self._matches)
+        self._navigated = True
         self._goto_current()
 
     def _goto_current(self):

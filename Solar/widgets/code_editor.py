@@ -48,6 +48,8 @@ from Solar.scrollbar_qss import scrollbar_qss
 from Solar.theme_manager import ThemeManager
 from Solar.lexer_manager import LexerManager
 from Solar.completion import CompletionEngine
+from Solar.documents import (DiskConflict, atomic_write, owner_of, path_key,
+                             read_snapshot)
 from Solar.fs_watcher import SharedFsWatcher
 from Solar.lsp.bridge import LspEditorBridge
 from Solar.lsp.manager import get_lsp_manager
@@ -71,15 +73,6 @@ def _is_line_commented(line: str, prefix: str) -> bool:
     return line.startswith(prefix + " ") or line == prefix
 
 
-def _strip_line_comment(line: str, prefix: str) -> str:
-    """Снимает префикс комментария (с пробелом, если он был)."""
-    if line.startswith(prefix + " "):
-        return line[len(prefix) + 1:]
-    if line.startswith(prefix):
-        return line[len(prefix):]
-    return line
-
-
 def _remap_mouse_event(event, local_pos: QPointF) -> QMouseEvent:
     """Копия события мыши с другой локальной позицией (для inlay-сдвига)."""
     return QMouseEvent(event.type(), local_pos, event.globalPosition(),
@@ -95,6 +88,10 @@ class CodeEditor(QsciScintilla):
         self.lexer_manager = lexer_manager
         self.theme_manager = theme_manager
         self.file_path: Optional[str] = None
+        self.disk_version = None
+        self._load_failed = False
+        self._saving = False
+        self._revision = 0
         self.language_id: Optional[str] = None
         self._current_lexer: Optional[QsciLexer] = None
         self._margin_font: QFont = QFont(code_font_family(), 11)
@@ -400,30 +397,31 @@ class CodeEditor(QsciScintilla):
             # Выделение заканчивается в начале последней строки (после
             # нормализации QScintilla) — эта строка фактически не выбрана
             line_to -= 1
-        # text(line)/lineLength возвращают строку вместе с переводом \n
-        lines = [self.text(i).rstrip("\n")
-                 for i in range(line_from, line_to + 1)]
-        # Раскомментируем только если все строки диапазона уже закомментированы
-        if all(_is_line_commented(l, prefix) for l in lines):
-            new_lines = [_strip_line_comment(l, prefix) for l in lines]
-        else:
-            # Комментарий с пробелом: "// ..."; пустая строка — просто префикс
-            new_lines = [prefix + " " + l if l else prefix for l in lines]
-        delta = len(new_lines[0]) - len(lines[0])
-        # Заменяем блок строк целиком (индексы QScintilla — байтовые)
-        last_end = len(lines[-1].encode("utf-8"))
-        self.setSelection(line_from, 0, line_to, last_end)
-        self.replaceSelectedText("\n".join(new_lines))
-        self._completion.after_edit()
+        if self.isReadOnly():
+            return
+        lines = [self.text(i).rstrip("\r\n") for i in range(line_from, line_to + 1)]
+        remove = all(_is_line_commented(line, prefix) for line in lines)
+        # Only touch the prefix. Scintilla positions are bytes, Qt indices are not.
+        self.beginUndoAction()
+        try:
+            for i in reversed(range(len(lines))):
+                start = self.SendScintilla(SCI_POSITIONFROMLINE, line_from + i)
+                marker = prefix + (" " if lines[i] and (not remove or lines[i] != prefix) else "")
+                raw = marker.encode("utf-8")
+                if remove:
+                    self.SendScintilla(self.SCI_DELETERANGE, start, len(raw))
+                else:
+                    self.SendScintilla(self.SCI_INSERTTEXT, start, raw)
+        finally:
+            self.endUndoAction()
         if has_sel:
-            # Восстанавливаем выделение на изменённый блок
-            new_last = len(new_lines[-1].encode("utf-8"))
-            self.setSelection(line_from, 0,
-                              line_from + len(new_lines) - 1, new_last)
+            start = self.SendScintilla(SCI_POSITIONFROMLINE, line_from)
+            end = self.SendScintilla(SCI_GETLINEENDPOSITION, line_to)
+            self.SendScintilla(self.SCI_SETSEL, start, end)
         else:
-            # Курсор остаётся на той же строке, сдвиг на префикс
-            max_idx = len(new_lines[0].encode("utf-8"))
-            self.setCursorPosition(line_from, min(idx_from + delta, max_idx))
+            delta = -len(marker) if remove else len(marker)
+            self.setCursorPosition(line_from, max(0, idx_from + delta))
+        self._completion.after_edit()
 
     def _handle_typing_auto_close(self, event) -> bool:
         """Автозакрытие скобок/кавычек, блок-комментария, backspace пары.
@@ -492,7 +490,8 @@ class CodeEditor(QsciScintilla):
             sel = self.selectedText()
             self.replaceSelectedText(opening + sel + closing)
             # Выделяем обёрнутый текст (сдвиг на вставленную скобку)
-            self.setSelection(line_from, idx_from + 1, line_to, idx_to + 1)
+            self.setSelection(line_from, idx_from + 1, line_to,
+                              idx_to + int(line_from == line_to))
         else:
             # insert() не двигает курсор — позицию запоминаем до вставки
             line, idx = self.getCursorPosition()
@@ -543,7 +542,8 @@ class CodeEditor(QsciScintilla):
             sel = self.selectedText()
             self.replaceSelectedText(quote + sel + quote)
             # Выделяем обёрнутый текст (сдвиг на вставленную кавычку)
-            self.setSelection(line_from, idx_from + 1, line_to, idx_to + 1)
+            self.setSelection(line_from, idx_from + 1, line_to,
+                              idx_to + int(line_from == line_to))
         else:
             # insert() не двигает курсор — позицию запоминаем до вставки
             line, idx = self.getCursorPosition()
@@ -749,11 +749,13 @@ class CodeEditor(QsciScintilla):
         try:
             lh = self.textHeight(0)
             if lh > 0 and self._show_fold_margin:
-                key_h = int(lh)
-                if self._fold_icon_size_key is None or self._fold_icon_size_key[0] != key_h:
-                    if not self._fold_rebuild_pending:
-                        self._fold_rebuild_pending = True
-                        QTimer.singleShot(0, self._rebuild_fold_icons)
+                # При переносе окна между экранами высота строки в
+                # логических пикселях может остаться прежней.
+                key = self._fold_icon_size_key
+                if (not self._fold_rebuild_pending and
+                        (key is None or key[0] != lh or key[2] != self.devicePixelRatioF())):
+                    self._fold_rebuild_pending = True
+                    QTimer.singleShot(0, self._rebuild_fold_icons)
             self._lsp_bridge.pre_paint()
         except RuntimeError:
             pass
@@ -764,6 +766,7 @@ class CodeEditor(QsciScintilla):
             pass
 
     def _on_text_changed(self):
+        self._revision += 1
         self._lsp_bridge.on_text_changed()
         self.update_margin_width()
         # Пересборка динамических слов автодополнения (let/fn/struct/...)
@@ -844,7 +847,8 @@ class CodeEditor(QsciScintilla):
     def _watch_file(self, path: Optional[str]):
         """Подписывает watcher на файл редактора (и только на него)."""
         watched = self._fs_watcher.files()
-        if watched and watched != [path]:
+        # An atomic commit replaces the file even when its name is unchanged.
+        if watched:
             self._fs_watcher.removePaths(watched)
         if path and os.path.isfile(path):
             self._fs_watcher.addPath(path)
@@ -874,52 +878,67 @@ class CodeEditor(QsciScintilla):
         self._refresh_tab_bar()
 
     def _on_file_changed_externally(self, path: str):
-        """Файл изменился на диске — перечитываем вкладку.
-
-        Несохранённые правки не затираем: если пользователь редактировал
-        буфер, внешнее изменение игнорируется (сохранит своё при save).
-        """
-        if not self.file_path or path != self.file_path:
+        if not self.file_path or path_key(path) != path_key(self.file_path):
             return
-        if not os.path.isfile(path):
-            return
-        if self.isModified():
-            return
+        if self.isModified() or self._saving:
+            return  # save_file still checks the on-disk version.
         try:
-            with open(path, "r", encoding="utf-8") as f:
-                new_text = f.read()
-        except OSError:
+            data, version = read_snapshot(path)
+            new_text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        except (OSError, UnicodeError):
+            self._show_disk_warning("File unavailable or invalid UTF-8. Automatic save blocked.")
             return
-        if new_text == self.text():
+        self._show_disk_warning("")
+        self._update_read_only_state(path)
+        if version == self.disk_version:
             return
-        # Сравниваем по логическому содержанию (LF-форма): своя же запись
-        # через save_file кладёт на диск нормализованные переводы строк,
-        # буфер же может держать смесь \n и \r\n — перечитывать файл при
-        # этом не нужно (иначе сбросятся курсор и undo после каждого Save).
+        self.disk_version = version
         if new_text == self.text().replace("\r\n", "\n").replace("\r", "\n"):
             return
-        # Сохраняем позицию курсора и прокрутку
-        cur_line, cur_idx = self.getCursorPosition()
-        sb_value = self.verticalScrollBar().value()
+        line, index = self.getCursorPosition()
+        scroll = self.verticalScrollBar().value()
         self.setText(new_text)
         self.setModified(False)
-        self.setCursorPosition(cur_line, cur_idx)
-        self.verticalScrollBar().setValue(sb_value)
+        self.setCursorPosition(line, index)
+        self.verticalScrollBar().setValue(scroll)
+
+    def _show_disk_warning(self, message):
+        self.setToolTip(message)
+        tabs = self.find_tab_widget()
+        if tabs is not None:
+            for i in range(tabs.count()):
+                if getattr(tabs.widget(i), "editor", None) is self:
+                    tabs.setTabToolTip(i, message)
+                    label = tabs.tabText(i).removeprefix("⚠ ")
+                    tabs.setTabText(i, ("⚠ " if message else "") + label)
+                    break
 
     def load_file(self, path: str):
+        path = os.path.abspath(path)
+        try:
+            data, version = read_snapshot(path)
+            text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        except (OSError, UnicodeError) as err:
+            self._load_failed = True
+            self.file_path = None
+            self.disk_version = None
+            self.setText(f"Could not open {path}\n{err}\nReopen the file after correcting the error.")
+            self.setReadOnly(True)
+            self.is_read_only = True
+            self.setModified(False)
+            self._watch_file(None)
+            self.set_language(None)
+            return False
+        self._load_failed = False
         self.file_path = path
+        self.disk_version = version
         self._watch_file(path)
         self._update_read_only_state(path)
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                self.setText(f.read())
-        except Exception as e:
-            self.setText(f"# Error loading file: {e}")
-
+        self.setText(text)
         self.setModified(False)
-        lang_id = self.lexer_manager.get_language_id(path)
-        self.set_language(lang_id)
+        self.set_language(self.lexer_manager.get_language_id(path))
         self.apply_fold_on_open()
+        return True
 
     def _normalized_text(self) -> str:
         """Текст буфера с консистентными переводами строк (по EOL-режиму).
@@ -939,49 +958,69 @@ class CodeEditor(QsciScintilla):
                        .replace("\n", "\r\n")
         return text.replace("\r\n", "\n").replace("\r", "\n")
 
-    def save_file(self, path: Optional[str] = None) -> bool:
-        old_path = self.file_path
-        if path:
-            self.file_path = path
-        if not self.file_path:
+    def save_file(self, path=None, *, automatic=False) -> bool:
+        if self._saving or self._load_failed or not (path or self.file_path):
             return False
-        # Сохраняем BOM, если он присутствовал у файла (иначе пишем UTF-8
-        # без BOM, как и раньше).
-        bom = b""
+        self._saving = True
         try:
-            with open(self.file_path, "rb") as fb:
-                if fb.read(3) == b"\xef\xbb\xbf":
-                    bom = b"\xef\xbb\xbf"
-        except OSError:
-            pass
-        text = self._normalized_text()
-        if bom and text.startswith("\ufeff"):
-            text = text[1:]
-        try:
-            with open(self.file_path, "wb") as f:
-                if bom:
-                    f.write(bom)
-                f.write(text.encode("utf-8"))
-        except OSError as e:
-            # Ошибку показываем пользователю — иначе сбой записи (нет прав,
-            # кончилось место) молча возвращал False, и файл «сохранён».
-            QMessageBox.critical(self, "Save error",
-                                 f"Failed to save file:\n{e}")
+            return self._save_to(os.path.abspath(path or self.file_path), automatic)
+        except (OSError, UnicodeError) as err:
+            if automatic:
+                self._show_disk_warning(f"Automatic save blocked: {err}")
+            else:
+                QMessageBox.critical(self, "Save error", str(err))
             return False
+        finally:
+            self._saving = False
+
+    def _save_to(self, target, automatic):
+        same = bool(self.file_path and path_key(target) == path_key(self.file_path))
+        if owner_of(target, self) is not None:
+            raise DiskConflict(f"Already open in another tab: {target}")
+        try:
+            raw, version = read_snapshot(target)
+        except FileNotFoundError:
+            raw, version = b"", None
+        if same and (self.disk_version is None or self.disk_version != version):
+            if automatic:
+                raise DiskConflict(f"Changed or missing on disk: {target}")
+            buttons = QMessageBox.StandardButton
+            reply = QMessageBox.question(
+                self, "File conflict",
+                f"{target} changed or was removed. Overwrite it with this buffer? "
+                "Cancel to keep both versions and use Save As.",
+                buttons.Yes | buttons.Cancel, buttons.Cancel)
+            if reply != buttons.Yes:
+                return False
+        data = self._normalized_text().encode("utf-8")
+        bom = b"\xef\xbb\xbf"
+        if raw.startswith(bom) and not data.startswith(bom):
+            data = bom + data
+        atomic_write(target, data, version)
+        written, saved_version = read_snapshot(target)
+        if written != data:
+            raise DiskConflict(f"File changed immediately after saving: {target}")
+        self.disk_version = saved_version
+        self._show_disk_warning("")
         self.setModified(False)
-        # Файл мог быть пересоздан — переподписываем watcher
+        if not same:
+            self.retarget(target)
+        else:
+            self._watch_file(target)
+            self._update_read_only_state(target)
+        self._lsp_bridge.notify_save(data.decode("utf-8"))
+        return True
+
+    def retarget(self, target):
+        self._lsp_bridge.detach()
+        self.file_path = os.path.abspath(target)
         self._watch_file(self.file_path)
         self._update_read_only_state(self.file_path)
-        # Перерегистрируем документ в LSP только при реальной смене пути
-        # (Save As / первое сохранение), а не при обычном Ctrl+S — иначе
-        # clangd пересоздаёт сессию документа на каждое сохранение.
-        if path is not None and path != old_path:
-            self._lsp_bridge.detach()
+        lang = self.lexer_manager.get_language_id(self.file_path)
+        if lang != self.language_id:
+            self.set_language(lang)
+        else:
             self._lsp_bridge.attach()
-        # didSave: серверные проверки по сохранению (cargo check у
-        # rust-analyzer приносит варнинги unused/dead_code).
-        self._lsp_bridge.notify_save()
-        return True
 
     # --- LSP (clangd) ---
     # Вся clangd-механика (диагностика, семантика, hover, переход к

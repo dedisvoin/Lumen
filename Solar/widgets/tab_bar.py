@@ -173,6 +173,9 @@ class DraggableTabBar(QTabBar):
                 widget if isinstance(widget, CodeEditor) else None)
             if editor is not None:
                 sync_tab_data(editor)
+                tab_data.update(content=editor.text(), file_path=editor.file_path,
+                                language_id=editor.language_id, modified=editor.isModified(),
+                                disk_version=editor.disk_version)
             elif isinstance(widget, TerminalWidget):
                 # Переносим живой терминал: по id приёмник найдёт виджет
                 # в реестре и заберёт его целиком вместе с сессией ConPTY

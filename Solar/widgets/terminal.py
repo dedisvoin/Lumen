@@ -375,14 +375,14 @@ class TerminalWidget(QWidget):
         if idx >= 0:
             tab_widget.setTabText(idx, self.title_text())
 
-    def _write(self, text: str):
-        pty = self._pty
-        if pty is None:
-            return
+    def _write(self, text: str) -> bool:
+        if self._pty is None:
+            return False
         try:
-            pty.write(text)
+            self._pty.write(text)
+            return True
         except Exception:
-            pass
+            return False
 
     def scroll_to_bottom(self):
         """Прокручивает вывод до низа — следующий вывод будет виден."""

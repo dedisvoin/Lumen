@@ -3,12 +3,13 @@ Theme Manager — загрузка тем из JSON-файлов и примен
 """
 
 import json
+from math import ceil
 from pathlib import Path
 from typing import Dict, Optional, List, Any
 
-from PyQt6.QtCore import Qt, QPointF, QRectF
+from PyQt6.QtCore import Qt, QPointF
 from PyQt6.QtGui import (
-    QFont, QColor, QImage, QPixmap, QPainter, QPen,
+    QFont, QColor, QImage, QPainter, QPen,
 )
 from PyQt6.Qsci import (
     QsciScintilla, QsciLexer,
@@ -132,13 +133,14 @@ def _normalize_operator_style(theme: dict):
     Светлые темы не трогаем: там автор темы сам задаёт цвет операторов
     под светлый фон (в Solarized это обычный цвет текста base00).
     Пересчитывается программно из фона темы при загрузке, поэтому работает
-    и для будущих тем, и для всех лексеров (встроенных и кастомных).
+    и для всех лексеров. Если у operator задано normalize: false,
+    сохраняем явно подобранный цвет.
     """
     colors = theme.get("colors", {})
     styles = theme.get("styles", {})
     bg = colors.get("background")
     operator = styles.get("operator")
-    if not bg or not operator:
+    if not bg or not operator or operator.get("normalize") is False:
         return
     bg_color = QColor(bg)
     styles["operator"] = dict(operator)
@@ -164,66 +166,45 @@ FOLD_MARKERS = (
 
 def _fold_icon(kind: str, fill: QColor, outline: QColor,
                width: int = FOLD_ICON_SIZE, height: Optional[int] = None,
-               dpr: float = 1.0) -> QPixmap:
-    """Рисует иконку фолдинга для Scintilla-маркера.
+               dpr: float = 1.0) -> QImage:
+    """Рисуем сразу в физических пикселях. Высоту округляем вверх,
+    чтобы на дробном масштабе не было разрыва между строками дерева."""
+    w = max(1, ceil(width * dpr))
+    h = max(1, ceil((height if height is not None else width) * dpr))
+    image = QImage(w, h, QImage.Format.Format_RGB32)
+    image.fill(fill)
 
-    Scintilla маркер-пиксмапы позиционирует по логическому размеру; DPR
-    метаданные и RGBAIMAGE-путь на QScintilla могут давать смещение/краш.
-    Рисуем в supersampling и downscale до точного логического размера.
-    """
-    w = max(1, int(width))
-    h = max(1, int(height if height is not None else width))
-    ss = max(2, int(float(dpr) * 2 + 0.9999))
-    bw, bh = w * ss, h * ss
-
-    pm = QPixmap(bw, bh)
-    pm.fill(fill)
-
-    p = QPainter(pm)
+    # У штриха нечётной толщины центр должен лежать посередине пикселя.
+    stroke = max(1, round(dpr))
+    cx = (w - stroke + 1) // 2 + stroke / 2
+    cy = (h - stroke + 1) // 2 + stroke / 2
+    p = QPainter(image)
     p.setRenderHint(QPainter.RenderHint.Antialiasing)
-
-    pen = QPen(outline, float(ss))
+    pen = QPen(outline, stroke)
     pen.setCapStyle(Qt.PenCapStyle.FlatCap)
-    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
     p.setPen(pen)
-    p.setBrush(QColor(fill))
 
-    cx = bw / 2.0
-    cy = bh / 2.0
-
-    def hline(x1, x2, y):
-        p.drawLine(QPointF(x1, y), QPointF(x2, y))
-
-    def vline(x, y1, y2):
-        p.drawLine(QPointF(x, y1), QPointF(x, y2))
-
-    if kind in ("closed", "open", "closed_connected", "open_connected"):
-        r = min(bw * 0.40, (bh - 2.0 * ss) * 0.5)
-        r = max(1.5 * ss, r)
-        if kind == "open":
-            vline(cx, cy + r, bh)
-        elif kind != "closed":
-            vline(cx, 0, bh)
-        p.drawEllipse(QRectF(cx - r, cy - r, 2 * r, 2 * r))
-        arm = max(1.0 * ss, r * 0.50)
+    if kind in ("open", "open_connected", "closed_connected", "sub", "tail", "midtail"):
+        top = cy if kind == "open" else 0
+        bottom = cy if kind == "tail" else h
+        p.drawLine(QPointF(cx, top), QPointF(cx, bottom))
+    if kind in ("tail", "midtail"):
+        p.drawLine(QPointF(cx, cy), QPointF(w, cy))
+    elif kind != "sub":
+        radius = max(.5, min(width * .40 * dpr, min(w, h) / 2 - stroke))
+        p.setBrush(fill)
+        pen.setWidthF(1.1 * dpr)
+        p.setPen(pen)
+        p.drawEllipse(QPointF(cx, cy), radius, radius)
+        pen.setWidth(stroke)
+        p.setPen(pen)
+        arm = max(0, round((radius - stroke) / 2)) + stroke / 2
         if kind.startswith("closed"):
-            vline(cx, cy - arm, cy + arm)
-        hline(cx - arm, cx + arm, cy)
-
-    elif kind == "midtail":
-        vline(cx, 0, bh)
-        hline(cx, bw, cy)
-    elif kind == "tail":
-        vline(cx, 0, cy)
-        hline(cx, bw, cy)
-    elif kind == "sub":
-        vline(cx, 0, bh)
+            p.drawLine(QPointF(cx, cy - arm), QPointF(cx, cy + arm))
+        p.drawLine(QPointF(cx - arm, cy), QPointF(cx + arm, cy))
     p.end()
-
-    if ss != 1:
-        pm = pm.scaled(w, h, Qt.AspectRatioMode.IgnoreAspectRatio,
-                       Qt.TransformationMode.SmoothTransformation)
-    return pm
+    image.setDevicePixelRatio(dpr)
+    return image
 
 
 # ----------------------------------------------------------------------
@@ -262,20 +243,26 @@ class ThemeManager:
         """Заменяет встроенные маркеры фолдинга на отрисованные иконки."""
         width = max(1, int(width))
         height = max(1, int(line_height))
-        for marker_id, kind in FOLD_MARKERS:
-            pm = _fold_icon(kind, fill, outline,
-                            width=width,
-                            height=height,
-                            dpr=dpr)
-            editor.markerDefine(pm, marker_id)
+        # Qt рисует QImage с учётом DPR, а Scintilla вычисляет положение
+        # маркера отдельно, используя масштаб RGBA в процентах.
+        scale = max(100, round(dpr * 100))
+        editor.SendScintilla(editor.SCI_RGBAIMAGESETSCALE, scale)
+        try:
+            for marker_id, kind in FOLD_MARKERS:
+                image = _fold_icon(kind, fill, outline, width, height, scale / 100)
+                editor.markerDefine(image, marker_id)
+        finally:
+            # Настройка общая для последующих маркеров и автодополнения.
+            editor.SendScintilla(editor.SCI_RGBAIMAGESETSCALE, 100)
 
     def apply_theme(self, editor: QsciScintilla, theme_name: str,
-                    lexer: Optional[QsciLexer] = None):
-        """Применяет тему к редактору и лексеру."""
+                    lexer: Optional[QsciLexer] = None, *, preview: bool = False):
+        """Применяет палитру. Превью не меняет тему для остальных редакторов."""
         theme = self.themes.get(theme_name)
-        self.current_theme = theme_name
         if not theme:
             return
+        if not preview:
+            self.current_theme = theme_name
         colors = theme.get("colors", {})
         styles = theme.get("styles", {})
 
@@ -302,11 +289,8 @@ class ThemeManager:
             # Когда оба цвета совпадают — рамки невидимы, видна только сплошная заливка.
             editor.setFoldMarginColors(bg_editor, bg_editor)
 
-            # Цвета маркеров (+/–) НЕ задаём здесь: вместо встроенных растровых
-            # символов Scintilla подставляются отрисованные pixmap-иконки —
-            # это делает CodeEditor.apply_fold_icons() с актуальным фоном редактора.
-            # Хвосты/уголки (midtail/tail/sub) должны тянуться на всю высоту
-            # строки, поэтому иконки пересобираются при зуме.
+            # Сами значки задаём через apply_fold_icons, когда известны
+            # высота строки, масштаб экрана и фон области кода.
 
         # Подсветка парных скобок (включена setBraceMatching в CodeEditor)
         # Пара подсвечивается фоном чуть светлее selection — чтобы отличать

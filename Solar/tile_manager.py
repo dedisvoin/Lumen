@@ -11,6 +11,7 @@ from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QSplitter, QRubberBand, QApplication,
 )
 
+from Solar.documents import owner_of, path_key
 from Solar.lexer_manager import LexerManager
 from Solar.theme_manager import ThemeManager
 from Solar.theme_utils import ThemeColors
@@ -154,7 +155,7 @@ class TileManager:
 
     @staticmethod
     def _norm_path(path: str) -> str:
-        return os.path.normcase(os.path.abspath(path))
+        return path_key(path)
 
     def find_editor_by_path(self, file_path: str) -> Optional[CodeEditor]:
         """Находит открытый редактор с указанным путём в любой панели."""
@@ -166,13 +167,21 @@ class TileManager:
                 path = getattr(editor, "file_path", None)
                 if path and self._norm_path(path) == target:
                     return editor
-        return None
+        return owner_of(file_path)
 
     def activate_editor(self, editor: CodeEditor) -> bool:
         """Активирует вкладку редактора в любой панели."""
         for pane in self.panes():
             if pane.activate_editor(editor):
                 return True
+        window = editor.window()
+        other = getattr(window, "tile_manager", None)
+        if other is not None and other is not self:
+            for pane in other.panes():
+                if pane.activate_editor(editor):
+                    window.raise_()
+                    window.activateWindow()
+                    return True
         return False
 
     def _refresh_pane_borders(self):
@@ -505,6 +514,8 @@ class TileManager:
                         if isinstance(widget, CodeEditor):
                             if i == cur:
                                 active = n
+                            if widget._load_failed:
+                                continue
                             line, idx = widget.getCursorPosition()
                             content = (
                                 widget.text()
@@ -514,6 +525,7 @@ class TileManager:
                             tabs.append({
                                 "type": "editor",
                                 "file_path": widget.file_path,
+                                "disk_version": widget.disk_version,
                                 "content": content,
                                 "cursor": [line, idx],
                                 "scroll": widget.verticalScrollBar().value(),
@@ -555,8 +567,8 @@ class TileManager:
                         return None
                     return {"type": "pane", "active": active, "tabs": tabs}
                 return None
-            except RuntimeError:
-                return None
+            except RuntimeError as err:
+                raise RuntimeError("Could not serialize all tabs") from err
 
         return walk(self._main_splitter)
 
@@ -695,8 +707,9 @@ def _restore_tab(pane: EditorPane, tab: dict,
         lang_id = lexer_manager.get_language_id(path) if path else None
         editor = pane.add_editor(file_path=None, content=content,
                                  language_id=lang_id)
-        if path:
+        if path and pane.tile_manager.find_editor_by_path(path) is None:
             editor.file_path = path
+            editor.disk_version = tab.get("disk_version")
             editor._watch_file(path)
             idx = pane.tabs.indexOf(pane._host_of(editor))
             pane.tabs.setTabText(idx, os.path.basename(path))

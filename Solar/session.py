@@ -1,22 +1,28 @@
 """
 Сохранение/восстановление сессии: окно, тема, дерево панелей, вкладки.
 
-Состояние пишется JSON-файлом в папку sessions рядом с редактором
-(<editor>/sessions/session.json) при закрытии окна и восстанавливается
-при старте (MainWindow._restore_session).
+Пользовательские данные хранятся отдельно от проекта. Старые файлы
+доступны для чтения до первого успешного сохранения.
 """
 
 import json
-from pathlib import Path
 from typing import Optional
 
-from Solar.resources import solar_path
+from Solar.documents import atomic_write, snapshot_id
+from Solar.resources import solar_path, state_directory
 
-SESSION_DIR = solar_path("sessions")
+SESSION_DIR = state_directory()
 SESSION_FILE = SESSION_DIR / "session.json"
 
 
-def save_session(window) -> None:
+def save_session(window) -> bool:
+    try:
+        return _save_snapshot(window)
+    except (OSError, ValueError, TypeError, RuntimeError):
+        return False
+
+
+def _save_snapshot(window):
     """Снимок состояния окна в файл сессии (вызывается при закрытии)."""
     data = {
         "geometry": _geometry(window),
@@ -27,26 +33,73 @@ def save_session(window) -> None:
         "active": _active_tab(window),
         "tree": window.tile_manager.serialize(),
     }
+    SESSION_DIR.mkdir(parents=True, exist_ok=True)
+    backup = SESSION_FILE.with_suffix(".bak")
+    version = snapshot_id(SESSION_FILE)
+    if version and _read_session(SESSION_FILE) is not None:
+        atomic_write(backup, SESSION_FILE.read_bytes(), snapshot_id(backup))
+    atomic_write(SESSION_FILE, json.dumps(data, ensure_ascii=False).encode(), version)
+    return True
+
+
+def _valid_tree(tree):
+    if not isinstance(tree, dict):
+        return False
+    if tree.get("type") == "split":
+        children = tree.get("children")
+        return (isinstance(children, list) and all(map(_valid_tree, children))
+                and _int_list(tree.get("sizes", [])))
+    tabs = tree.get("tabs")
+    if tree.get("type") != "pane" or not isinstance(tabs, list):
+        return False
+    for tab in tabs:
+        if not isinstance(tab, dict) or not isinstance(tab.get("bookmarks", []), list):
+            return False
+        for key in ("file_path", "content", "type", "cwd", "disk_version"):
+            if tab.get(key) is not None and not isinstance(tab[key], str):
+                return False
+        if any(not isinstance(tab.get(k, 0), int) for k in ("scroll", "font", "zoom")):
+            return False
+        cursor = tab.get("cursor", [0, 0])
+        if not _int_list(cursor) or len(cursor) != 2:
+            return False
+    return True
+
+
+def _int_list(values):
+    return isinstance(values, list) and all(isinstance(v, int) for v in values)
+
+
+def _read_session(path):
     try:
-        SESSION_DIR.mkdir(parents=True, exist_ok=True)
-        SESSION_FILE.write_text(
-            json.dumps(data, ensure_ascii=False), encoding="utf-8"
-        )
-    except OSError:
-        pass  # сбой записи не должен блокировать закрытие окна
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        if data.get("tree") is not None and not _valid_tree(data["tree"]):
+            return None
+        if not _int_list(data.get("root_sizes", [])):
+            return None
+        for key in ("active", "geometry"):
+            values = data.get(key) or {}
+            if not isinstance(values, dict) or not _int_list(list(values.values())):
+                return None
+        if data.get("active") and "pane" not in data["active"]:
+            return None
+        for key in ("theme", "folder"):
+            if data.get(key) is not None and not isinstance(data[key], str):
+                return None
+        return data
+    except (OSError, ValueError, TypeError, RecursionError):
+        return None
 
 
 def load_session() -> Optional[dict]:
-    """Сессия из файла или None, если её нет/она повреждена."""
-    try:
-        raw = SESSION_FILE.read_text(encoding="utf-8")
-    except OSError:
-        return None
-    try:
-        data = json.loads(raw)
-    except (ValueError, TypeError):
-        return None
-    return data if isinstance(data, dict) else None
+    backup = SESSION_FILE.with_suffix(".bak")
+    if SESSION_FILE.exists() or backup.exists():
+        return _read_session(SESSION_FILE) or _read_session(backup)
+    if SESSION_FILE.parent == state_directory():
+        return _read_session(solar_path("sessions", "session.json"))
+    return None
 
 
 def _geometry(window) -> dict:

@@ -17,7 +17,7 @@ from Solar.scintilla_constants import (
 
 
 def path_to_uri(path: str) -> str:
-    return Path(path).as_uri()
+    return canonical_uri(Path(path).absolute().as_uri())
 
 
 def canonical_uri(uri: str) -> str:
@@ -34,7 +34,7 @@ def canonical_uri(uri: str) -> str:
         if len(rest) >= 2 and rest[0].isalpha():
             if rest[1] == ":":
                 uri = "file:///" + rest[0].upper() + rest[1:]
-            elif rest[1] == "%" and rest[2:4] == "3A":
+            elif rest[1] == "%" and rest[2:4].upper() == "3A":
                 uri = "file:///" + rest[0].upper() + ":" + rest[4:]
     return uri
 
@@ -106,15 +106,15 @@ def normalize_locations(result) -> List[Tuple[str, dict]]:
     return out
 
 
-def normalize_workspace_edit(result) -> List[Tuple[str, List[Tuple[dict, dict, str]]]]:
-    """WorkspaceEdit -> [(uri, [(start, end, new_text)])].
+def normalize_workspace_edit(result):
+    """WorkspaceEdit -> [(uri, [(start, end, new_text)], version)].
 
     Обрабатывает обе формы LSP: changes {uri: [TextEdit]} и
     documentChanges: [TextDocumentEdit {textDocument: {uri}, edits}].
     Позиции остаются в LSP-координатах (UTF-16) — конвертация происходит
     при применении (в редактор или в текст файла на диске).
     """
-    out: List[Tuple[str, List[Tuple[dict, dict, str]]]] = []
+    out = []
     if not isinstance(result, dict):
         return out
 
@@ -131,7 +131,7 @@ def normalize_workspace_edit(result) -> List[Tuple[str, List[Tuple[dict, dict, s
     for uri, edits in (result.get("changes") or {}).items():
         items = _items(edits)
         if items:
-            out.append((uri, items))
+            out.append((uri, items, None))
     for doc in result.get("documentChanges") or []:
         if not isinstance(doc, dict):
             continue
@@ -140,7 +140,7 @@ def normalize_workspace_edit(result) -> List[Tuple[str, List[Tuple[dict, dict, s
             continue
         items = _items(doc.get("edits"))
         if items:
-            out.append((uri, items))
+            out.append((uri, items, doc["textDocument"].get("version")))
     return out
 
 
@@ -153,10 +153,12 @@ def lsp_range_to_offsets(text: str, start: dict, end: dict) -> Tuple[int, int]:
     lines = text.split("\n")
 
     def _cp(line_idx: int, char: int) -> int:
-        if line_idx >= len(lines):
-            return len(text)
-        prefix = lines[line_idx].encode("utf-16-le")[:max(char, 0) * 2]
-        return len(prefix.decode("utf-16-le", "replace"))
+        if not 0 <= line_idx < len(lines) or char < 0:
+            raise ValueError("Invalid LSP position")
+        raw = lines[line_idx].removesuffix("\r").encode("utf-16-le")
+        if char * 2 > len(raw):
+            raise ValueError("LSP position outside the line")
+        return len(raw[:char * 2].decode("utf-16-le"))
 
     start_off = (sum(len(l) + 1 for l in lines[:start.get("line", 0)])
                  + _cp(start.get("line", 0), start.get("character", 0)))

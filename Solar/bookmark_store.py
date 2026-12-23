@@ -12,9 +12,10 @@ import json
 import os
 from pathlib import Path
 
-from Solar.resources import solar_path
+from Solar.documents import atomic_write, snapshot_id
+from Solar.resources import solar_path, state_directory
 
-BOOKMARKS_FILE = solar_path("sessions") / "bookmarks.json"
+BOOKMARKS_FILE = state_directory() / "bookmarks.json"
 
 _cache = None
 
@@ -24,7 +25,10 @@ def _load_all() -> dict:
     if _cache is not None:
         return _cache
     try:
-        raw = BOOKMARKS_FILE.read_text(encoding="utf-8")
+        source = BOOKMARKS_FILE
+        if not source.exists() and source.parent == state_directory():
+            source = solar_path("sessions", "bookmarks.json")
+        raw = source.read_text(encoding="utf-8")
         data = json.loads(raw)
     except (OSError, ValueError, TypeError):
         data = {}
@@ -35,9 +39,8 @@ def _load_all() -> dict:
 def _save_all() -> None:
     try:
         BOOKMARKS_FILE.parent.mkdir(parents=True, exist_ok=True)
-        BOOKMARKS_FILE.write_text(
-            json.dumps(_cache, ensure_ascii=False), encoding="utf-8"
-        )
+        atomic_write(BOOKMARKS_FILE, json.dumps(_cache, ensure_ascii=False).encode(),
+                     snapshot_id(BOOKMARKS_FILE))
     except OSError:
         pass  # сбой записи не должен блокировать закрытие вкладки
 

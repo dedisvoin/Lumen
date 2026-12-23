@@ -57,6 +57,7 @@ from Solar.bookmark_finder import BookmarkFindPopup, collect_bookmarks
 from Solar.detached_window import all_detached_windows
 from Solar.menu_builder import MenuBuilder
 from Solar import themed_dialogs
+from Solar.documents import confirm_close
 from Solar.session import save_session, load_session
 from Solar.settings_dialog import open_settings
 from Solar.settings_store import app_settings
@@ -641,7 +642,7 @@ class MainWindow(FramelessWindow):
         self._check_lisp_action = self._make_shortcut(
             "view.check_lisp", self._check_lisp)
 
-        self.apply_theme_to_all(self.current_theme)
+        self.apply_theme_to_all(self.current_theme, remember=False)
         self._restore_session()
 
         # Настройки из editor/settings.json применяются после первого показа:
@@ -683,12 +684,12 @@ class MainWindow(FramelessWindow):
 
     def _autosave_all(self):
         """Сохраняет на диск все изменённые файлы с путём (Untitled пропуск)."""
-        for editor in iter_editors(self):
-            try:
+        if QApplication.activeModalWidget() or getattr(self, "_closing", False):
+            return
+        for window in [self, *all_detached_windows()]:
+            for editor in iter_editors(window):
                 if editor.file_path and editor.isModified():
-                    editor.save_file()
-            except Exception:
-                continue
+                    editor.save_file(automatic=True)
 
     def _on_application_state_changed(self, state):
         """Фокус ушёл от окна — сохраняем, если включено в настройках."""
@@ -715,7 +716,7 @@ class MainWindow(FramelessWindow):
             self.file_tree.set_root_path(folder)
             self.lsp_manager.set_workspace_root(folder)
         self.tile_manager.restore(data.get("tree"))
-        self.apply_theme_to_all(self.current_theme)
+        self.apply_theme_to_all(self.current_theme, remember=False)
 
         geo = data.get("geometry") or {}
         if geo.get("maximized"):
@@ -1422,8 +1423,9 @@ class MainWindow(FramelessWindow):
     def _on_file_renamed(self, old_path: str, new_path: str):
         """Файл/папка переименованы — перенацеливаем вкладки на новый путь."""
         is_dir = os.path.isdir(new_path)
-        for pane in self.tile_manager._panes:
-            pane.retarget_tabs_with_path(old_path, new_path, is_dir)
+        for window in [self, *all_detached_windows()]:
+            for pane in window.tile_manager.panes():
+                pane.retarget_tabs_with_path(old_path, new_path, is_dir)
 
     def _toggle_file_tree(self, visible: bool):
         self.file_tree.setVisible(visible)
@@ -1461,20 +1463,6 @@ class MainWindow(FramelessWindow):
         )
         if path:
             if editor.save_file(path):
-                # Лексер пересоздаём только если язык файла реально изменился
-                # (пересоздание сбрасывает внутреннее состояние лексера:
-                # фолдинг, собранные struct/define). Позицию курсора и
-                # прокрутку сохраняем на случай смены лексера.
-                new_lang = editor.lexer_manager.get_language_id(path)
-                if new_lang != editor.language_id:
-                    cur_line, cur_idx = editor.getCursorPosition()
-                    sb_value = editor.verticalScrollBar().value()
-                    try:
-                        editor.set_language(new_lang)
-                    except Exception:
-                        pass
-                    editor.setCursorPosition(cur_line, cur_idx)
-                    editor.verticalScrollBar().setValue(sb_value)
                 editor.apply_theme(self.current_theme)
                 self._update_tab_title(editor)
 
@@ -1549,26 +1537,8 @@ class MainWindow(FramelessWindow):
         pane = self.tile_manager.get_active_pane()
         if not pane or len(self.tile_manager._panes) <= 1:
             return
-        dirty = [ed for ed in pane.get_all_editors()
-                 if ed.isModified() or not ed.file_path]
-        if dirty:
-            names = "\n".join(
-                f"• {ed.file_path or 'Untitled'}" for ed in dirty)
-            reply = themed_dialogs.question(
-                self, "Close Pane",
-                f"Unsaved changes in:\n{names}\n\nSave them?",
-                themed_dialogs.StandardButton.Yes
-                | themed_dialogs.StandardButton.No
-                | themed_dialogs.StandardButton.Cancel,
-                themed_dialogs.StandardButton.Cancel,
-                self.theme_manager, self.current_theme,
-            )
-            if reply == themed_dialogs.StandardButton.Cancel:
-                return
-            if reply == themed_dialogs.StandardButton.Yes:
-                for ed in dirty:
-                    if not ed.save_file():
-                        return  # не смогли сохранить — панель не трогаем
+        if not confirm_close(self, pane.get_all_editors()):
+            return
         self.tile_manager.close_pane(pane)
 
     # ---- терминал (вкладки-консоли в панелях редакторов) ----
@@ -1589,7 +1559,30 @@ class MainWindow(FramelessWindow):
                     widget.shutdown()
 
     def closeEvent(self, event):
-        save_session(self)
+        if getattr(self, "_closing", False):
+            event.ignore()
+            return
+        self._closing = True
+        children = all_detached_windows()
+        for child in children:
+            if not confirm_close(child, iter_editors(child)):
+                self._closing = False
+                event.ignore()
+                return
+        if not save_session(self):
+            buttons = themed_dialogs.StandardButton
+            reply = themed_dialogs.question(
+                self, "Session not saved",
+                "Cannot save the session. Close without restoring it next time? "
+                "You will be asked about each unsaved document.",
+                buttons.Yes | buttons.Cancel, buttons.Cancel,
+                self.theme_manager, self.current_theme)
+            if reply != buttons.Yes or not confirm_close(self, iter_editors(self)):
+                self._closing = False
+                event.ignore()
+                return
+        self._autosave_timer.stop()
+        self._tasks._cancel_task()
         # Попап поиска файлов: закрываем до выхода, чтобы фоновое
         # сканирование остановилось и не уронило процесс при разрушении
         popup = getattr(self, "_file_finder_popup", None)
@@ -1601,8 +1594,9 @@ class MainWindow(FramelessWindow):
         self._shutdown_terminals()
         # Окна-деточки (перетащенные табы) закрываем до выхода: у каждого
         # свой TileManager и свои терминалы
-        for win in all_detached_windows():
+        for win in children:
             try:
+                win._close_confirmed = True
                 win.close()
             except RuntimeError:
                 pass
@@ -1657,17 +1651,16 @@ class MainWindow(FramelessWindow):
 
     # ---- theme application ----
 
-    def apply_theme_to_all(self, theme_name: str):
+    def apply_theme_to_all(self, theme_name: str, *, remember=True):
         self.current_theme = theme_name
         # Тему, выбранную в меню или панели настроек, сразу запоминаем в
         # settings.json: иначе при старте apply_settings перезапишет её
         # сохранённым themes.current (в сессии она лежит только на время
         # закрытия и теряется, если themes.current остался от прошлого раза).
-        try:
-            app_settings().set("themes.current", theme_name)
-            app_settings().save()
-        except Exception:
-            pass
+        store = app_settings()
+        if remember and store.get_str("themes.current", "") != theme_name:
+            store.set("themes.current", theme_name)
+            store.save()
         self.tile_manager.apply_theme_to_all(theme_name)
         self.spotlight.set_theme(theme_name)
         self._menu_builder.update_theme_checks(theme_name)

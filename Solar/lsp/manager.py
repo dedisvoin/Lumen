@@ -304,18 +304,18 @@ class LspManager(QObject):
         if not uri:
             return
         entry = self._docs.get(uri)
-        if entry is not None:
+        if entry is not None and entry[0] is editor:
             entry[1].did_change(uri, editor.text())
 
-    def notify_save(self, editor):
+    def notify_save(self, editor, saved_text=None):
         """Уведомление о сохранении (textDocument/didSave): запускает
         серверные проверки по сохранению (cargo check у rust-analyzer)."""
         uri = self._by_editor.get(id(editor))
         if not uri:
             return
         entry = self._docs.get(uri)
-        if entry is not None:
-            entry[1].did_save(uri, editor.text())
+        if entry is not None and entry[0] is editor:
+            entry[1].did_save(uri, editor.text() if saved_text is None else saved_text)
 
     def _on_diagnostics(self, uri: str, diagnostics: list):
         # uri приходит в формате сервера (pyright: file:///c%3A/...) —
@@ -340,7 +340,7 @@ class LspManager(QObject):
         if not uri:
             return None
         entry = self._docs.get(uri)
-        if entry is None:
+        if entry is None or entry[0] is not editor:
             return None
         return uri, entry[1]
 
@@ -578,7 +578,7 @@ class LspManager(QObject):
 
     def request_rename(self, editor, position: dict, new_name: str, callback):
         """textDocument/rename: сервер вернёт WorkspaceEdit со всеми
-        вхождениями символа; callback получает [(uri, [(start, end, text)])]."""
+        вхождениями символа; callback получает [(uri, [(start, end, text)], version)]."""
         entry = self._entry(editor)
         if entry is None:
             callback(None)

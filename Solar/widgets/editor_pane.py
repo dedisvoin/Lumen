@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QTabWidget, QTabBar, QSplitter,
 )
 
+from Solar.documents import confirm_close, path_key
 from Solar.widgets.code_editor import CodeEditor
 from Solar.widgets.breadcrumbs import BreadcrumbsBar
 from Solar.widgets.diagnostics_widget import DiagnosticsWidget
@@ -32,7 +33,6 @@ from Solar.theme_utils import ThemeColors
 from Solar.theme_manager import ThemeManager
 from Solar.lexer_manager import LexerManager
 from Solar.constants import DEFAULT_THEME
-from Solar import themed_dialogs
 from Solar.settings_apply import apply_editor_defaults
 
 if TYPE_CHECKING:
@@ -428,7 +428,8 @@ class EditorPane(QWidget):
         editor = CodeEditor(self.lexer_manager, self.theme_manager)
         editor.file_path = file_path
         if file_path:
-            editor.load_file(file_path)
+            if not editor.load_file(file_path):
+                file_path = None
         else:
             editor.set_language(language_id)
             if content:
@@ -438,6 +439,8 @@ class EditorPane(QWidget):
         apply_editor_defaults(editor)
         editor.setModified(False)
         title = os.path.basename(file_path) if file_path else "Untitled"
+        if editor._load_failed:
+            title = "Open error"
         tab_data = {
             "file_path": file_path,
             "language_id": editor.language_id,
@@ -518,23 +521,8 @@ class EditorPane(QWidget):
         suppress_prompt = getattr(tab_bar, "_suppress_prompt", False)
         if (isinstance(widget, CodeEditor) and widget.isModified()
                 and not suppress_prompt):
-            reply = themed_dialogs.question(
-                self, "Save Changes",
-                f"Save changes to '{widget.file_path or 'Untitled'}'?",
-                themed_dialogs.StandardButton.Yes
-                | themed_dialogs.StandardButton.No
-                | themed_dialogs.StandardButton.Cancel,
-                themed_dialogs.StandardButton.Cancel,
-                self.theme_manager, self.current_theme,
-            )
-            if reply == themed_dialogs.StandardButton.Cancel:
+            if not confirm_close(self, [widget]):
                 return
-            if reply == themed_dialogs.StandardButton.Yes:
-                if not widget.save_file():
-                    themed_dialogs.warning(
-                        self, "Save Error", "Could not save file.",
-                        self.theme_manager, self.current_theme)
-                    return
         # Сохраняем закладки файла, чтобы они пережили закрытие вкладки
         # (при drag&drop-переносе таб не закрывается по-настоящему —
         # контент копируется в новый таб, поэтому пропускаем)
@@ -586,23 +574,15 @@ class EditorPane(QWidget):
             if not isinstance(widget, CodeEditor) or not widget.file_path:
                 continue
             path = widget.file_path
-            if path == old_path:
+            if path_key(path) == path_key(old_path):
                 target = new_path
-            elif is_dir and path.startswith(old_path + os.sep):
-                # Файл внутри переименованной папки
-                target = os.path.join(
-                    new_path, path[len(old_path) + 1:]
-                )
+            elif is_dir and path_key(path).startswith(path_key(old_path) + os.sep):
+                target = os.path.join(new_path, os.path.relpath(path, old_path))
             else:
                 continue
-            widget.file_path = target
+            widget.retarget(target)
             from Solar.bookmark_store import retarget_bookmarks
             retarget_bookmarks(path, target)
-            widget._watch_file(target)
-            # Язык мог поменяться из-за нового расширения файла
-            lang_id = self.lexer_manager.get_language_id(target)
-            if lang_id != widget.language_id:
-                widget.set_language(lang_id)
             title = os.path.basename(target)
             self.tabs.setTabText(idx, title)
             sync_tab_data(widget)
@@ -997,13 +977,21 @@ class EditorPane(QWidget):
         # tab_bar), а не перечитываем файл: иначе теряются несохранённые
         # изменения при перемещении таба.
         editor.setText(data.get("content", ""))
-        editor.file_path = data.get("file_path")
+        path = data.get("file_path")
+        if path and self.tile_manager.find_editor_by_path(path) is None:
+            editor.file_path = path
+            editor.disk_version = data.get("disk_version")
+            editor._watch_file(path)
+            editor._update_read_only_state(path)
         lang = data.get("language_id")
         if editor.file_path and not lang:
             lang = editor.lexer_manager.get_language_id(editor.file_path)
         editor.language_id = lang
         editor.set_language(lang)
         editor.setModified(False)
+        if data.get("modified") or (not editor.file_path and editor.text()):
+            from Solar.tile_manager import _mark_modified
+            _mark_modified(editor)
         title = (os.path.basename(editor.file_path)
                  if editor.file_path else "Untitled")
         self._add_editor_tab(editor, data, title)

@@ -55,7 +55,7 @@ from Solar.settings_widgets import (
 )
 from Solar.settings_apply import apply_settings, apply_lsp_overrides, restart_lsp
 from Solar.theme_utils import ThemeColors, qss_color
-from Solar.theme_preview import ThemePreview
+from Solar.theme_preview import ThemePreview, ThemePreviewPopup
 from Solar.scrollbar_qss import scrollbar_qss
 from Solar.themed_dialogs import style_titlebar
 from Solar import themed_dialogs
@@ -320,6 +320,7 @@ class SettingsDialog(FramelessDialog):
             options = self._theme_manager.get_theme_names()
             current = store.get_str(key) or self._current_theme
             control.set_options(options, current)
+            self._theme_popup = ThemePreviewPopup(self._theme_manager, control.combo)
         elif ctype == "combo" and key == "lsp.python_path":
             from Solar.python_env import (
                 list_installed_pythons, python_version, selected_python,

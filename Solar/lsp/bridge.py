@@ -12,18 +12,21 @@ import logging
 import os
 import re
 import threading
+import time
+from PyQt6 import sip
+from Solar.documents import atomic_write, open_editors, path_key, read_snapshot
 
 _log = logging.getLogger("lsp_bridge")
 
 from PyQt6.QtCore import QObject, QTimer, Qt, QEvent, QPointF, pyqtSignal
 from PyQt6.QtGui import QCursor, QColor, QFontMetrics
-from PyQt6.QtWidgets import QToolTip
+from PyQt6.QtWidgets import QToolTip, QMessageBox
 from PyQt6.Qsci import QsciScintilla
 
 from Solar.lsp.manager import get_lsp_manager
 from Solar.lsp.protocol import (
     path_to_uri, uri_to_path, pos_to_lsp, lsp_to_pos,
-    canonical_uri, apply_text_edits,
+    canonical_uri, apply_text_edits, lsp_range_to_offsets,
 )
 from Solar.text_utils import NUMBER_PATTERN, rgb_int
 from Solar.semantic_lexer import _SEM_TOKEN_MAP
@@ -234,6 +237,7 @@ class LspEditorBridge(QObject):
     def detach(self):
         """Отключает редактор от LSP (смена языка, закрытие вкладки)."""
         self._attach_retry_timer.stop()
+        self._change_timer.stop()
         self.hide_popup()
         self._clear_ctrl_underline()
         self._clear_hover_literal()
@@ -282,12 +286,18 @@ class LspEditorBridge(QObject):
             # иначе сервер вернёт позиции по устаревшему документу
             self.document_synced.emit()
 
-    def notify_save(self):
+    def flush_changes(self):
+        if self._change_timer.isActive():
+            self._change_timer.stop()
+            self._notify_change()
+
+    def notify_save(self, saved_text=None):
         """Файл сохранён: шлём didSave, чтобы сервер запустил проверки
         по сохранению (rust-analyzer checkOnSave — cargo check, приносящий
         варнинги unused/dead_code)."""
         if self.attached and self._session is not None:
-            get_lsp_manager().notify_save(self.editor)
+            self.flush_changes()
+            get_lsp_manager().notify_save(self.editor, saved_text)
 
     # --- Common Lisp: загрузка файла в бэкенд cl-lsp ---
 
@@ -995,104 +1005,128 @@ class LspEditorBridge(QObject):
                                   text=word)
         if not ok or not new_name or new_name == word:
             return
-        get_lsp_manager().request_rename(
-            ed, pos_to_lsp(ed, pos), new_name, self._on_rename)
+        # Synchronize pending changes before capturing the rename snapshot.
+        revisions = {}
+        for target in open_editors():
+            if not target.file_path:
+                continue
+            target._lsp_bridge.flush_changes()
+            revisions[path_key(target.file_path)] = (target, target._revision)
+        session = self._session
+        started = time.time_ns()
 
-    def _on_rename(self, edits):
-        """Ответ сервера: применяем WorkspaceEdit ко всем файлам."""
-        if not edits:
-            return
-        self._apply_workspace_edit(edits)
+        def apply(edits):
+            if not edits or session is not self._session or sip.isdeleted(ed):
+                return
+            try:
+                self._apply_workspace_edit(edits, revisions, started, word)
+            except (OSError, ValueError, RuntimeError) as err:
+                QMessageBox.warning(ed, "Rename failed", str(err))
 
-    def _apply_workspace_edit(self, edits):
-        """Применяет [(uri, [(start, end, new_text)])] к открытым редакторам
-        и файлам на диске; итог печатается в консоль."""
-        window = find_ancestor(self.editor, lambda w: hasattr(w, "tile_manager"))
-        if window is None:
-            return
-        open_editors = {}
-        for pane in window.tile_manager.panes():
-            for e in pane.get_all_editors():
-                if e.file_path:
-                    open_editors[os.path.normcase(os.path.abspath(e.file_path))] = e
-        tab_changed = disk_changed = skipped = 0
-        for uri, items in edits:
+        get_lsp_manager().request_rename(ed, pos_to_lsp(ed, pos), new_name, apply)
+
+    def _apply_workspace_edit(self, edits, revisions, started, word):
+        """Check the entire response before touching any buffer or file."""
+        editors = {path_key(e.file_path): e for e in open_editors() if e.file_path}
+        disk, tabs, seen = [], [], set()
+        for uri, items, version in edits:
             path = uri_to_path(canonical_uri(uri))
-            if not path:
-                continue
-            target = open_editors.get(
-                os.path.normcase(os.path.abspath(path)))
+            if not uri.startswith("file:") or not os.path.isabs(path):
+                raise ValueError(f"Unsupported rename target: {uri}")
+            key = path_key(path)
+            if key in seen:
+                raise ValueError(f"Duplicate rename target: {path}")
+            seen.add(key)
+            target = editors.get(key)
+            stale = f"Document changed. Retry rename: {path}"
             if target is not None:
+                if (revisions.get(key) != (target, target._revision)
+                        or target.isReadOnly()
+                        or target._lsp_bridge._session is not self._session):
+                    raise ValueError(stale)
+                if version is not None and version != self._session.document_version(
+                        path_to_uri(target.file_path)):
+                    raise ValueError(stale)
+                old = target.text()
+            else:
+                if key in revisions or version is not None or os.stat(path).st_mtime_ns > started:
+                    raise ValueError(stale)
+                data, stamp = read_snapshot(path)
+                old = data.decode("utf-8")
+            # Refuse stale unversioned edits, including ranges shifted within a line.
+            ranges = []
+            for start, end, replacement in items:
+                a, b = lsp_range_to_offsets(old, start, end)
+                if a < 0 or a >= b or b > len(old) or old[a:b] != word:
+                    raise ValueError(stale)
+                ranges.append((a, b))
+            ranges.sort()
+            if any(left[1] > right[0] for left, right in zip(ranges, ranges[1:])):
+                raise ValueError(f"Overlapping edits: {path}")
+            updated = apply_text_edits(old, items)
+            if updated == old:
+                continue
+            if target is None:
+                disk.append((path, data, stamp, updated.encode("utf-8")))
+            else:
+                tabs.append((target, items, updated))
+
+        written, changed = [], []
+        try:
+            for path, data, stamp, updated in disk:
+                atomic_write(path, updated, stamp)
+                written.append((path, data, updated))
+            for target, items, updated in tabs:
                 if self._apply_edits_to_editor(target, items):
-                    tab_changed += 1
-                continue
-            try:
-                with open(path, "r", encoding="utf-8", newline="") as f:
-                    text = f.read()
-            except (OSError, UnicodeDecodeError):
-                skipped += 1
-                continue
-            new_text = apply_text_edits(text, items)
-            if new_text == text:
-                continue
-            try:
-                with open(path, "w", encoding="utf-8", newline="") as f:
-                    f.write(new_text)
-            except OSError:
-                skipped += 1
-                continue
-            disk_changed += 1
-        print(f"[rename] files changed: {tab_changed} (tab)"
-              f" + {disk_changed} (disk), skipped: {skipped}")
+                    changed.append(target)
+                if target.text() != updated:
+                    raise ValueError(f"Could not update {target.file_path}")
+        except (OSError, ValueError, RuntimeError) as err:
+            for target in reversed(changed):
+                target.undo()
+            failures = []
+            for path, data, updated in reversed(written):
+                try:
+                    current, stamp = read_snapshot(path)
+                    if current != updated:
+                        raise ValueError("File edited during rollback")
+                    atomic_write(path, data, stamp)
+                except (OSError, ValueError):
+                    failures.append(path)
+            if failures:
+                raise OSError("Unable to roll back:\n" + "\n".join(failures)) from err
+            raise
 
     def _apply_edits_to_editor(self, target, items) -> bool:
-        """Правки в открытом редакторе: один undo-шаг, правки от конца."""
-        try:
-            target.objectName()
-        except RuntimeError:
+        if not items or target.isReadOnly():
             return False
-        applied = False
+        ordered = sorted(items, key=lambda item: (
+            item[0]["line"], item[0]["character"]), reverse=True)
         target.beginUndoAction()
         try:
-            ordered = sorted(items,
-                             key=lambda i: (i[0].get("line", 0),
-                                            i[0].get("character", 0)),
-                             reverse=True)
             for start, end, new_text in ordered:
-                s = lsp_to_pos(target, start)
-                e = lsp_to_pos(target, end)
-                if s < 0 or e < s:
-                    continue
-                line_s = target.SendScintilla(SCI_LINEFROMPOSITION, s)
-                col_s = s - target.SendScintilla(SCI_POSITIONFROMLINE, line_s)
-                line_e = target.SendScintilla(SCI_LINEFROMPOSITION, e)
-                col_e = e - target.SendScintilla(SCI_POSITIONFROMLINE, line_e)
-                target.setSelection(line_s, col_s, line_e, col_e)
+                # lsp_to_pos already supplies byte offsets, exactly what SCI_SETSEL needs.
+                target.SendScintilla(QsciScintilla.SCI_SETSEL, lsp_to_pos(target, start),
+                                     lsp_to_pos(target, end))
                 target.replaceSelectedText(new_text)
-                applied = True
         finally:
             target.endUndoAction()
-        return applied
+        return True
 
     def _word_at(self, pos: int) -> str:
         """Слово (буквы/цифры/_) вокруг байтовой позиции, иначе пустая строка."""
         ed = self.editor
-        length = ed.SendScintilla(SCI_GETLENGTH)
-        if pos < 0 or pos > length:
+        if not 0 <= pos <= ed.SendScintilla(SCI_GETLENGTH):
             return ""
-        start = pos
-        while start > 0:
-            ch = chr(ed.SendScintilla(SCI_GETCHARAT, start - 1))
-            if not (ch.isalnum() or ch == "_"):
-                break
+        point = pos_to_lsp(ed, pos)
+        text = ed.text(point["line"])
+        prefix = text.encode("utf-16-le")[:point["character"] * 2].decode("utf-16-le")
+        start = end = len(prefix)
+        while start and (text[start - 1].isalnum() or text[start - 1] == "_"):
             start -= 1
-        end = pos
-        while end < length:
-            ch = chr(ed.SendScintilla(SCI_GETCHARAT, end))
-            if not (ch.isalnum() or ch == "_"):
-                break
+        while end < len(text) and (text[end].isalnum() or text[end] == "_"):
             end += 1
-        return ed.text(start, end)
+        return text[start:end]
 
     # --- Ctrl-подчёркивание токена ---
 

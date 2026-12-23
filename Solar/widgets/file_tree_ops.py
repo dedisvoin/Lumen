@@ -9,7 +9,6 @@ FileTreeOps — операции файловой системы для дере
 
 import ctypes
 import os
-import shutil
 from typing import Callable, List, Optional
 
 from PyQt6.QtCore import Qt
@@ -24,7 +23,7 @@ SKIP_DIRS = {"__pycache__", ".git", ".idea", ".vs", ".vscode", "node_modules"}
 
 def _touch(path: str):
     """Создаёт пустой файл (аналог touch)."""
-    with open(path, "w", encoding="utf-8"):
+    with open(path, "x", encoding="utf-8"):
         pass
 
 
@@ -32,7 +31,7 @@ def _move_to_recycle_bin(path: str):
     """Перемещает файл/папку в системную корзину.
 
     На Windows используется Shell API (SHFileOperation, FOF_ALLOWUNDO).
-    На других ОС — попытка через send2trash, иначе безвозвратное удаление.
+    На других ОС — попытка через send2trash, при ошибке отмена.
     """
     if os.name == "nt":
         # SHFileOperationW expects double-null-terminated strings
@@ -75,12 +74,8 @@ def _move_to_recycle_bin(path: str):
     try:
         from send2trash import send2trash
         send2trash(path)
-    except Exception:
-        # Fallback: permanent delete
-        if os.path.isdir(path):
-            shutil.rmtree(path)
-        else:
-            os.remove(path)
+    except Exception as exc:
+        raise OSError(f"Cannot move to the Recycle Bin: {exc}") from exc
 
 
 class FileTreeOps:
