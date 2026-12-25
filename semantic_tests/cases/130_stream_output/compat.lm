@@ -1,0 +1,17 @@
+// @name: integer shift, type relation, user-defined shift and __get__ still work
+// @run: both
+// @no_error
+// @out: 16 true 8 42
+#include "std/Stream/Output.lm"
+
+struct Counter {
+    let n: i64;
+    fn __lshift__(self, x: i64) -> i64 : ret self.n + x;
+}
+struct Number {
+    let n: i64;
+    fn __get__(self) -> i64 : ret self.n;
+}
+let a = Counter{n: 5};
+let b = Number{n: 42};
+std::cout << (1 << 4) << ' ' << (i64 << i64) << ' ' << (a << 3) << ' ' << b;

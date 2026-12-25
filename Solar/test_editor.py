@@ -399,6 +399,12 @@ class EditorTests(unittest.TestCase):
         self.assertEqual(popup._name, action.text())
         self.assertTrue(popup.editor.isReadOnly())
         self.assertIn("fn hours", popup.editor.text())
+        self.assertGreaterEqual(popup.editor.lines(), 14)
+        available = menu.screen().availableGeometry().right() - menu.frameGeometry().right() - popup._GAP
+        self.assertGreaterEqual(popup.width(), min(480, available))
+        self.assertEqual(popup.editor.firstVisibleLine(), 0)
+        self.assertGreaterEqual(popup.editor.height(), popup.editor.lines() *
+                                popup.editor.SendScintilla(popup.editor.SCI_TEXTHEIGHT, 0))
         self.assertEqual(popup.editor.lexer().language(), "LumenLang")
         self.assertTrue(menu.screen().availableGeometry().contains(popup.geometry()))
         self.assertGreater(popup.x(), menu.frameGeometry().right())
@@ -444,6 +450,8 @@ class EditorTests(unittest.TestCase):
         QTest.keyClick(view, Qt.Key.Key_Down)
         self.assertTrue(popup.isVisible())
         self.assertEqual(popup._name, view.currentIndex().data())
+        self.assertGreaterEqual(popup.editor.lines(), 14)
+        self.assertTrue(view.screen().availableGeometry().contains(popup.geometry()))
         self.assertEqual(combo.currentText(), original)
         QTest.keyClick(view, Qt.Key.Key_Escape)
         self.assertFalse(popup.isVisible())

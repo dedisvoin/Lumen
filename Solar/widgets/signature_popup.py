@@ -12,7 +12,7 @@ from typing import List, Optional
 
 from PyQt6.QtCore import QPoint, QRectF, Qt
 from PyQt6.QtGui import (
-    QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen,
+    QColor, QPainter, QPainterPath, QPen,
 )
 from PyQt6.QtWidgets import (
     QApplication, QFrame, QLabel, QScrollArea, QVBoxLayout, QWidget,
@@ -28,10 +28,6 @@ try:
 except Exception:
     sip = None
 
-_MD_CODE_RE = re.compile(r"`([^`\n]+)`")
-_MD_BOLD_RE = re.compile(r"\*\*([^*]+)\*\*")
-_MD_ITALIC_RE = re.compile(r"(?<!\*)\*([^*\n]+)\*(?!\*)")
-_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 _MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 _MD_RULE_RE = re.compile(r"^[-*_]{3,}\s*$")
 _MD_BULLET_RE = re.compile(r"^(\s*)[-*+]\s+(.*)$")
@@ -69,21 +65,22 @@ class _PythonDocLexer(QsciLexerPython):
         return super().keywords(set_)
 
 
-from Solar.constants import CODE_FONT_SIZE, UI_FONT_SIZE
-from Solar.font_settings import code_font_family
 from Solar.scintilla_constants import (
     SCI_GETCURRENTPOS, SCI_POINTXFROMPOSITION, SCI_POINTYFROMPOSITION,
     SCI_TEXTHEIGHT,
 )
 from Solar.scrollbar_qss import scrollbar_qss
 from Solar.theme_utils import ThemeColors
+from Solar.widgets.doc_code import (
+    DocLabel, code_width, doc_code_font, doc_ui_font, forward_doc_wheel,
+    inline_markdown, size_code,
+)
 from Solar.widgets.error_lens import ErrorLensOverlay
 
 _MAX_WIDTH = 720          # максимальная ширина, px
 _MAX_DOC_HEIGHT = 260     # максимальная высота блока документации, px
 _PAD_X, _PAD_Y = 12, 8    # внутренние отступы
 _OFFSET_Y = 6             # отступ попапа от строки каретки, px
-_SIG_FONT_MAX = 12        # макс. размер шрифта сигнатуры, pt
 
 
 class SignaturePopup(QFrame):
@@ -124,6 +121,8 @@ class SignaturePopup(QFrame):
         self._doc_scroll = QScrollArea()
         self._doc_scroll.setWidgetResizable(True)
         self._doc_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        # Отступ от разделителя и нижней рамки не прокручивается вместе с кодом.
+        self._doc_scroll.setViewportMargins(0, 6, 0, _PAD_Y)
         self._doc_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._doc_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self._doc_scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -132,7 +131,7 @@ class SignaturePopup(QFrame):
         self._doc_wrap = QWidget()
         self._doc_wrap.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._doc_layout = QVBoxLayout(self._doc_wrap)
-        self._doc_layout.setContentsMargins(_PAD_X, 6, _PAD_X, _PAD_Y)
+        self._doc_layout.setContentsMargins(_PAD_X, 0, _PAD_X, 0)
         self._doc_layout.setSpacing(4)
         self._doc_layout.addStretch(1)
         self._doc_scroll.setWidget(self._doc_wrap)
@@ -172,22 +171,16 @@ class SignaturePopup(QFrame):
         )
         self._param_hl = self._param_highlight_bg(self._tc)
 
-        sig_font = self._signature_font()
-        doc_font = QFont(self.font())
-        doc_font.setPointSize(UI_FONT_SIZE)
-
-        self._label.setFont(sig_font)
+        doc_font = doc_ui_font()
         self.setFont(doc_font)
         self._doc_wrap.setFont(doc_font)
-        for i in range(self._doc_layout.count()):
-            w = self._doc_layout.itemAt(i).widget()
-            if isinstance(w, QLabel):
-                w.setFont(doc_font)
         self._label.setStyleSheet(
             f"background: transparent; color: {self._tc.fg};"
         )
         self._doc_scroll.setStyleSheet("background: transparent; border: none;")
         self._doc_scroll.viewport().setStyleSheet("background: transparent;")
+        self._doc_scroll.verticalScrollBar().setStyleSheet(
+            scrollbar_qss("transparent", self._tc.fg_color))
         self._doc_wrap.setStyleSheet("background: transparent;")
         sep_color = QColor(self._tc.border)
         sep_color.setAlpha(140 if self._tc.dark else 110)
@@ -197,43 +190,16 @@ class SignaturePopup(QFrame):
             f"margin-left: {_PAD_X}px; margin-right: {_PAD_X}px;"
         )
         self._paint()
+        if self.isVisible():
+            self.show_at_caret(self.editor)
 
     def _doc_code_bg(self) -> str:
         tc = self._tc
         return tc.shade(105).name() if tc else "#313244"
 
     def _inline_md(self, escaped: str) -> str:
-        """Минимальный markdown->HTML для doc-блоков (code/bold/italic/link)."""
-        code_bg = self._doc_code_bg()
-        fg = self._tc.fg if self._tc else "#cdd6f4"
-        link = self._tc.accent_color.name() if self._tc and self._tc.accent else fg
-        muted = self._tc.muted if self._tc else "#6c7086"
-        placeholders: List[str] = []
-
-        def _stash(fragment: str) -> str:
-            placeholders.append(fragment)
-            return f"\x00{len(placeholders) - 1}\x00"
-
-        def _code(m):
-            return _stash(
-                f"<span style='font-family:{code_font_family()};"
-                f"background-color:{code_bg};color:{fg};'>"
-                f"&nbsp;{html.escape(m.group(1))}&nbsp;</span>"
-            )
-
-        def _link(m):
-            return _stash(
-                f"<span style='color:{link};text-decoration:underline;'>"
-                f"{html.escape(m.group(1))}</span>"
-            )
-
-        text = _MD_CODE_RE.sub(_code, escaped)
-        text = _MD_LINK_RE.sub(_link, text)
-        text = _MD_BOLD_RE.sub(r"<b>\1</b>", text)
-        text = _MD_ITALIC_RE.sub(r"<i>\1</i>", text)
-        text = re.sub(r"\x00(\d+)\x00", lambda m: placeholders[int(m.group(1))], text)
-        # fallback muted color is applied at container level
-        return text
+        link = self._tc.accent_color.name() if self._tc else "#cdd6f4"
+        return inline_markdown(escaped, self._tc, link)
 
     def _clear_doc(self):
         while self._doc_layout.count() > 1:  # keep trailing stretch
@@ -246,7 +212,8 @@ class SignaturePopup(QFrame):
         self._doc_code_views.clear()
 
     def _make_doc_label(self, html_text: str) -> QLabel:
-        lbl = QLabel()
+        lbl = DocLabel()
+        lbl.setFont(doc_ui_font())
         lbl.setWordWrap(True)
         lbl.setTextFormat(Qt.TextFormat.RichText)
         lbl.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
@@ -332,7 +299,8 @@ class SignaturePopup(QFrame):
             self.editor.theme_manager.apply_theme(view, theme_name, lexer)
         except Exception:
             pass
-        font = self._signature_font()
+        font = doc_code_font()
+        lexer.setDefaultFont(font)
         for sid in range(128):
             try:
                 if lexer.description(sid):
@@ -365,17 +333,8 @@ class SignaturePopup(QFrame):
             view.zoomTo(0)
         except Exception:
             pass
-        try:
-            view.SendScintilla(getattr(view, "SCI_SETSCROLLWIDTHTRACKING", 2516), 1)
-            sw = self._code_natural_width(view)
-            view.SendScintilla(getattr(view, "SCI_SETSCROLLWIDTH", 2274), int(sw))
-        except Exception:
-            pass
-        view.installEventFilter(self)
+        view.viewport().installEventFilter(self)
         self._doc_code_views.append(view)
-        self._update_code_view_size(view)
-        from PyQt6.QtCore import QTimer
-        QTimer.singleShot(0, lambda v=view: (self._update_code_view_size(v) if v in self._doc_code_views else None))
         return view
 
 
@@ -429,84 +388,9 @@ class SignaturePopup(QFrame):
                 view.SendScintilla(view.SCI_COLOURISE, 0, -1)
             except Exception:
                 pass
-    def _code_natural_width(self, view: QsciScintilla) -> int:
-        text = view.text().splitlines() or [""]
-        font = view.font()
-        try:
-            lexer = view.lexer()
-            if lexer is not None:
-                font = lexer.font(0) or font
-        except Exception:
-            pass
-        fm = QFontMetrics(font)
-        max_px = max((fm.horizontalAdvance(ln.expandtabs(4)) for ln in text), default=0)
-        try:
-            for ln in text:
-                b = ln.expandtabs(4).encode("utf-8", errors="replace")
-                if b:
-                    w = int(view.SendScintilla(view.SCI_TEXTWIDTH, 0, b))
-                    if w > 0:
-                        max_px = max(max_px, w)
-        except Exception:
-            pass
-        try:
-            sw = int(view.SendScintilla(getattr(view, "SCI_GETSCROLLWIDTH", 2274)))
-            if sw > 0:
-                max_px = max(max_px, sw)
-        except Exception:
-            pass
-        return max(220, max_px + 52)
-
-    def _update_code_view_size(self, view: QsciScintilla):
-        lines = max(1, view.lines())
-        fm = QFontMetrics(view.font())
-        line_h = view.SendScintilla(view.SCI_TEXTHEIGHT, 0) or fm.height() or 16
-        max_w = max(120, self.maximumWidth() - 2 * _PAD_X)
-        natural_w = self._code_natural_width(view)
-        sb_w = view.style().pixelMetric(view.style().PixelMetric.PM_ScrollBarExtent) or 14
-        sb_h = sb_w
-
-        show_v = lines > 11
-        needed_w = natural_w + (sb_w if show_v else 0)
-        block_w = min(needed_w, max_w)
-        show_h = block_w > 500 and needed_w > block_w
-
-        width = block_w if show_h else min(needed_w, max_w)
-
-        visible_lines = min(lines, 11) if show_v else lines
-        h = max(line_h + 10, visible_lines * line_h + 8)
-        if show_h:
-            h += sb_h
-        try:
-            view.SendScintilla(getattr(view, "SCI_SETSCROLLWIDTH", 2274), int(max(1, natural_w)))
-        except Exception:
-            pass
-
-        try:
-            view.setVerticalScrollBarPolicy(
-                Qt.ScrollBarPolicy.ScrollBarAsNeeded if show_v else Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-            )
-            view.setHorizontalScrollBarPolicy(
-                Qt.ScrollBarPolicy.ScrollBarAsNeeded if show_h else Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-            )
-            view.SendScintilla(view.SCI_SETVSCROLLBAR, 1 if show_v else 0)
-            view.SendScintilla(view.SCI_SETHSCROLLBAR, 1 if show_h else 0)
-        except Exception:
-            pass
-
-        view.setFixedHeight(h)
-        view.setFixedWidth(max(120, min(width, max_w)))
 
     def eventFilter(self, obj, event):
-        # Prevent Ctrl+wheel zoom in doc code blocks
-        try:
-            from PyQt6.QtCore import QEvent
-            if event.type() == QEvent.Type.Wheel and obj in self._doc_code_views:
-                if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-                    return True
-        except Exception:
-            pass
-        return super().eventFilter(obj, event)
+        return forward_doc_wheel(obj, event, self._doc_scroll) or super().eventFilter(obj, event)
 
     def _render_doc_blocks(self, doc: str) -> List[tuple]:
         """Markdown doc -> blocks: ('html', html) or ('code', lang, code)."""
@@ -617,11 +501,6 @@ class SignaturePopup(QFrame):
         flush_para()
         return blocks
 
-    def _signature_font(self) -> QFont:
-        """Моноширинный шрифт подписи в духе hover-попапа."""
-        size = self.editor.font().pointSize() or CODE_FONT_SIZE
-        return QFont(code_font_family(), max(min(size, _SIG_FONT_MAX), 9))
-
     @staticmethod
     def _blend(a: QColor, b: QColor, t: float) -> QColor:
         t = max(0.0, min(1.0, t))
@@ -660,6 +539,7 @@ class SignaturePopup(QFrame):
         tc = self._tc
         if tc is None:
             return
+        self._label.setFont(doc_code_font())
         sigs = self._signatures or []
         sig = sigs[self._active] if sigs else {}
         label = sig.get("label") or ""
@@ -689,20 +569,22 @@ class SignaturePopup(QFrame):
                 blocks.append(("html", "<div style='height:4px;'></div>"))
             blocks.extend(self._render_doc_blocks(doc))
 
+        self._doc_scroll.verticalScrollBar().setValue(0)
         self._clear_doc()
         if blocks:
-            for b in blocks:
-                if b[0] == "html":
-                    self._doc_layout.insertWidget(self._doc_layout.count() - 1, self._make_doc_label(b[1]))
-                elif b[0] == "code":
-                    self._doc_layout.insertWidget(self._doc_layout.count() - 1, self._make_doc_code(b[2], b[1]))
+            for block in blocks:
+                widget = (self._make_doc_label(block[1]) if block[0] == "html"
+                          else self._make_doc_code(block[2], block[1]))
+                self._doc_layout.insertWidget(self._doc_layout.count() - 1, widget)
+                # Новый виджет в уже показанном окне Qt по умолчанию покажет
+                # позже. Он должен участвовать в расчёте размера уже сейчас.
+                widget.show()
             self._label.setContentsMargins(_PAD_X, _PAD_Y, _PAD_X, _PAD_Y)
             self._sep.show()
             self._doc_scroll.show()
         else:
             self._sep.hide()
             self._doc_scroll.hide()
-            self._doc_scroll.setMaximumHeight(0)
             # одна строка: нижний отступ сохраняем
             self._label.setContentsMargins(_PAD_X, _PAD_Y, _PAD_X, _PAD_Y)
         self.adjustSize()
@@ -766,25 +648,30 @@ class SignaturePopup(QFrame):
         max_w = max(200, min(_MAX_WIDTH, screen_geo.width() - 8))
         self.setMaximumWidth(max_w)
         self._label.setMaximumWidth(max_w)
-        for view in self._doc_code_views:
-            try:
-                self._update_code_view_size(view)
-            except Exception:
-                pass
-
-        max_popup_h = max(80, screen_geo.height() - 8)
-        natural_doc_h = self._doc_wrap.sizeHint().height() + 2
-        doc_cap = min(_MAX_DOC_HEIGHT, max(60, max_popup_h - 80))
-        if self._doc_scroll.isVisible():
-            self._doc_scroll.setMaximumHeight(min(natural_doc_h, doc_cap))
+        # До первого show() родитель скрыт и isVisible() всегда False.
+        # isHidden() отражает выбор _paint: есть ли у сигнатуры документация.
+        if not self._doc_scroll.isHidden():
+            cap = min(_MAX_DOC_HEIGHT, max(60, screen_geo.height() - 88))
+            margins = self._doc_scroll.viewportMargins()
+            widths = {view: code_width(view) for view in self._doc_code_views}
+            gutter = 0
+            for _ in range(2):
+                inner = max_w - gutter - 2 * _PAD_X
+                for view, natural in widths.items():
+                    size_code(view, inner, natural)
+                doc_w = min(max_w - gutter, self._doc_layout.sizeHint().width())
+                width = min(max_w, max(self._label.sizeHint().width(), doc_w + gutter))
+                height = self._doc_layout.heightForWidth(width - gutter)
+                if height < 0:
+                    height = self._doc_layout.sizeHint().height()
+                height += margins.top() + margins.bottom()
+                if height <= cap or gutter:
+                    break
+                gutter = self._doc_scroll.verticalScrollBar().sizeHint().width()
+            self._doc_scroll.setFixedHeight(min(height, cap))
+            self.layout().activate()
+            self.resize(width, self._label.sizeHint().height() + 1 + min(height, cap))
         else:
-            self._doc_scroll.setMaximumHeight(0)
-
-        self.adjustSize()
-        if self.height() > max_popup_h and self._doc_scroll.isVisible():
-            over = self.height() - max_popup_h
-            cur = self._doc_scroll.maximumHeight()
-            self._doc_scroll.setMaximumHeight(max(60, cur - over))
             self.adjustSize()
 
         gy = anchor_top - self.height() - _OFFSET_Y
@@ -812,18 +699,8 @@ class SignaturePopup(QFrame):
         if screen_geo is None:
             return
 
-        max_w = max(200, min(_MAX_WIDTH, screen_geo.width() - 8))
-        self.setMaximumWidth(max_w)
-        self._label.setMaximumWidth(max_w)
-        for view in self._doc_code_views:
-            try:
-                self._update_code_view_size(view)
-            except Exception:
-                pass
-
         gx = min(max(pt.x(), screen_geo.left()), screen_geo.right() - 200)
         self.move(gx, pt.y() - 40)
-        self.adjustSize()
         self._fit_to_screen(pt.y(), pt.y() + line_h)
         self.show()
         self.raise_()

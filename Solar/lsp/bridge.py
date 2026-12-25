@@ -644,7 +644,8 @@ class LspEditorBridge(QObject):
             start = lsp_to_pos(ed, rng.get("start", {"line": 0, "character": 0}))
             end = lsp_to_pos(ed, rng.get("end", rng.get("start", {"line": 0, "character": 0})))
             end = min(max(end, start), doc_len)
-            if start >= doc_len:
+            # A missing token can be reported exactly at EOF, after the last byte.
+            if not 0 <= start <= doc_len:
                 continue
             line = ed.SendScintilla(SCI_LINEFROMPOSITION, start)
             message = diag.get("message", "")

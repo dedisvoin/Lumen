@@ -1,0 +1,23 @@
+// @name: field pointers survive repeated calls and preserve independent copies
+// @run: both
+// @no_error
+// @out_lines:
+// | 1
+// | 2
+// | 3
+// | 1
+
+struct Item {
+    let n: i64;
+    fn get(ref self) -> *i64 : ret &self.n;
+}
+let a = Item{n: 1};
+let b = a;
+let first = a.get();
+let second = a.get();
+echo *first;
+*second = 2;
+echo *first;
+*first = 3;
+echo a.n;
+echo b.n;

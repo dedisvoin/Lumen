@@ -1,0 +1,13 @@
+// @name: a local receiver cannot escape through a field pointer
+// @run: both
+// @error: pointer to a function-local value
+
+struct Item {
+    let n: i64;
+    fn get(ref self) -> *i64 : ret &self.n;
+}
+fn leak() -> *i64 : {
+    let local = Item{n: 1};
+    ret local.get();
+}
+let p = leak();

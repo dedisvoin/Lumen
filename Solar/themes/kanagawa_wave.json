@@ -24,6 +24,7 @@
     "brace_mismatch_foreground": "#ff5d62",
     "error": "#e46876",
     "warning": "#e6c384",
+    "doc_inline_code_background": "#403d3d",
     "inline_hint_background": "#23232e"
   },
   "terminal": {

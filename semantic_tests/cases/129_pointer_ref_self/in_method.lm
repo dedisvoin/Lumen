@@ -1,0 +1,24 @@
+// @name: a live ref field works both before and after receiver write-back
+// @run: both
+// @out_lines:
+// | 2
+// | 2
+// | 3
+// | 4
+
+struct Item {
+    let n: i64;
+    fn update(ref self) -> *auto : {
+        let p = &self.n;
+        *p = 2;
+        echo self.n;
+        ret p;
+    }
+}
+let item = Item{n: 1};
+let p = item.update();
+echo item.n;
+item = Item{n: 3};
+echo *p;
+*p = 4;
+echo item.n;

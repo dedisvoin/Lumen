@@ -1,0 +1,11 @@
+// @name: immutable receiver stays immutable via field pointer
+// @run: both
+// @error: Cannot reassign variable 'item' declared as 'const'
+
+struct Item {
+    let n: i64;
+    fn get(ref self) -> *i64 : ret &self.n;
+}
+const let item = Item{n: 1};
+let p = item.get();
+*p = 2;

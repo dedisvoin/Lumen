@@ -1,0 +1,11 @@
+// @name: ref self pointer preserves strict field checks
+// @run: both
+// @error: Type mismatch in 'strict'
+
+struct Person {
+    strict let name: str;
+    fn get(ref self) -> *auto : ret &self.name;
+}
+let person = Person{name: "Ivan"};
+let p = person.get();
+*p = 10;

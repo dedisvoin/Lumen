@@ -1,0 +1,39 @@
+#pragma once
+#cppinclude "std/Stream/_Output.cpp"
+
+extern fn lumen_stream_write(value) -> Null;
+extern fn lumen_stream_flush() -> Null;
+
+struct LumenOutputControl {
+    let newline: bool;
+}
+
+struct LumenOutputStream {
+    fn __lshift__(self, control: LumenOutputControl) -> LumenOutputStream : {
+        if (control.newline) lumen_stream_write('\n');
+        lumen_stream_flush();
+        ret self;
+    }
+
+    fn __lshift__(self, value) -> LumenOutputStream : {
+        lumen_stream_write(value);
+        ret self;
+    }
+}
+
+namespace std {
+    /*?
+    Выводит значения в консоль слева направо, без разделителей.
+
+    ```lumen
+    std::cout << "Hello, " << "Ivan" << std::endl;
+    ```
+    ?*/
+    const let cout: LumenOutputStream = LumenOutputStream{};
+
+    /*?Переводит строку и сбрасывает буфер `std::cout`.?*/
+    const let endl: LumenOutputControl = LumenOutputControl{newline: true};
+
+    /*?Сбрасывает буфер `std::cout` без перевода строки.?*/
+    const let flush: LumenOutputControl = LumenOutputControl{newline: false};
+}

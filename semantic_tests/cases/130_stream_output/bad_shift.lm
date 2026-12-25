@@ -1,0 +1,6 @@
+// @name: a stream cannot be used as an integer shift count
+// @run: both
+// @error: Unsupported operator '<<' for i64 and
+// @not_contains: Include not found
+#include "std/Stream/Output.lm"
+let bad = 1 << std::cout;

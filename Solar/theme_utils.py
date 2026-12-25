@@ -294,6 +294,7 @@ class ThemeColors:
     error: Optional[str] = None
     warning: Optional[str] = None
     dark: bool = True
+    doc_inline_code_background: Optional[str] = None
 
     @classmethod
     def from_theme_manager(cls, theme_manager, theme_name: str) -> "ThemeColors":
@@ -313,10 +314,31 @@ class ThemeColors:
             title_bar_bg=colors.get("title_bar_background"),
             inlay_hint=colors.get("inlay_hint"),
             inline_hint_background=colors.get("inline_hint_background"),
+            doc_inline_code_background=colors.get("doc_inline_code_background"),
             error=colors.get("error"),
             warning=colors.get("warning"),
             dark=is_dark_theme(theme),
         )
+
+    @property
+    def doc_inline_colors(self) -> tuple[QColor, QColor]:
+        """Цвета текста и подложки кода в обратных кавычках."""
+        card = self.shade(105)
+        fg = self.fg_color
+        bg = QColor(self.doc_inline_code_background or "")
+        if not bg.isValid() or bg == card:
+            # В старых темах подмешиваем к фону карточки немного текста.
+            bg = QColor(*(round(a * 0.85 + b * 0.15)
+                          for a, b in zip(card.getRgb()[:3], fg.getRgb()[:3])))
+        if _wcag_contrast(fg, bg) < 4.5:
+            target = max((QColor("black"), QColor("white")),
+                         key=lambda color: _wcag_contrast(color, bg))
+            for step in range(1, 11):
+                ink = QColor(*(round(a + (b - a) * step / 10)
+                               for a, b in zip(fg.getRgb()[:3], target.getRgb()[:3])))
+                if _wcag_contrast(ink, bg) >= 4.5:
+                    return ink, bg
+        return fg, bg
 
     @property
     def is_light(self) -> bool:

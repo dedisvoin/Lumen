@@ -22,11 +22,11 @@ from PyQt6.QtCore import (
     QEasingCurve, Qt, QPoint, QPointF, QRectF, QVariantAnimation,
 )
 from PyQt6.QtGui import (
-    QFont, QFontMetrics, QColor, QCursor, QPainter, QPainterPath, QPen,
+    QColor, QCursor, QPainter, QPainterPath, QPen,
     QPixmap,
 )
 from PyQt6.QtWidgets import (
-    QFrame, QLabel, QVBoxLayout, QApplication, QSizePolicy, QScrollArea,
+    QFrame, QLabel, QVBoxLayout, QApplication, QScrollArea,
     QWidget, QGraphicsDropShadowEffect,
 )
 from PyQt6.Qsci import (
@@ -36,15 +36,14 @@ from PyQt6.Qsci import (
 )
 from PyQt6 import sip
 
-from Solar.constants import CODE_FONT_SIZE
-from Solar.font_settings import code_font_family
-from Solar.scintilla_constants import (
-    SCI_COLOURISE, SCI_TEXTHEIGHT, SCI_TEXTWIDTH,
-)
-from Solar.constants import SCROLLBAR_WIDTH
+from Solar.scintilla_constants import SCI_COLOURISE
 from Solar.scrollbar_qss import scrollbar_qss
 from Solar.theme_utils import ThemeColors
 from Solar.text_utils import CPP_KEYWORDS, CPP_TYPES, NUMBER_PATTERN
+from Solar.widgets.doc_code import (
+    INLINE_CODE, DocLabel, code_span, code_width, doc_code_font, doc_ui_font,
+    forward_doc_wheel, inline_markdown, size_code,
+)
 
 _FADE_IN_MS = 150          # длительность появления плашки
 _FADE_OUT_MS = 120         # длительность исчезания плашки
@@ -54,14 +53,9 @@ _SHADOW_MARGIN = 40        # прозрачный запас вокруг кар
 _MAX_WIDTH = 900          # максимальная ширина попапа, px
 _MIN_WIDTH = 260          # минимальная ширина попапа, px (короткие hover)
 _MAX_HEIGHT = 480         # максимальная высота попапа, px (дальше — прокрутка)
-_SB_GAP = 6               # зазор между контентом и полосой прокрутки (внутри попапа)
-_SB_PAD_RIGHT = 5         # отступ бегунка от правого края плашки
-_SB_PAD_V = 6             # отступ бегунка от верха/низа плашки
-_SB_THUMB_W = 5           # ширина рисуемого бегунка попапа, px
 _CODE_MAX_WIDTH = 860     # максимальная ширина блока кода, px
 _PAD_X, _PAD_Y = 12, 8    # внутренние отступы
 _OFFSET_X, _OFFSET_Y = 25, 24  # смещение от курсора мыши
-_POPUP_MAX_SIZE = 12      # макс. размер шрифта попапа, pt (иначе наследует 20+ от редактора)
 
 # Классы токенов заголовка hover («function sum», «class Foo», литералы,
 # формат pyright: «(function) foo(...)», «(module) os», «(type alias) Alias»)
@@ -109,12 +103,6 @@ _SECTION_RE = re.compile(
     r"Type parameters|Since|Deprecated|Bugs|Todo|Author|Authors)"
     r"\s*:?\s*(.*)$"
 )
-_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
-SENTINEL = "\x01"  # плейсхолдер внутри спрятанных фрагментов
-_SENTINEL_RE = re.compile(r"\x00(\d+)\x00")
-_BOLD_RE = re.compile(r"\*\*([^*]+)\*\*")
-_ITALIC_RE = re.compile(r"\*([^*]+)\*")
-_LINK_RE = re.compile(r"\[([^\]]+)\]\(([^)]+)\)")
 # pyright-заголовок: «(function) foo(a: int) -> bool»
 _KIND_HEADER_RE = re.compile(r"^\(([^)]+)\)\s*(.*)$")
 
@@ -370,7 +358,7 @@ class _PythonDocLexer(QsciLexerPython):
             return " ".join(dict.fromkeys([*extras, *_PY_TYPES]))
         return super().keywords(set_)
 class _PopupCard(QFrame):
-    """Карточка содержимого попапа: рисует фон, рамку и бегунок прокрутки.
+    """Карточка содержимого попапа: рисует фон и рамку.
 
     Рисование живёт здесь, а не на окне попапа, потому что вокруг карточки
     окно оставляет прозрачный запас (_SHADOW_MARGIN), на который свешивается
@@ -397,7 +385,6 @@ class _PopupCard(QFrame):
         p.fillPath(path, bg)
         p.setPen(QPen(border, 1))
         p.drawPath(path)
-        popup._draw_thumb(p, self)
         p.end()
 
 
@@ -432,6 +419,7 @@ class HoverPopup(QFrame):
         # Перетекание старого контента в новый (быстрая смена слова под
         # курсором): снимок предыдущего кадра + растворяющаяся заглушка.
         self._last_content: Optional[str] = None
+        self._doc_anchor = None
         self._wipe_pix: Optional[QPixmap] = None
         self._wipe: Optional[_WipeOverlay] = None
         self._wipe_anim = QVariantAnimation(self)
@@ -463,19 +451,22 @@ class HoverPopup(QFrame):
         self._wrap.setAttribute(
             Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self._layout = QVBoxLayout(self._wrap)
-        self._layout.setContentsMargins(_PAD_X, _PAD_Y, _PAD_X, _PAD_Y)
+        self._layout.setContentsMargins(_PAD_X, 0, _PAD_X, 0)
         self._layout.setSpacing(6)
         self._scroll = QScrollArea(self)
+        # У короткой справки высоту определяет текст, без минимального
+        # запаса QScrollArea под две стрелки и бегунок.
+        self._scroll.setMinimumHeight(1)
         self._scroll.setWidgetResizable(False)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        # Вертикальные отступы остаются на месте при прокрутке: дочерние
+        # редакторы и подложки кода обрезаются до границы карточки.
+        self._scroll.setViewportMargins(0, _PAD_Y, 0, _PAD_Y)
         self._scroll.setHorizontalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._scroll.setVerticalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self._scroll.setWidget(self._wrap)
-        # Перерисовка попапа при прокрутке — бегунок следует за контентом
-        self._scroll.verticalScrollBar().valueChanged.connect(
-            lambda _v: self.update())
         self._card = _PopupCard(self)
         card_layout = QVBoxLayout(self._card)
         card_layout.setContentsMargins(0, 0, 0, 0)
@@ -492,14 +483,11 @@ class HoverPopup(QFrame):
         shadow.setColor(QColor(0, 0, 0, 90))
         self._card.setGraphicsEffect(shadow)
 
-        # Короткий hover (литерал, тип) не должен схлопываться в узкую
-        # полоску — layout держит как минимум _MIN_WIDTH
-        self.setMinimumWidth(_MIN_WIDTH)
-        self.setMaximumWidth(_MAX_WIDTH)
-        self._wrap.setMinimumWidth(_MIN_WIDTH)
-        # Кодовые вью по классу лексера: переиспользуются между показами
-        self._code_views: Dict[type, QsciScintilla] = {}
-        self._code_lexers: Dict[type, QsciLexer] = {}
+        # Лимит ширины относится к карточке, запас под тень — снаружи.
+        self.setMaximumWidth(_MAX_WIDTH + 2 * self._shadow_margin)
+        self._code_views: Dict[Tuple[type, int], QsciScintilla] = {}
+        self._code_lexers: Dict[Tuple[type, int], QsciLexer] = {}
+        self._code_counts: Dict[type, int] = {}
 
     # ------------------------------------------------------------------
     # тема и цвета
@@ -514,21 +502,14 @@ class HoverPopup(QFrame):
         theme = self.editor.theme_manager.themes.get(theme_name, {})
         self._styles = theme.get("styles", {})
 
-        self.setStyleSheet("")  # фон/рамку/бегунок рисует карточка попапа
+        self.setStyleSheet("")
         self._card.setStyleSheet("background: transparent; border: none;")
         self._scroll.setStyleSheet("background: transparent; border: none;")
-        # Нативный скроллбар невидим: он не красится поверх вьюпорта в
-        # нестандартной позиции. Бегунок с отступом рисует попап сам.
-        invisible_sb = (
-            "QScrollBar:vertical { width: 0px; background: transparent;"
-            " border: none; }"
-            " QScrollBar:horizontal { height: 0px; background: transparent;"
-            " border: none; }"
-        )
-        self._scroll.verticalScrollBar().setStyleSheet(invisible_sb)
-        self._scroll.horizontalScrollBar().setStyleSheet(invisible_sb)
-        for lexer_cls, view in self._code_views.items():
-            lexer = self._code_lexers.get(lexer_cls)
+        # Реальная полоса занимает отдельное место за пределами viewport.
+        self._scroll.verticalScrollBar().setStyleSheet(
+            scrollbar_qss("transparent", self._tc.fg_color))
+        for key, view in self._code_views.items():
+            lexer = self._code_lexers.get(key)
             if lexer is None or sip.isdeleted(view):
                 continue
             try:
@@ -539,10 +520,14 @@ class HoverPopup(QFrame):
                 self._paint_code_bg(lexer, view)
             except RuntimeError:
                 pass  # вью могло быть уничтожено вместе с редактором
+        # Цвета и семейства шрифтов встроены в HTML уже открытой справки.
+        if self.isVisible() and not self._hide_pending and self._doc_anchor:
+            self.set_content(self._last_content or "")
+            self._show_doc(*self._doc_anchor)
 
     def _apply_code_font(self, lexer):
-        """Шрифт блока кода — тот же, что и у текста попапа."""
-        font = self._popup_font()
+        font = doc_code_font()
+        lexer.setDefaultFont(font)
         for sid in range(128):
             if lexer.description(sid):
                 lexer.setFont(font, sid)
@@ -658,37 +643,6 @@ class HoverPopup(QFrame):
         super().resizeEvent(event)
         self._apply_hit_region()
 
-    def _draw_thumb(self, p: QPainter, card: QFrame):
-        """Тонкий бегунок справа: рисуется, когда есть что прокручивать.
-
-        Фон плашки и бегунок рисует сама карточка поверх прозрачной
-        скролл-области, а узкая полоса нативного скроллбара спрятана —
-        так бегунок гарантированно виден с отступом от правого края."""
-        content_h = self._wrap.height()
-        vp = self._scroll.viewport()
-        slot_h = vp.height() if vp is not None else card.height()
-        if content_h <= slot_h or content_h <= 0 or slot_h <= 0:
-            return
-        sb = self._scroll.verticalScrollBar()
-        # Трек с отступами сверху/снизу: бегунок не касается краёв плашки
-        top = _SB_PAD_V
-        track_h = slot_h - 2 * top
-        if track_h <= 0:
-            return
-        thumb_h = max(24, int(track_h * slot_h / content_h))
-        thumb_h = min(thumb_h, track_h)
-        max_y = track_h - thumb_h
-        y = top + (0 if sb.maximum() <= 0 else int(
-            sb.value() * max_y / sb.maximum()))
-        x = card.width() - _SB_THUMB_W - _SB_PAD_RIGHT
-        fg = QColor(self._tc.fg_color) if self._tc is not None \
-            else QColor("#cdd6f4")
-        fg.setAlpha(110)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(fg)
-        p.drawRoundedRect(
-            QRectF(x, y, _SB_THUMB_W, thumb_h), 2, 2)
-
     def _style_color(self, key: str, fallback: str) -> str:
         st = self._styles.get(key) or {}
         return st.get("color") or fallback
@@ -745,14 +699,10 @@ class HoverPopup(QFrame):
         return self._style_color("directive", "#f392a8")
 
     def _code_bg_name(self) -> str:
-        """Подложка инлайн-кода — чуть контрастнее фона попапа."""
+        """Фон многострочного блока кода."""
         if self._tc is None:
             return "#313244"
         return self._tc.shade(105).name()
-
-    def _popup_font(self) -> QFont:
-        size = self.editor.font().pointSize() or CODE_FONT_SIZE
-        return QFont(code_font_family(), max(min(size, _POPUP_MAX_SIZE), 9))
 
     # ------------------------------------------------------------------
     # контент
@@ -764,7 +714,10 @@ class HoverPopup(QFrame):
         # плавного перетекания в новый контент (см. _start_wipe).
         if self.isVisible() and text != self._last_content:
             self._capture_wipe()
+        if text != self._last_content or not self.isVisible():
+            self._scroll.verticalScrollBar().setValue(0)
         self._last_content = text
+        self._code_counts.clear()
         while self._layout.count():
             item = self._layout.takeAt(0)
             w = item.widget()
@@ -782,9 +735,11 @@ class HoverPopup(QFrame):
             else:
                 self._add_text_block(payload[0])
 
-        # Точные размеры вычисляет show_at: здесь только сбрасываем геометрию,
-        # чтобы контент предыдущего показа не влиял на размер
-        self._wrap.adjustSize()
+        # Не держим десятки невидимых редакторов после большой справки.
+        for key in list(self._code_views):
+            if key[1] >= max(1, self._code_counts.get(key[0], 0)):
+                self._code_views.pop(key).deleteLater()
+                del self._code_lexers[key]
 
     @staticmethod
     def _parse(text: str) -> List[Tuple[str, object]]:
@@ -793,7 +748,7 @@ class HoverPopup(QFrame):
         buf: List[str] = []
         code: Optional[List[str]] = None
         lang = ""
-        for raw in text.split("\n"):
+        for raw in text.splitlines():
             stripped = raw.strip()
             if stripped.startswith("```"):
                 if code is not None:
@@ -922,19 +877,13 @@ class HoverPopup(QFrame):
         return elements
 
     def _make_label_base(self) -> QLabel:
-        label = QLabel(self)
-        label.setFont(self._popup_font())
+        label = DocLabel(self)
+        label.setFont(doc_ui_font())
         label.setWordWrap(True)
-        label.setMaximumWidth(_MAX_WIDTH - 2 * _PAD_X)
         # Если layout растянул виджет выше контента (перенос строки),
         # текст прижат к верху — иначе пустая полоса сверху из-за
         # вертикального центрирования по умолчанию
         label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        # Высота строго по тексту: layout не растягивает параграф,
-        # попап не получает пустых полос сверху/снизу
-        label.setSizePolicy(
-            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed
-        )
         label.setTextFormat(Qt.TextFormat.RichText)
         label.setStyleSheet(
             f"background: transparent; color: {self._fg()};"
@@ -971,8 +920,8 @@ class HoverPopup(QFrame):
         for item in items:
             item = item.strip()
             marker = f'<span style="color:{self._muted()};">&nbsp;&nbsp;•&nbsp;</span>'
-            if ":" in item:
-                name, _, desc = item.partition(":")
+            name, sep, desc = item.partition(":")
+            if sep and "`" not in name:
                 rows.append(
                     marker
                     + f'<span style="color:{self._variable_color()};">{html.escape(name)}</span>'
@@ -1008,7 +957,11 @@ class HoverPopup(QFrame):
                 i += 1
                 continue
             indented = raw[:1] in (" ", "\t") and raw != line
-            if first and i == 0 and self._is_kind_line(line):
+            if INLINE_CODE.search(line):
+                # Размеченный текст с Time::get() не является сигнатурой.
+                line = (self._render_param_desc(line) if indented
+                        else self._inline_format(html.escape(line)))
+            elif first and i == 0 and self._is_kind_line(line):
                 # многострочная сигнатура pyright: «(function) def print(»
                 # + строки параметров — заголовок и раскраска по токенам
                 end = self._sig_block_end(lines)
@@ -1017,7 +970,7 @@ class HoverPopup(QFrame):
                     i = end
                     continue
                 # заголовок вида «function sum» или «(function) foo(...)»
-                line = self._render_header(line)
+                line = code_span(self._render_header(line))
             elif indented:
                 # описание параметра (с отступом) — приглушённым
                 line = self._render_param_desc(line)
@@ -1030,10 +983,10 @@ class HoverPopup(QFrame):
                 # Каждая сигнатура перегрузки в многострочном параграфе
                 # (`**fn a(x) ...**\n**fn a(y) ...**`) красится одинаково,
                 # а не только первая строка.
-                line = self._lumen_decl_html(line)
+                line = code_span(self._lumen_decl_html(line))
             elif single and "(" in line and self._looks_like_sig(line):
                 # однострочная сигнатура без фенса — раскраска по токенам
-                line = self._sig_html(line)
+                line = code_span(self._sig_html(line))
             else:
                 line = self._render_line(line)
             out.append(line)
@@ -1066,10 +1019,8 @@ class HoverPopup(QFrame):
 
     def _render_param_name(self, line: str) -> str:
         """Имя параметра перед его описанием — цветом переменной."""
-        return (
-            f'<span style="color:{self._variable_color()};font-weight:bold;">'
-            f"{html.escape(line)}</span>"
-        )
+        return code_span(html.escape(line),
+                         f"color:{self._variable_color()};font-weight:bold;")
 
     def _render_param_desc(self, line: str) -> str:
         """Описание параметра (строка с отступом) — приглушённым, с отступом."""
@@ -1244,43 +1195,7 @@ class HoverPopup(QFrame):
         return self._inline_format(html.escape(line))
 
     def _inline_format(self, escaped: str) -> str:
-        """Инлайн-разметка: `код` — бейдж с подложкой, **жирный**, *курсив*.
-
-        Код и ссылки прячем в плейсхолдеры до обработки **/*: иначе разметка
-        внутри них (`` `a **b**` ``) красится как обычный жирный текст.
-        """
-        code_span = (
-            f'<span style="color:{self._fg()};font-family:{code_font_family()};'
-            f'background-color:{self._code_bg_name()};">&nbsp;{SENTINEL}&nbsp;</span>'
-        )
-        link_span = (
-            f'<span style="color:{self._func_color()};'
-            f'text-decoration: underline;">{SENTINEL}</span>'
-        )
-        hidden: List[str] = []
-
-        def _stash(fragment: str) -> str:
-            hidden.append(fragment)
-            return f"\x00{len(hidden) - 1}\x00"
-
-        escaped = _INLINE_CODE_RE.sub(
-            lambda m: _stash(code_span.replace(SENTINEL, m.group(1))), escaped)
-        escaped = _LINK_RE.sub(
-            lambda m: _stash(link_span.replace(SENTINEL, m.group(1))), escaped)
-        escaped = _BOLD_RE.sub(r"<b>\1</b>", escaped)
-        escaped = _ITALIC_RE.sub(r"<i>\1</i>", escaped)
-        # Восстановление многошаговое: вложенные ссылки/код создают токены
-        # внутри уже спрятанных фрагментов (например, `код` внутри [ссылки]),
-        # поэтому один проход их не раскрывает
-        while True:
-            next_esc = _SENTINEL_RE.sub(
-                lambda m: hidden[int(m.group(1))], escaped)
-            if next_esc == escaped:
-                break
-            escaped = next_esc
-        return escaped
-
-    # --- раскраска сигнатур по токенам ---
+        return inline_markdown(escaped, self._tc, self._func_color())
 
     def _sig_html(self, text: str) -> str:
         """C/Python-подобная строка (сигнатура/фрагмент кода) -> цветной HTML."""
@@ -1449,8 +1364,14 @@ class HoverPopup(QFrame):
     def _ensure_code_view(self, lang: str) -> QsciScintilla:
         """View для блока кода; переиспользуется между показами."""
         lexer_cls = self._lexer_for_lang(lang)
-        view = self._code_views.get(lexer_cls)
+        index = self._code_counts.get(lexer_cls, 0)
+        self._code_counts[lexer_cls] = index + 1
+        key = (lexer_cls, index)
+        view = self._code_views.get(key)
         if view is not None and not sip.isdeleted(view):
+            lexer = self._code_lexers[key]
+            if lexer.font(0) != doc_code_font():
+                self._apply_code_font(lexer)
             return view
         view = QsciScintilla(self)
         view.setUtf8(True)
@@ -1486,8 +1407,8 @@ class HoverPopup(QFrame):
         except Exception:
             pass
         view.setLexer(lexer)
-        self._code_views[lexer_cls] = view
-        self._code_lexers[lexer_cls] = lexer
+        self._code_views[key] = view
+        self._code_lexers[key] = lexer
         if theme_name:
             try:
                 self.editor.theme_manager.apply_theme(view, theme_name, lexer)
@@ -1499,11 +1420,7 @@ class HoverPopup(QFrame):
             view.zoomTo(0)
         except Exception:
             pass
-        try:
-            view.SendScintilla(getattr(view, "SCI_SETSCROLLWIDTHTRACKING", 2516), 1)
-        except Exception:
-            pass
-        view.installEventFilter(self)
+        view.viewport().installEventFilter(self)
         return view
 
     def _looks_like_kind_block(self, lines: List[str]) -> bool:
@@ -1524,7 +1441,7 @@ class HoverPopup(QFrame):
             if not raw.strip():
                 continue
             parts.append(self._indent_sig_line(raw))
-        return "<br>".join(parts)
+        return code_span("<br>".join(parts))
 
     def _indent_sig_line(self, raw: str) -> str:
         """Строка сигнатуры: ведущий отступ — &nbsp;, остальное — по токенам."""
@@ -1707,7 +1624,7 @@ class HoverPopup(QFrame):
             if indent:
                 lines = [l[indent:] for l in lines]
         label = QLabel(self)
-        label.setFont(self._popup_font())
+        label.setFont(doc_code_font())
         label.setWordWrap(False)
         label.setTextFormat(Qt.TextFormat.RichText)
         label.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
@@ -1718,14 +1635,18 @@ class HoverPopup(QFrame):
             f"background: {self._code_bg_name()}; color: {self._fg()};"
         )
         label.setText(self._lumen_code_html(lines))
-        fm = QFontMetrics(label.font())
-        cw = fm.horizontalAdvance("0") or 8
-        max_len = max((len(l) for l in lines), default=0)
-        width = min(max_len * cw + 14, _CODE_MAX_WIDTH)
-        line_h = fm.height() or (fm.ascent() + fm.descent())
-        label.setFixedSize(int(width), len(lines) * line_h + 8)
-        label.show()
-        self._layout.addWidget(label)
+        label.setContentsMargins(5, 4, 5, 4)
+        label.setFixedSize(label.sizeHint())
+        # Не сжимаем размеченный текст: длинные строки доступны по горизонтали.
+        area = QScrollArea(self._wrap)
+        area.setFrameShape(QFrame.Shape.NoFrame)
+        area.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        area.setWidget(label)
+        area.viewport().installEventFilter(self)
+        area.horizontalScrollBar().setStyleSheet(
+            scrollbar_qss(self._code_bg_name(), QColor(self._fg())))
+        self._layout.addWidget(area)
 
     def _add_code_block(self, code: str, lang: str = ""):
         lines = code.strip("\n").split("\n") or [""]
@@ -1765,11 +1686,10 @@ class HoverPopup(QFrame):
             view.zoomTo(0)
         except Exception:
             pass
-        self._update_code_view_size(view)
-        view.show()
+        view.setFirstVisibleLine(0)
+        view.SendScintilla(view.SCI_SETXOFFSET, 0)
         self._layout.addWidget(view)
-        from PyQt6.QtCore import QTimer
-        QTimer.singleShot(0, lambda v=view: self._update_code_view_size(v) if not sip.isdeleted(v) else None)
+        view.show()
 
     # ------------------------------------------------------------------
     # показ
@@ -1826,105 +1746,20 @@ class HoverPopup(QFrame):
                 view.SendScintilla(view.SCI_COLOURISE, 0, -1)
             except Exception:
                 pass
-    def _code_natural_width(self, view: QsciScintilla) -> int:
-        text = view.text().splitlines() or [""]
-        font = view.font()
-        try:
-            lexer = view.lexer()
-            if lexer is not None:
-                font = lexer.font(0) or font
-        except Exception:
-            pass
-        fm = QFontMetrics(font)
-        max_px = 0
-        for ln in text:
-            max_px = max(max_px, fm.horizontalAdvance(ln.expandtabs(4)))
-        try:
-            for ln in text:
-                b = ln.expandtabs(4).encode("utf-8", errors="replace")
-                if b:
-                    w = int(view.SendScintilla(SCI_TEXTWIDTH, 0, b))
-                    if w > 0:
-                        max_px = max(max_px, w)
-        except Exception:
-            pass
-        try:
-            sw = int(view.SendScintilla(getattr(view, "SCI_GETSCROLLWIDTH", 2274)))
-            if sw > 0:
-                max_px = max(max_px, sw)
-        except Exception:
-            pass
-        # extra slack: Scintilla internal margins/frame/rounding can clip 1-2 chars
-        return max(240, max_px + 52)
-
-    def _update_code_view_size(self, view: QsciScintilla, inner_w: int | None = None):
-        lines = max(1, view.lines())
-        fm = QFontMetrics(view.font())
-        line_h = view.SendScintilla(SCI_TEXTHEIGHT, 0) or fm.height() or 16
-        margins = self._layout.contentsMargins()
-        if inner_w is None:
-            wrap_w = self._wrap.width() or (_MAX_WIDTH - 2 * self._shadow_margin)
-            inner_w = max(200, wrap_w - margins.left() - margins.right())
-        inner_w = max(120, inner_w)
-
-        natural_w = self._code_natural_width(view)
-        max_block_w = min(_CODE_MAX_WIDTH, inner_w)
-        show_v = lines > 11
-        sb_w = view.style().pixelMetric(view.style().PixelMetric.PM_ScrollBarExtent) or 14
-        # width needed to show content without horizontal scrolling
-        needed_w = natural_w + (sb_w if show_v else 0)
-        # Горизонтальный скролл только когда ширина плашки > 500px.
-        block_w = min(needed_w, max_block_w)
-        show_h = block_w > 500 and needed_w > block_w
-
-        sb_h = sb_w
-
-        width = block_w
-        if not show_h:
-            width = min(needed_w, max_block_w)
-        else:
-            width = min(max_block_w, max(501, block_w))
-
-        visible_lines = min(lines, 11) if show_v else lines
-        height = max(line_h + 10, visible_lines * line_h + 8)
-        if show_h:
-            height += sb_h
-        try:
-            view.SendScintilla(getattr(view, "SCI_SETSCROLLWIDTH", 2274), int(max(1, needed_w)))
-        except Exception:
-            pass
-
-        try:
-            view.setVerticalScrollBarPolicy(
-                Qt.ScrollBarPolicy.ScrollBarAsNeeded if show_v else Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-            )
-            view.setHorizontalScrollBarPolicy(
-                Qt.ScrollBarPolicy.ScrollBarAsNeeded if show_h else Qt.ScrollBarPolicy.ScrollBarAlwaysOff
-            )
-            view.SendScintilla(view.SCI_SETVSCROLLBAR, 1 if show_v else 0)
-            view.SendScintilla(view.SCI_SETHSCROLLBAR, 1 if show_h else 0)
-        except Exception:
-            pass
-
-        view.setFixedWidth(max(120, min(width, inner_w)))
-        view.setFixedHeight(max(line_h + 10, height))
-
-    def _resize_code_views(self, inner_w: int):
-        for i in range(self._layout.count()):
-            item = self._layout.itemAt(i)
-            w = item.widget() if item is not None else None
-            if isinstance(w, QsciScintilla):
-                self._update_code_view_size(w, inner_w=inner_w)
 
     def eventFilter(self, obj, event):
-        try:
-            from PyQt6.QtCore import QEvent
-            if event.type() == QEvent.Type.Wheel and obj in self._code_views.values():
-                if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
-                    return True
-        except Exception:
-            pass
-        return super().eventFilter(obj, event)
+        return forward_doc_wheel(obj, event, self._scroll) or super().eventFilter(obj, event)
+
+    def _fit_blocks(self, widths, inner_w):
+        for widget, natural in widths.items():
+            if isinstance(widget, QsciScintilla):
+                size_code(widget, inner_w, natural)
+            elif isinstance(widget, QScrollArea):
+                height = widget.widget().height()
+                if natural > inner_w:
+                    height += widget.horizontalScrollBar().sizeHint().height()
+                widget.setFixedSize(min(natural, inner_w), height)
+        return self._content_height(inner_w)
 
     def _content_height(self, inner_w: int) -> int:
         """Высота контента при ширине inner_w: суммарные высоты меток
@@ -1943,178 +1778,66 @@ class HoverPopup(QFrame):
             first = False
             h = widget.heightForWidth(inner_w)
             if h is None or h <= 0:
-                # Кодовые вью сами фиксируют размер (setFixedSize в
-                # _add_code_block); heightForWidth у QsciScintilla — -1, а
-                # sizeHint — огромный дефолт, не отражающий реальной высоты
-                if (isinstance(widget, QsciScintilla) and widget.height() > 0):
-                    h = widget.height()
-                elif (widget.sizePolicy().verticalPolicy()
-                      == QSizePolicy.Policy.Fixed and widget.height() > 0):
-                    # Lumen-лейбл (без wordWrap) тоже фиксирует размер
+                if widget.minimumHeight() == widget.maximumHeight():
                     h = widget.height()
                 else:
                     h = widget.sizeHint().height()
             total += h
         return total
 
-    def _max_height(self) -> int:
-        """Максимальная высота попапа: фиксированная, но не больше 60%
-        рабочей высоты экрана (на маленьких экранах со скроллбаром)."""
-        screen = self.editor.screen() or QApplication.primaryScreen()
-        if screen is not None:
-            avail_h = screen.availableGeometry().height()
-            if avail_h < _MAX_HEIGHT * 2:
-                return max(200, int(avail_h * 0.6))
-        return _MAX_HEIGHT
-
     def show_at(self, global_pos: QPoint):
-        """Показывает попап рядом с курсором, не выходя за экран.
-
-        Длинный контент (справка по функции) обрезается по высоте:
-        содержимое прокручивается колесом мыши над плашкой."""
-        screen = self.editor.screen() or QApplication.primaryScreen()
-        avail = screen.availableGeometry() if screen is not None else None
-        avail_w = avail.width() - 16 if avail is not None else _MAX_WIDTH
-        max_w = min(_MAX_WIDTH, avail_w)
-        max_h = self._max_height()
-
-        # Природная ширина контента — по самим виджетам: QLayout.sizeHint
-        # кэшируется предыдущим показом и на повторном hover возвращает
-        # прошлую (малую) ширину — плашка сужается и контент обрезается.
-        # sizeHint меток от этого не зависит (wordWrap-лейблы дают ширину
-        # самой длинной строки, фикс-метки кода — полный размер текста).
-        margins = self._layout.contentsMargins()
-        content_w = 0
-        for i in range(self._layout.count()):
-            item = self._layout.itemAt(i)
-            widget = item.widget() if item is not None else None
-            if widget is None:
-                continue
-            if isinstance(widget, QsciScintilla):
-                # у кодовых вью зафиксирован размер (setFixedSize) —
-                # это и есть ширина; sizeHint у Qsci — огромный дефолт
-                hint = self._code_natural_width(widget)
-                if widget.lines() > 11:
-                    hint += (widget.style().pixelMetric(widget.style().PixelMetric.PM_ScrollBarExtent) or 14)
-                hint = min(hint, _CODE_MAX_WIDTH)
-            else:
-                hint = widget.sizeHint().width()
-            if hint > content_w:
-                content_w = hint
-        nat_w = content_w + margins.left() + margins.right()
-
-        inner_w = max(
-            _MIN_WIDTH - 2 * _PAD_X, min(nat_w, max_w) - 2 * _PAD_X
-        )
-        self._resize_code_views(inner_w)
-        h0 = self._content_height(inner_w)
-
-        pad_right = _PAD_X + _SB_GAP + _SB_PAD_RIGHT if h0 > max_h else _PAD_X
-        self._layout.setContentsMargins(_PAD_X, _PAD_Y, pad_right, _PAD_Y)
-
-        inner_w2 = inner_w - (pad_right - _PAD_X)
-        if inner_w2 != inner_w:
-            inner_w = max(120, inner_w2)
-            self._resize_code_views(inner_w)
-            h0 = self._content_height(inner_w)
-
-        wrap_w = inner_w + _PAD_X + pad_right
-        wrap_h = h0
-        self._wrap.resize(wrap_w, wrap_h)
-
-        # Скроллбар нужен, только если контент выше лимита
-        sb_used = SCROLLBAR_WIDTH if h0 > max_h else 0
-        win_w = wrap_w + sb_used
-        win_h = min(wrap_h, max_h)
-        # Окно шире карточки на _SHADOW_MARGIN с каждой стороны — тень
-        # рисуется в этот прозрачный запас и не обрезается окном
-        self.resize(win_w + self._shadow_margin * 2,
-                    win_h + self._shadow_margin * 2)
-
-        # Позиционируется карточка, а не окно: прозрачный запас (_SHADOW_MARGIN)
-        # под тень — невидимый, поэтому сдвиг окна на него не должен
-        # отодвигать контент от курсора. Окно ставим на (card - margin),
-        # и карточка встаёт ровно в cursor + offset, а запас вокруг — только
-        # место под тень.
-        x = global_pos.x() + _OFFSET_X
-        y = global_pos.y() + _OFFSET_Y
-        if avail is not None:
-            if x + win_w > avail.right():
-                x = max(avail.left(), avail.right() - win_w)
-            if y + win_h > avail.bottom():
-                # не помещается снизу — показываем над строкой ввода
-                y = global_pos.y() - win_h - 12
-                if y < avail.top():
-                    y = avail.top()
-        self._move_to(x - self._shadow_margin, y - self._shadow_margin)
-        self._show_with_fade()
+        """Справка рядом с указателем мыши."""
+        self._show_doc(global_pos, _OFFSET_X, _OFFSET_Y)
 
     def show_next_to(self, global_pos: QPoint):
-        """Показывает плашку ровно в указанной глобальной точке (без
-        смещения от курсора) — для доков, привязанных к списку
-        автодополнения. Расчёт размеров, скроллбара и кламп к экрану —
-        те же, что в show_at."""
-        screen = self.editor.screen() or QApplication.primaryScreen()
-        avail = screen.availableGeometry() if screen is not None else None
-        avail_w = avail.width() - 16 if avail is not None else _MAX_WIDTH
-        max_w = min(_MAX_WIDTH, avail_w)
-        max_h = self._max_height()
+        """Справка рядом со списком автодополнения."""
+        self._show_doc(global_pos, 0, 0)
 
-        # Природная ширина контента — по самим виджетам (см. show_at)
-        margins = self._layout.contentsMargins()
-        content_w = 0
-        for i in range(self._layout.count()):
-            item = self._layout.itemAt(i)
-            widget = item.widget() if item is not None else None
-            if widget is None:
-                continue
-            if isinstance(widget, QsciScintilla):
-                hint = self._code_natural_width(widget)
-                if widget.lines() > 11:
-                    hint += (widget.style().pixelMetric(widget.style().PixelMetric.PM_ScrollBarExtent) or 14)
-                hint = min(hint, _CODE_MAX_WIDTH)
-            else:
-                hint = widget.sizeHint().width()
-            if hint > content_w:
-                content_w = hint
-        nat_w = content_w + margins.left() + margins.right()
-
-        inner_w = max(
-            _MIN_WIDTH - 2 * _PAD_X, min(nat_w, max_w) - 2 * _PAD_X
-        )
-        self._resize_code_views(inner_w)
-        h0 = self._content_height(inner_w)
-
-        pad_right = _PAD_X + _SB_GAP + _SB_PAD_RIGHT if h0 > max_h else _PAD_X
-        self._layout.setContentsMargins(_PAD_X, _PAD_Y, pad_right, _PAD_Y)
-
-        inner_w2 = inner_w - (pad_right - _PAD_X)
-        if inner_w2 != inner_w:
-            inner_w = max(120, inner_w2)
-            self._resize_code_views(inner_w)
-            h0 = self._content_height(inner_w)
-
-        wrap_w = inner_w + _PAD_X + pad_right
-        wrap_h = h0
-        self._wrap.resize(wrap_w, wrap_h)
-
-        sb_used = SCROLLBAR_WIDTH if h0 > max_h else 0
-        win_w = wrap_w + sb_used
-        win_h = min(wrap_h, max_h)
-        self.resize(win_w + self._shadow_margin * 2,
-                    win_h + self._shadow_margin * 2)
-
-        x = global_pos.x()
-        y = global_pos.y()
+    def _show_doc(self, anchor: QPoint, dx: int, dy: int):
+        self._doc_anchor = (QPoint(anchor), dx, dy)
+        screen = QApplication.screenAt(anchor) or self.editor.screen() or QApplication.primaryScreen()
+        avail = screen.availableGeometry() if screen else None
+        max_w, max_h = _MAX_WIDTH, _MAX_HEIGHT
         if avail is not None:
-            if x + win_w > avail.right():
-                x = max(avail.left(), avail.right() - win_w)
-            if y + win_h > avail.bottom():
-                # не помещается снизу — показываем над анкером
-                y = global_pos.y() - win_h - 12
-                if y < avail.top():
-                    y = avail.top()
-        self._move_to(x - self._shadow_margin, y - self._shadow_margin)
+            max_w = max(120, min(max_w, avail.width() - 16))
+            if avail.height() < _MAX_HEIGHT * 2:
+                max_h = min(avail.height(), max(200, int(avail.height() * 0.6)))
+
+        widths = {}
+        for i in range(self._layout.count()):
+            widget = self._layout.itemAt(i).widget()
+            if isinstance(widget, QsciScintilla):
+                widths[widget] = code_width(widget)
+            elif isinstance(widget, QScrollArea):
+                widths[widget] = widget.widget().width()
+            else:
+                widths[widget] = widget.sizeHint().width()
+
+        # Сначала измеряем без полосы. При переполнении резервируем её ширину
+        # внутри лимита карточки и пересчитываем переносы и высоту примеров.
+        content_w = min(_CODE_MAX_WIDTH, max(widths.values(), default=0))
+        wrap_w = min(max_w, max(_MIN_WIDTH, content_w + 2 * _PAD_X))
+        height = self._fit_blocks(widths, wrap_w - 2 * _PAD_X)
+        gutter = 0
+        viewport_h = min(height, max_h - 2 * _PAD_Y)
+        if height > viewport_h:
+            gutter = self._scroll.verticalScrollBar().sizeHint().width()
+            if wrap_w + gutter > max_w:
+                wrap_w = max_w - gutter
+                height = self._fit_blocks(widths, wrap_w - 2 * _PAD_X)
+
+        self._wrap.resize(wrap_w, height)
+        win_w, win_h = wrap_w + gutter, viewport_h + 2 * _PAD_Y
+        margin = self._shadow_margin
+        self.resize(win_w + margin * 2, win_h + margin * 2)
+
+        x, y = anchor.x() + dx, anchor.y() + dy
+        if avail is not None:
+            x = max(avail.left(), min(x, avail.right() + 1 - win_w))
+            if y + win_h > avail.bottom() + 1:
+                y = anchor.y() - win_h - 12
+            y = max(avail.top(), min(y, avail.bottom() + 1 - win_h))
+        self._move_to(x - margin, y - margin)
         self._show_with_fade()
 
     # --- плавное появление/исчезание ---
@@ -2141,9 +1864,9 @@ class HoverPopup(QFrame):
     # --- перетекание контента ---
 
     def _capture_wipe(self):
-        """Снимок текущего вида плашки (старый контент под курсором)."""
+        """Меняется только содержимое. Рамка и тень остаются у новой карточки."""
         try:
-            self._wipe_pix = self.grab()
+            self._wipe_pix = self._scroll.viewport().grab()
         except RuntimeError:
             self._wipe_pix = None
 
@@ -2163,9 +1886,10 @@ class HoverPopup(QFrame):
         self._wipe_anim.start()
 
     def _get_wipe_overlay(self) -> _WipeOverlay:
+        viewport = self._scroll.viewport()
         if self._wipe is None:
-            self._wipe = _WipeOverlay(self)
-        self._wipe.setGeometry(self.rect())
+            self._wipe = _WipeOverlay(viewport)
+        self._wipe.setGeometry(viewport.rect())
         return self._wipe
 
     def _on_wipe(self, value):

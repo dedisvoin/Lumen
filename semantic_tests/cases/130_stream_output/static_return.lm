@@ -1,0 +1,6 @@
+// @name: a stream insertion expression returns the stream, even in an uncalled function
+// @run: -c
+// @error: Return type mismatch: expected 'i64', found 'LumenOutputStream'
+#include "std/Stream/Output.lm"
+
+fn bad() -> i64 : ret std::cout << "never" << std::endl;

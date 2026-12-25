@@ -1,4 +1,5 @@
 #include "core/Tokens.cpp"
+#include "types/TypeConversion.h"
 #include "core/Walker.cpp"
 #include "core/Nodes/NodeBase.cpp"
 #include "core/Nodes/NodeNumber.cpp"
@@ -84,6 +85,7 @@ struct CodeGenUnit {
     std::vector<String> curRefs;
     std::vector<String> refVars;
     std::map<String, long long> varModBits;
+    std::map<Node*, long long> declarationBits;
     std::map<String, String> varTypeNames;
     std::map<String, String> typeAliasStructNames;
     std::map<String, std::map<String, long long>> fieldModBits;
@@ -1415,9 +1417,13 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
             case NodeTypes::NodeBinaryBitwiseOr:
                 return binOf('|', static_cast<struct NodeBinaryBitwiseOr*>(node)->l_node,
                                    static_cast<struct NodeBinaryBitwiseOr*>(node)->r_node);
-            case NodeTypes::NodeBinaryShiftLeft:
-                return binOf('l', static_cast<struct NodeBinaryShiftLeft*>(node)->l_node,
-                                   static_cast<struct NodeBinaryShiftLeft*>(node)->r_node);
+            case NodeTypes::NodeBinaryShiftLeft: {
+                auto* shift = static_cast<struct NodeBinaryShiftLeft*>(node);
+                // В списке инициализации C++ вычисляет операнды слева направо.
+                String left = emitExpr(shift->l_node);
+                String right = emitExpr(shift->r_node);
+                return "rt::shift_left(" + envVar() + ", {" + left + ", " + right + "})";
+            }
             case NodeTypes::NodeBinaryShiftRight:
                 return binOf('r', static_cast<struct NodeBinaryShiftRight*>(node)->l_node,
                                    static_cast<struct NodeBinaryShiftRight*>(node)->r_node);
@@ -1545,6 +1551,19 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                     }
                     if (i) s += ", ";
                     String val = emitExpr(n->inits[i].value);
+                    auto field = n->inits[i].name;
+                    auto mods = fieldModBits.find(tn);
+                    if (mods != fieldModBits.end() && mods->second.count(field)) {
+                        auto flags = mods->second.at(field);
+                        if (flags & (modBit("strict") | modBit("const"))) {
+                            String type;
+                            if (flags & modBit("strict"))
+                                for (auto& entry : structFieldTypes[tn])
+                                    if (entry.first == field) type = declaredTypeName(entry.second);
+                            val = "rt::bind_value(rt::value_of(" + val + "), " + quote(type)
+                                + (flags & modBit("const") ? ", true" : ", false") + literalFlag(n->inits[i].value) + ")";
+                        }
+                    }
                     s += "{ " + quote(n->inits[i].name) + ", " + val + " }";
                     inited[n->inits[i].name] = val;
                 }
@@ -1790,6 +1809,7 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
             case NodeTypes::NodeBinaryGreater:
             case NodeTypes::NodeBinaryLessEqual:
             case NodeTypes::NodeBinaryGreaterEqual:
+            case NodeTypes::NodeBinaryShiftLeft:
             case NodeTypes::NodeBinaryLogicalAnd:
             case NodeTypes::NodeBinaryLogicalOr:
             case NodeTypes::NodeBinaryNullCoalesce:
@@ -1820,10 +1840,10 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
     }
 
     // Р·РЅР°С‡РµРЅРёРµ РІРµС‚РєРё (РїРѕСЃР»РµРґРЅСЏСЏ РЅРѕРґР° СЃРєРѕСѓРїР° вЂ” РІС‹СЂР°Р¶РµРЅРёРµ): `return <expr>;`
-    String branchValue(Node* node) {
+    String branchValue(Node* node, bool functionBody = false) {
         if (!node) return "return rt::Box::null(); // возврат без значения";
         if (node->type == NodeTypes::NodeScope)
-            return branchValue(static_cast<struct NodeScope*>(node)->node);
+            return branchValue(static_cast<struct NodeScope*>(node)->node, functionBody);
         if (node->type == NodeTypes::NodeStatementsScope) {
             auto* sc = static_cast<struct NodeStatementsScope*>(node);
             if (sc->nodes.empty()) return "return rt::Box::null(); // возврат без значения";
@@ -1834,9 +1854,7 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
             }
             Node* last = sc->nodes.back();
             if (isValueNode(last)) {
-                s += "return rt::value_of(";
-                s += emitExpr(last);
-                s += ");";
+                s += "return " + (functionBody ? returnValue(last) : "rt::value_of(" + emitExpr(last) + ")") + ";";
             } else {
                 String st = emitStmt(last);
                 if (!st.empty()) { s += st; s += "\n"; }
@@ -1846,7 +1864,7 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
             return s;
         }
         if (isValueNode(node)) {
-            return "return rt::value_of(" + emitExpr(node) + ");";
+            return "return " + (functionBody ? returnValue(node) : "rt::value_of(" + emitExpr(node) + ")") + ";";
         }
         String st = emitStmt(node);
         if (!st.empty()) st += "\n";
@@ -1934,9 +1952,10 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                     Node* mv = mod->node;
                     while (mv && mv->type == NodeTypes::NodeScope)
                         mv = static_cast<struct NodeScope*>(mv)->node;
-                    if (mv && mv->type == NodeTypes::NodeModifier)
+                    while (mv && mv->type == NodeTypes::NodeModifier)
                         mv = static_cast<struct NodeModifier*>(mv)->node;
                     if (mv && mv->type == NodeTypes::NodeVariableDeclaration) {
+                        declarationBits[mv] |= modBit(mod->name);
                         auto& bits = varModBits[static_cast<struct NodeVariableDeclaration*>(mv)->name];
                         bits = modListBits(String(U"")) | bits | modBit(mod->name);
                         // public — отсутствие private, пересчитываем после каждого модификатора
@@ -2051,8 +2070,16 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                 s += envVar() + ".define(";
                 s += quote(n->name);
                 s += ", ";
+                auto bits = declarationBits[n];
+                bool strict = bits & modBit("strict");
+                bool immutable = bits & modBit("const");
+                if (strict || immutable) s += "rt::bind_value(";
                 if (n->value_node) s += "rt::value_of(" + emitExpr(n->value_node) + ")";
                 else s += "rt::Box::null()";
+                if (strict || immutable) {
+                    String target = strict ? (n->type_node ? declaredTypeName(n->type_node) : String("auto")) : String();
+                    s += ", " + quote(target) + (immutable ? ", true" : ", false") + literalFlag(n->value_node) + ")";
+                }
                 s += "); // объявление переменной " + n->name;
                 if (dbg) envDefineCount++;
                 return s;
@@ -2078,6 +2105,8 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                         add = static_cast<struct NodeBinaryAdditive*>(rw);
                 }
                 String rhs = emitExpr(n->r_node);
+                long long literal;
+                if (lumen_rules::integerLiteral(n->r_node, literal)) rhs = "rt::literal_arg(" + rhs + ")";
                 if (l && l->type == NodeTypes::NodeVariable) {
                     String nm = static_cast<struct NodeVariable*>(l)->name;
                     if (isCurRef(nm))
@@ -2312,7 +2341,7 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                     return "return rt::retpromote(" + emitExpr(n->expr) + "); // ref return (стабильная ячейка)";
                 }
                 if (n->expr)
-                    return "return rt::value_of(" + emitExpr(n->expr) + "); // возврат значения (глубокая копия)";
+                    return "return " + returnValue(n->expr) + "; // возврат значения (глубокая копия)";
                 return "return rt::Box::null(); // возврат без значения";
             }
             case NodeTypes::NodeAssert: {
@@ -2527,6 +2556,17 @@ case NodeTypes::NodeStructDeclaration:
 
     // C++-РІС‹СЂР°Р¶РµРЅРёРµ, РґР°СЋС‰РµРµ СЃС‚СЂРѕРєРѕРІРѕРµ РёРјСЏ С‚РёРїР° (РґР»СЏ СЂРµРёС„Р°Р№ С‚РёРїР° РєР°Рє Р·РЅР°С‡РµРЅРёСЏ).
     // P2-14: имя объявленного типа как строка Lumen (для сигнатуры typeof(fn)).
+    static String literalFlag(Node* expr) {
+        long long ignored;
+        return lumen_rules::integerLiteral(expr, ignored) ? ", true" : ", false";
+    }
+
+    String returnValue(Node* expr) {
+        String val = "rt::value_of(" + emitExpr(expr) + ")";
+        if (!curFnDecl || !curFnDecl->return_type || curReturnsRef) return val;
+        return "rt::checked(" + val + ", " + quote(declaredTypeName(curFnDecl->return_type)) + literalFlag(expr) + ")";
+    }
+
     static String declaredTypeName(Node* t) {
         for (;;) {
             if (!t) return "any";
@@ -2540,6 +2580,8 @@ case NodeTypes::NodeStructDeclaration:
         }
         if (t->type == NodeTypes::NodeVariable)
             return static_cast<struct NodeVariable*>(t)->name;
+        if (t->type == NodeTypes::NodeUnaryNegation && static_cast<struct NodeUnaryNegation*>(t)->token.value == "?")
+            return declaredTypeName(static_cast<struct NodeUnaryNegation*>(t)->node) + " | Null";
         if (t->type == NodeTypes::NodeUnaryDereference)
             return String("*(") + declaredTypeName(static_cast<struct NodeUnaryDereference*>(t)->node) + ")";
         if (t->type == NodeTypes::NodeNull) return "Null";
@@ -2623,10 +2665,21 @@ case NodeTypes::NodeStructDeclaration:
     }
 
     // С‚РµРі РѕР±СЉСЏРІР»РµРЅРЅРѕРіРѕ С‚РёРїР° РїР°СЂР°РјРµС‚СЂР°; "generic" вЂ” РёРјСЏ РёР· generic-СЃРїРёСЃРєР° С„СѓРЅРєС†РёРё
+    static bool primitiveUnion(Node* n) {
+        n = lumen_rules::unwrap(n);
+        if (!n) return false;
+        if (n->type == NodeBinaryBitwiseOr) {
+            auto* u = static_cast<struct NodeBinaryBitwiseOr*>(n);
+            return primitiveUnion(u->l_node) && primitiveUnion(u->r_node);
+        }
+        return isBaseTag(declaredTypeName(n));
+    }
+
     static String paramTag(const FuncArg& a, struct NodeFunctionDeclaration* fn) {
         Node* t = a.type;
         while (t && t->type == NodeTypes::NodeScope)
             t = static_cast<struct NodeScope*>(t)->node;
+        if (t && t->type == NodeBinaryBitwiseOr && primitiveUnion(t)) return declaredTypeName(t);
         if (!t || t->type != NodeTypes::NodeVariable) return "unknown";
         String tn = static_cast<struct NodeVariable*>(t)->name;
         for (auto& g : fn->generics)
@@ -2641,6 +2694,7 @@ case NodeTypes::NodeStructDeclaration:
         Node* t = a.type;
         while (t && t->type == NodeTypes::NodeScope)
             t = static_cast<struct NodeScope*>(t)->node;
+        if (t && t->type == NodeBinaryBitwiseOr && primitiveUnion(t)) return declaredTypeName(t);
         if (!t || t->type != NodeTypes::NodeVariable) return "unknown";
         String tn = static_cast<struct NodeVariable*>(t)->name;
         // generic-РїР°СЂР°РјРµС‚СЂ РјРѕР¶РµС‚ РїСЂРёРЅР°РґР»РµР¶Р°С‚СЊ С„СѓРЅРєС†РёРё РР›Р СЃС‚СЂСѓРєС‚СѓСЂРµ (Ref[T].__assign__(self, T))
@@ -2669,7 +2723,10 @@ case NodeTypes::NodeStructDeclaration:
     // невызванной функции) и отвечает «в принципе подходит ли», а не «точное ли
     // совпадение». Неизвестные/составные теги считаются кандидатом с низким
     // приоритетом; точное совпадение по-прежнему выигрывает по скорингу.
-    bool argCompatible(const String& at, const String& pt) const {
+    bool argCompatible(const String& at, const String& pt, Node* origin, bool ref) const {
+        long long value = 0;
+        bool literal = lumen_rules::integerLiteral(origin, value);
+        if (!ref && lumen_rules::numeric(at.to_utf8(), pt.to_utf8(), literal, value)) return true;
         if (pt == "generic") return true;
         if (at == "unknown" || pt == "unknown") return true;
         if (at == pt) return true;
@@ -2725,7 +2782,7 @@ case NodeTypes::NodeStructDeclaration:
                 if (ai < 0) continue;
                 String pt = paramTag(fn->params[j], fn);
                 String at = exprTag(callArgValueNode(args[ai]));
-                if (!argCompatible(at, pt)) { ok = false; break; }
+                if (!argCompatible(at, pt, callArgValueNode(args[ai]), argIsRef(fn->params[j]))) { ok = false; break; }
                 score += (pt == "generic") ? 1 : 3;
                 if (at == pt) score += 2;
             }
@@ -2765,7 +2822,7 @@ case NodeTypes::NodeStructDeclaration:
                 if (ai < 0 || ai == 0) continue;   // дефолт / ресивер
                 String pt = paramTag(fn->params[j], fn);
                 String at = exprTag(callArgValueNode(args[ai - 1]));
-                if (!argCompatible(at, pt)) { ok = false; break; }
+                if (!argCompatible(at, pt, callArgValueNode(args[ai - 1]), argIsRef(fn->params[j]))) { ok = false; break; }
                 score += (pt == "generic") ? 1 : 3;
                 if (at == pt) score += 2;
             }
@@ -2842,6 +2899,19 @@ case NodeTypes::NodeStructDeclaration:
             // типа — такой вызов всегда возвращает null. Решение deep-анализатора
             // уже указывает на нужную перегрузку __call__, сверяемся с ней.
             if (!isParam) {
+                // A computed argument may select a different union arm on each call.
+                auto overloads = fnRegistry.find(name + "::__call__");
+                if (overloads != fnRegistry.end() && overloads->second.size() > 1 && n->args.size() == 1) {
+                    bool unions = true;
+                    for (auto& sig : overloads->second) {
+                        auto& params = sig.node->params;
+                        if (params.size() != 1 || argIsRef(params.front()) || !params.front().type ||
+                            params.front().type->type != NodeBinaryBitwiseOr || !primitiveUnion(params.front().type)) unions = false;
+                    }
+                    if (unions)
+                        return "rt::static_call(" + envVar() + ", rt::Box::typ(" + quote(name) + "), "
+                             + quote("__call__") + ", std::vector<rt::Box>{" + argVectorText(n->args, overloads->second.front().node) + "})";
+                }
                 if (FnSig* decided = sigFromResolvedCall(n)) {
                     FnSig* tsig = resolveForCall(name + "::__call__", n->args, nullptr);
                     if (tsig && tsig->node == decided->node) {
@@ -3163,7 +3233,11 @@ case NodeTypes::NodeStructDeclaration:
                     continue;
                 }
             }
-            s += emitExpr(callArgValueNode(filled[i]));
+            long long value;
+            String val = emitExpr(callArgValueNode(filled[i]));
+            if (fn && !want_ref && lumen_rules::integerLiteral(callArgValueNode(filled[i]), value))
+                val = "rt::literal_arg(" + val + ")";
+            s += val;
         }
         return s;
     }
@@ -3846,6 +3920,9 @@ case NodeTypes::NodeStructDeclaration:
                 // снимаем их и глубоко копируем значение (зеркало интерпретатора).
                 s += "\n    " + fn->params[i].name + " = rt::value_of(std::move("
                      + fn->params[i].name + "));";
+                if (fn->params[i].type)
+                    s += "\n    " + fn->params[i].name + " = rt::checked(std::move(" + fn->params[i].name
+                       + "), " + quote(declaredTypeName(fn->params[i].type)) + ", args_[" + String(std::to_string(i)) + "].integer_literal);";
             }
         }
         // РїСЂРёРІСЏР·РєРё generic-РїР°СЂР°РјРµС‚СЂРѕРІ (`as T` РІРЅСѓС‚СЂРё generic-РјРµС‚РѕРґРѕРІ): РєРѕРЅРєСЂРµС‚РЅС‹Р№ С‚РёРї
@@ -3912,12 +3989,12 @@ case NodeTypes::NodeStructDeclaration:
         String body;
         if (fn->body && fn->body->type == NodeTypes::NodeStatementsScope) {
             if (fn->return_type && !fn->returns_ref)
-                body = branchValue(fn->body);   // неявный return последнего выражения (как у lambda)
+                body = branchValue(fn->body, true);   // неявный return последнего выражения (как у lambda)
             else
                 body = emitStmt(fn->body);
         }
         else if (fn->body)
-            body = branchValue(fn->body);
+            body = branchValue(fn->body, true);
         inFn = savedFn;
         curNs = savedNs;
         curReturnsRef = false;

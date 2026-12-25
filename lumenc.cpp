@@ -121,9 +121,7 @@ int runBenchmark(const CompilerArgs& args, const String& exe, double interp_ms,
 
 
 int main(int argc, char** argv) {
-    system("cls");
-
-        auto args = convertArgs(argc, argv);
+    auto args = convertArgs(argc, argv);
     auto compiler_args = parseToArgs(args);
     // outCompilerArgs(compiler_args);
 
@@ -207,6 +205,8 @@ int main(int argc, char** argv) {
     auto deep_analizer = ASTDeepAnalyzer(nodes, error_container);
     auto type_analyzer = TypeAnalyzer(nodes, error_container);
     deep_analizer.print_input_prompts = compiler_args.RUN_INTERPRET;
+    if (compiler_args.RUN_INTERPRET && !compiler_args.BENCHMARK)
+        deep_analizer.console_output = &std::cout;
     deep_analizer.interpret_mode = compiler_args.RUN_INTERPRET || compiler_args.BENCHMARK;
     const bool run_interp = compiler_args.RUN_INTERPRET || compiler_args.BENCHMARK;
     // M9: TypeAnalyzer — движок по умолчанию. Откат к полному интерпретатору:
@@ -217,43 +217,7 @@ int main(int argc, char** argv) {
     const bool run_deep  = !compiler_args.NO_DEEP_ANALYZE && want_interp;
     if (use_types)      type_analyzer();
     else if (run_deep)  deep_analizer();
-    // Value-зависимые диагностики (strict-поля специализированных типов,
-    // null-deref, деление на ноль на верхнем уровне) видит только
-    // интерпретатор: TypeAnalyzer не разворачивает вызов generic-фабрики.
-    // LSP уже гоняет такой проход (symbols_only) перед TypeAnalyzer; здесь —
-    // паритет для обычной сборки, чтобы кодогенерация не запускалась при
-    // ошибке. Одноразовый AST: проход не должен менять узлы основного
-    // дерева, от которых зависит CodeGenerator.
-    const bool compiling = compiler_args.EMIT_CPP || compiler_args.BUILD_EXE;
-    if (use_types && compiling) {
-        bool has_hard = false;
-        for (auto& e : error_container.errors)
-            if (!e.is_warning) { has_hard = true; break; }
-        if (!has_hard) {
-            ErrorContainer probe_errors;
-            auto probe_nodes = ASTGenerator(result, preproccesor.source_tokens, false, probe_errors)();
-            ASTDeepAnalyzer probe(probe_nodes, probe_errors);
-            probe.symbols_only = true;
-            probe.print_input_prompts = false;
-            probe.interpret_mode = false;
-            probe();
-            for (auto& e : probe_errors.errors) {
-                // Предупреждения не блокируют сборку; код 130 — предел
-                // бюджета анализа, а не ошибка программы.
-                if (e.is_warning || e.error_code == 130) continue;
-                error_container.addError(e);
-            }
-        }
-    }
-    // Для ТРАНСПИЛЯТОРА `eval { ... }` — прозрачная обёртка: тело эмитится как
-    // обычный рантайм-код (CodeGenerator, case NodeEvalBlock), а compile-time
-    // исполнение eval здесь НЕ запускается. Так транспиляция не зависит от
-    // содержимого блока (изоляция/бюджет/заморозка — прерогатива LSP-хинтов,
-    // где eval исполняет lumen-lsp.cpp). `-r`/`-bench`/`-deep` и так гоняют
-    // полный интерпретатор.
-    const bool ran_eval = false;
-    (void)ran_eval;
-    double t_deep = (use_types || run_deep || ran_eval) ? elapsedMs(t0) : 0.0;
+    double t_deep = (use_types || run_deep) ? elapsedMs(t0) : 0.0;
     size_t deep_errors = error_container.errors.size() - err_before;
     size_t deep_hard = 0;
     for (size_t i = err_before; i < error_container.errors.size(); i++) if (!error_container.errors[i].is_warning) deep_hard++;

@@ -1,0 +1,11 @@
+// @name: a field that is const stays immutable through ref self
+// @run: both
+// @error: Cannot reassign variable 'n' declared as 'const'
+
+struct Item {
+    const let n: i64 = 1;
+    fn get(ref self) -> *i64 : ret &self.n;
+}
+let item = Item{n: 1};
+let p = item.get();
+*p = 2;

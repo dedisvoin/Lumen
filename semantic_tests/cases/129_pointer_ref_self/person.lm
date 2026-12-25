@@ -1,0 +1,18 @@
+// @name: writing through a pointer returned by ref self changes the dynamic field
+// @run: both
+// @no_error
+// @out: 10
+
+struct Person {
+    let name;
+    let age;
+
+    fn get(ref self) -> *auto : {
+        ret &self.name;
+    }
+}
+
+let p1 = Person{name: "Ivan", age: 20};
+let p = p1.get();
+*p = 10;
+eval echo p1.name;

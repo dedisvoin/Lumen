@@ -1,0 +1,10 @@
+// @name: save the result of an insertion and continue writing
+// @run: both
+// @no_error
+// @out: 12345
+#include "std/Stream/Output.lm"
+let writer = std::cout << 1;
+for (let i = 2; i <= 4; i++;) {
+    writer << i;
+}
+writer << 5 << std::endl;

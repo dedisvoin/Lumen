@@ -1,0 +1,15 @@
+// @name: streaming output with no implicit separator or newline
+// @run: both
+// @no_error
+// @out_lines:
+// | Hello, Ivan!
+// | Age: 20
+// | result=30
+#include "std/Stream/Output.lm"
+#include "std/Stream/Output.lm"
+
+let name = "Ivan";
+let age = 20;
+std::cout << "Hello, " << name << '!' << std::endl;
+std::cout << "Age: " << age << std::endl;
+std::cout << "result=" << 10 + 20 << std::flush;

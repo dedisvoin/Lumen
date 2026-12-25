@@ -1,0 +1,14 @@
+// @name: const receiver cannot be changed through a pointer inside the method
+// @run: both
+// @error: Cannot reassign variable 'self' declared as 'const'
+
+struct Item {
+    let n: i64;
+    fn update(ref self) -> *auto : {
+        let p = &self.n;
+        *p = 2;
+        ret p;
+    }
+}
+const let item = Item{n: 1};
+let p = item.update();

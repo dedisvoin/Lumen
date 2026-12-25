@@ -1,0 +1,165 @@
+{
+  "name": "Moss & Honey",
+  "dark": true,
+  "colors": {
+    "background": "#1b211b",
+    "editor_background": "#1b211b",
+    "foreground": "#e1e4d3",
+    "caret": "#e6bb6c",
+    "caret_line": "#282b20",
+    "selection": "#3c4934",
+    "accent": "#e6bb6c",
+    "margin_background": "#1b211b",
+    "margin_foreground": "#85917a",
+    "folding_background": "#1b211b",
+    "folding_foreground": "#85917a",
+    "inlay_hint": "#99a58b",
+    "border": "#3b4038",
+    "menu_background": "#151b15",
+    "menu_foreground": "#e1e4d3",
+    "title_bar_background": "#151b15",
+    "brace_match_background": "#3b4634",
+    "brace_match_foreground": "#e1e4d3",
+    "brace_mismatch_background": "#483932",
+    "brace_mismatch_foreground": "#e1e4d3",
+    "error": "#f19188",
+    "warning": "#edc36f",
+    "doc_inline_code_background": "#3b3a28",
+    "inline_hint_background": "#2c2e22"
+  },
+  "terminal": {
+    "black": "#121512",
+    "red": "#f19188",
+    "green": "#b5d390",
+    "yellow": "#edc36f",
+    "blue": "#a5c4db",
+    "magenta": "#d4add7",
+    "cyan": "#8fd1c1",
+    "white": "#e1e4d3",
+    "bright_black": "#99a58b",
+    "bright_red": "#f3a39b",
+    "bright_green": "#c1daa2",
+    "bright_yellow": "#f0cd86",
+    "bright_blue": "#b3cde1",
+    "bright_magenta": "#dbbadd",
+    "bright_cyan": "#a1d8cb",
+    "bright_white": "#f9faf6"
+  },
+  "styles": {
+    "default": {
+      "color": "#e1e4d3",
+      "background": "#1b211b",
+      "size": 11,
+      "bold": false,
+      "italic": false
+    },
+    "keyword": {
+      "color": "#e9b668",
+      "bold": true
+    },
+    "string": {
+      "color": "#e9cc9e"
+    },
+    "string_char": {
+      "color": "#e9cc9e"
+    },
+    "string_single": {
+      "color": "#e9cc9e"
+    },
+    "string_triple": {
+      "color": "#e9cc9e"
+    },
+    "string_tripledouble": {
+      "color": "#e9cc9e"
+    },
+    "number": {
+      "color": "#e99d88"
+    },
+    "comment": {
+      "color": "#99a58b",
+      "italic": true
+    },
+    "commentline": {
+      "color": "#99a58b",
+      "italic": true
+    },
+    "commentdoc": {
+      "color": "#99a58b",
+      "italic": false
+    },
+    "commentlinedoc": {
+      "color": "#99a58b",
+      "italic": true
+    },
+    "commentblock": {
+      "color": "#99a58b",
+      "italic": true
+    },
+    "operator": {
+      "color": "#bcc3ae",
+      "normalize": false
+    },
+    "preprocessor": {
+      "color": "#d4add7"
+    },
+    "class_name": {
+      "color": "#b5d390",
+      "bold": true
+    },
+    "namespace": {
+      "color": "#a5c4db"
+    },
+    "function_name": {
+      "color": "#8fd1c1",
+      "bold": false
+    },
+    "macro_function": {
+      "color": "#a5c4db",
+      "bold": true
+    },
+    "variable": {
+      "color": "#e1e4d3"
+    },
+    "self": {
+      "color": "#e9b668"
+    },
+    "type": {
+      "color": "#b5d390"
+    },
+    "type_parameter": {
+      "color": "#d4add7",
+      "italic": true
+    },
+    "modifier": {
+      "color": "#d4add7",
+      "italic": true
+    },
+    "directive": {
+      "color": "#d4add7"
+    },
+    "literal": {
+      "color": "#e99d88"
+    },
+    "special": {
+      "color": "#e9b668"
+    },
+    "escape": {
+      "color": "#e99d88"
+    },
+    "define_macro": {
+      "color": "#d4add7",
+      "underline": true
+    },
+    "comment_doc": {
+      "color": "#aac18e",
+      "italic": false
+    },
+    "comment_question": {
+      "color": "#beaaba",
+      "italic": true
+    },
+    "dunder_method": {
+      "color": "#8fd1c1"
+    }
+  }
+}

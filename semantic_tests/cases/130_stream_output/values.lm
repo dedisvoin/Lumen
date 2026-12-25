@@ -1,0 +1,17 @@
+// @name: native and interpreted formatting
+// @run: both
+// @no_error
+// @out_lines:
+// | Привет, мир!
+// | false true null -42 1.500000
+// | {1, 2, 3} [Ivan, true]
+// | object(Person) 0x1234
+#include "std/Stream/Output.lm"
+
+struct Person { let age; }
+let p = Person{age: 20};
+let t = Tuple:[str, bool]{"Ivan", true};
+std::cout << "Привет, мир!" << std::endl;
+std::cout << false << " " << true << " " << null << " " << -42 << " " << 1.5 << std::endl;
+std::cout << {1, 2, 3} << " " << t << std::endl;
+std::cout << p << " " << ptr(0x1234, i64) << std::endl;

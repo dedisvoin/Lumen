@@ -1,0 +1,5 @@
+// @name: the static analyzer checks *auto without executing a function
+// @run: -c
+// @error: Return type mismatch: expected '*(auto)', found 'i64'
+
+fn get() -> *auto : ret 42;

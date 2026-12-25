@@ -1,0 +1,14 @@
+// @name: a field pointer follows ref self through another ref parameter
+// @run: both
+// @no_error
+// @out: 5
+
+struct Item {
+    let n: i64;
+    fn get(ref self) -> *auto : ret &self.n;
+}
+fn forward(ref obj: Item) -> *auto : ret obj.get();
+let item = Item{n: 1};
+let p = forward(item);
+*p = 5;
+echo item.n;

@@ -127,9 +127,6 @@ class ErrorLensOverlay(QObject):
             line_end = ed.SendScintilla(SCI_GETLINEENDPOSITION, line)
             if not (line_start <= caret <= line_end):
                 return False
-            line_str = ed.text(line)
-            if len(line_str.encode("utf-8")) != len(line_str):
-                return False
             if ed.hasSelectedText() and self._line_has_selection(ed, line):
                 return False
             # Есть ли сдвигающая подсказка до позиции каретки (включая
@@ -159,9 +156,6 @@ class ErrorLensOverlay(QObject):
                 return x
             line_start = ed.SendScintilla(SCI_POSITIONFROMLINE, line)
             line_end = ed.SendScintilla(SCI_GETLINEENDPOSITION, line)
-            line_str = ed.text(line)
-            if len(line_str.encode("utf-8")) != len(line_str):
-                return x
             if ed.hasSelectedText() and self._line_has_selection(ed, line):
                 return x
             hints = [(p, t) for p, t in self._inlay_hints
@@ -212,9 +206,6 @@ class ErrorLensOverlay(QObject):
                 return 0
             line_start = ed.SendScintilla(SCI_POSITIONFROMLINE, line)
             line_end = ed.SendScintilla(SCI_GETLINEENDPOSITION, line)
-            line_str = ed.text(line)
-            if len(line_str.encode("utf-8")) != len(line_str):
-                return 0
             if ed.hasSelectedText() and self._line_has_selection(ed, line):
                 return 0
             if not (line_start <= pos <= line_end):
@@ -433,18 +424,15 @@ class ErrorLensOverlay(QObject):
         """Подсказки одной строки; сдвигает «хвост» строки. Возвращает сдвиг."""
         line_start = ed.SendScintilla(SCI_POSITIONFROMLINE, line)
         line_end = ed.SendScintilla(SCI_GETLINEENDPOSITION, line)
-        line_str = ed.text(line)
-        line_bytes = line_str.encode("utf-8")
         hf = self._hint_font()
         fm = QFontMetrics(hf)
         hc = QColor(self._hint)
         hc.setAlpha(_HINT_ALPHA)
 
-        # Сдвиг невозможен: перенос строк, не-ASCII, выделение на строке.
+        # Сдвиг невозможен: перенос строк, выделение на строке.
         # Подсказки не рисуем — иначе они лягут ПОВЕРХ кода без сдвига
         # (выглядит как наложение). После снятия выделения всё вернётся.
         if (ed.SendScintilla(SCI_GETWRAPMODE) != 0
-                or len(line_bytes) != len(line_str)
                 or (ed.hasSelectedText() and self._line_has_selection(ed, line))):
             return 0
 
@@ -511,7 +499,9 @@ class ErrorLensOverlay(QObject):
         line_end = ed.SendScintilla(SCI_GETLINEENDPOSITION, line)
         if from_pos >= line_end:
             return
-        tail = ed.text(line)[from_pos - line_start:]
+        # Scintilla positions and style ranges are byte offsets, including
+        # on lines with non-ASCII arguments or trailing comments.
+        tail = ed.text(line).encode("utf-8")[from_pos - line_start:line_end - line_start]
         lexer = getattr(ed, "current_lexer", None) or ed.lexer()
         tx = x0
         i = 0
@@ -526,7 +516,7 @@ class ErrorLensOverlay(QObject):
             p.setFont(font)
             p.setPen(QPen(color))
             fmi = QFontMetrics(font)
-            run = tail[i:j]
+            run = tail[i:j].decode("utf-8", errors="replace")
             p.drawText(int(tx), int(y) + fmi.ascent(), run)
             tx += fmi.horizontalAdvance(run)
             i = j

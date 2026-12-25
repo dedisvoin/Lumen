@@ -1,5 +1,7 @@
 ﻿#define NOMINMAX
 #include <iostream>
+#include <algorithm>
+#include <tuple>
 #include <string>
 #include <vector>
 #include <map>
@@ -20,8 +22,9 @@
 #include "compiler/Preprocessor.cpp"
 #include "compiler/ASTGenerator.cpp"
 #include "compiler/SemanticAnalizer.cpp"
-#include "compiler/DeepAnalizer.cpp"
+#include "compiler/Symbols.h"
 #include "compiler/TypeAnalyzer.cpp"
+#include "compiler/StaticSymbols.h"
 #include "compiler/utils/File.cpp"
 
 
@@ -42,9 +45,14 @@ static JsonValue JArray()                  { JsonValue v; v.type = JsonValue::Ty
 // ---------- Р СџР С•Р В»Р Р…РЎвЂ№Р в„– РЎвЂљР ВµР С”РЎРѓРЎвЂљ Р Т‘Р С•Р С”РЎС“Р СР ВµР Р…РЎвЂљР С•Р Р† (Р Т‘Р В»РЎРЏ Р С‘Р Р…Р С”РЎР‚Р ВµР СР ВµР Р…РЎвЂљР В°Р В»РЎРЉР Р…РЎвЂ№РЎвЂ¦ didChange) ----------
 static std::map<std::string, std::string> g_docs; // uri -> Р С—Р С•Р В»Р Р…РЎвЂ№Р в„– РЎвЂљР ВµР С”РЎРѓРЎвЂљ
 static std::map<std::string, std::vector<InlayHintData>> g_inlayHints;
+using FlowHints = std::map<unsigned long long, Type>;
+static std::map<std::string, FlowHints> g_flowHints;
+using AliasHints = std::map<unsigned long long, String>;
+static std::map<std::string, AliasHints> g_aliasHints;
 static std::map<std::string, std::map<unsigned long long, Type>> g_localTypes; // uri -> (line<<32|index) -> full type of a local (P8) // uri -> Р С‘Р Р…Р В»Р В°Р в„–Р Р…-РЎвЂ¦Р С‘Р Р…РЎвЂљРЎвЂ№
 static std::map<std::string, std::vector<Token>> g_tokens;   // uri -> РЎвЂљР С•Р С”Р ВµР Р…РЎвЂ№ Р В»Р ВµР С”РЎРѓР ВµРЎР‚Р В°
 static std::map<std::string, Context> g_contexts;             // uri -> global_context
+static std::map<std::string, ASTGenerator::Storage> g_nodeStorage;
 static std::map<std::string, std::vector<Node*>> g_trees;     // uri -> AST
 static std::map<std::string, std::vector<Define>> g_defines;  // uri -> #define Р Т‘Р С‘РЎР‚Р ВµР С”РЎвЂљР С‘Р Р†РЎвЂ№
 static std::map<std::string, std::vector<Macro>>  g_macros;   // uri -> #macro Р Т‘Р С‘РЎР‚Р ВµР С”РЎвЂљР С‘Р Р†РЎвЂ№
@@ -177,6 +185,30 @@ static JsonValue diagnosticFromError(const BaseError& err, const string& uri) {
 }
 
 // ---------- Р СџРЎР‚Р С•Р С–Р С•Р Р… Р С”Р С•Р Р…Р Р†Р ВµР в„–Р ВµРЎР‚Р В° Р С‘ Р С—РЎС“Р В±Р В»Р С‘Р С”Р В°РЎвЂ Р С‘РЎРЏ Р Т‘Р С‘Р В°Р С–Р Р…Р С•РЎРѓРЎвЂљР С‘Р С” ----------
+// The lexer counts code points, LSP counts UTF-16 units. Scan once in
+// source order, even when a line contains many nested calls.
+static void orderInlayHints(std::vector<InlayHintData>& hints, const string& text) {
+    if (hints.empty()) return;
+    std::stable_sort(hints.begin(), hints.end(), [](const auto& a, const auto& b) {
+        return std::tie(a.line, a.character) < std::tie(b.line, b.character);
+    });
+    size_t byte = 0;
+    int line = 0, column = 0, extra = 0;
+    for (auto& hint : hints) {
+        while (byte < text.size() && (line < hint.line || (line == hint.line && column < hint.character))) {
+            unsigned char c = text[byte++];
+            if (c == '\n') {
+                ++line;
+                column = extra = 0;
+            } else if ((c & 0xc0) != 0x80) {
+                ++column;
+                if (c >= 0xf0) ++extra;
+            }
+        }
+        if (line == hint.line) hint.character += extra;
+    }
+}
+
 static void analyzeAndPublish(const string& uri, const string& text) {
     string path = pathFromUri(uri);
 
@@ -185,39 +217,56 @@ static void analyzeAndPublish(const string& uri, const string& text) {
     Preprocessor pp(false, ec);
     auto result = pp(tokens);
     ASTGenerator ast(result, pp.source_tokens, false, ec);
+    ASTGenerator::Storage nodes;
+    ast.storage = &nodes;
+    std::map<Node*, size_t> argumentStarts;
+    ast.argumentStarts = &argumentStarts;
     auto tree = ast();
 
     auto sa = ASTAnalizer(tree, ec);
     sa();
     auto ta = TypeAnalyzer(tree, ec);
-    auto da = ASTDeepAnalyzer(tree, ec);
-    da.symbols_only = true;
-    if (!g_noDeepAnalysis) { da(); ta(); }
-    // M8: значения, вычисленные интерпретатором внутри top-level eval-блоков
-    // (echo -> value-хинты), добавляем к выводу TypeAnalyzer. Берём только
-    // хинты-значения (не типы " > ") и только в диапазоне строк eval-блока.
-    if (!ta.eval_blocks.empty()) {
-        for (auto& h : da.inlay_hints) {
-            if (h.label.size() >= 2 && h.label[0] == U' ' && h.label[1] == U'>')
-                continue; // тип, не значение
-            for (Node* b : ta.eval_blocks) {
-                auto* ev = static_cast<struct NodeEvalBlock*>(b);
-                int lo = ev->eval_token.position.line;
-                int hi = ev->end_token.position.line;
-                if (h.line >= lo && h.line <= hi) {
-                    ta.inlay_hints.push_back(h);
-                    break;
-                }
-            }
-        }
+    StaticSymbols symbols(ta);
+    AliasHints aliases;
+    if (!g_noDeepAnalysis) {
+        const String currentFile(path);
+        std::map<std::pair<int, int>, String> labels;
+        std::map<std::pair<int, int>, String> typeLabels;
+        ta.aliasHint = [&](const PositionInFile& pos, const String& target) {
+            if (pos.file_path == currentFile)
+                aliases.insert_or_assign((uint64_t(uint32_t(pos.line)) << 32) | uint32_t(pos.index), target);
+        };
+        ta.typeHint = [&](const PositionInFile& pos, const String& label) {
+            if (pos.file_path == currentFile)
+                typeLabels.emplace(std::make_pair(pos.line, pos.index), label);
+        };
+        ta.parameterHint = [&](Node* arg, const String& name) {
+            auto start = argumentStarts.find(arg);
+            if (start == argumentStarts.end() || start->second >= ast.walker.tokens.size()) return;
+            const auto& pos = ast.walker.tokens[start->second].position;
+            if (pos.file_path != currentFile) return;
+            labels.emplace(std::make_pair(pos.line, pos.index), name + ":");
+        };
+        ta();
+        symbols.collect(tree);
+        for (const auto& entry : labels)
+            ta.inlay_hints.push_back({entry.first.first, entry.first.second, entry.second, InlayKind::Parameter});
+        for (const auto& entry : typeLabels)
+            ta.inlay_hints.push_back({entry.first.first, entry.first.second, entry.second, InlayKind::Type});
+        ta.typeHint = {};
+        ta.parameterHint = {};
+        orderInlayHints(ta.inlay_hints, text);
     }
-    g_inlayHints[uri] = ta.inlay_hints;
-    g_localTypes[uri] = std::move(ta.local_types); // P8: full types of locals for chains
-    g_tokens[uri] = tokens;
-    g_contexts[uri] = da.global_context;
-    g_structs[uri] = std::move(da.structs); // СѓРєР°Р·Р°С‚РµР»Рё Node* Р¶РёРІСѓС‚, РїРѕРєР° Р¶РёРІ g_trees
-    g_enums[uri] = std::move(da.enums);     // enum'С‹ вЂ” РґР»СЏ hover/Р°РІС‚РѕРґРѕРїРѕР»РЅРµРЅРёСЏ РІР°СЂРёР°РЅС‚РѕРІ
-    g_trees[uri] = tree;
+    g_inlayHints[uri] = std::move(ta.inlay_hints);
+    g_aliasHints[uri] = std::move(aliases);
+    g_flowHints[uri] = std::move(ta.flowHints[String(path)]);
+    g_localTypes[uri] = std::move(ta.local_types);
+    g_tokens[uri] = std::move(tokens);
+    g_contexts[uri] = std::move(symbols.global);
+    g_structs[uri] = std::move(symbols.structs);
+    g_enums[uri] = std::move(symbols.enums);
+    g_trees[uri] = std::move(tree);
+    g_nodeStorage[uri] = std::move(nodes);
     // Р вЂќР С‘РЎР‚Р ВµР С”РЎвЂљР С‘Р Р†РЎвЂ№ РЎР‚Р В°РЎРѓР С”РЎР‚РЎвЂ№Р Р†Р В°РЎР‹РЎвЂљРЎРѓРЎРЏ Р Р† РЎвЂљР С•Р С”Р ВµР Р…Р В°РЎвЂ¦ Р С‘ Р Р† AST Р С‘РЎвЂ¦ Р Р…Р ВµРЎвЂљ РІР‚вЂќ РЎРѓР С•РЎвЂ¦РЎР‚Р В°Р Р…РЎРЏР ВµР С Р С•РЎвЂљР Т‘Р ВµР В»РЎРЉР Р…Р С•,
     // РЎвЂЎРЎвЂљР С•Р В±РЎвЂ№ Р С—Р С•Р С”Р В°Р В·РЎвЂ№Р Р†Р В°РЎвЂљРЎРЉ hover Р С—Р С• Р С‘Р СР ВµР Р…Р В°Р С #define/#macro.
     g_defines[uri] = pp.defines;
@@ -775,19 +824,14 @@ static std::string funcSignature(const Function& f);
 static Type reifyMethodReturn(const StructSymbol& sym, const Function& f, const Type& inst,
                               const std::map<String, StructSymbol>& structs);
 
-static JsonValue buildCompletion(const string& text, const string& path, int lspLine, int lspChar) {
+static JsonValue buildCompletion(const string& text, const string& uri, int lspLine, int lspChar) {
     JsonValue items = JArray();
-
-    ErrorContainer ec;
-    auto tokens = fastLex(text, path);
-    Preprocessor pp(false, ec);
-    auto result = pp(tokens);
-    ASTGenerator ast(result, pp.source_tokens, false, ec);
-    auto tree = ast();
-    auto sa = ASTAnalizer(tree, ec);
-    sa();
-    ASTDeepAnalyzer da(tree, ec);
-    if (!g_noDeepAnalysis) da();
+    if (!g_tokens.count(uri)) return items;
+    const auto& tokens = g_tokens.at(uri);
+    auto& global = g_contexts.at(uri);
+    const auto& structs = g_structs.at(uri);
+    const auto& enums = g_enums.at(uri);
+    const auto& local_types = g_localTypes.at(uri);
 
     auto addItem = [&items](const string& label, int kind, const string& detail) {
         JsonValue it = JObject();
@@ -859,7 +903,7 @@ static JsonValue buildCompletion(const string& text, const string& path, int lsp
         collectParamsInRange(tokens, lineStarts, pos, locals);
         collectLetVars(tokens, lineStarts, pos, locals);
 
-        Context* ctx = &da.global_context;
+        Context* ctx = &global;
         const StructSymbol* curSym = nullptr;
         const EnumSymbol* curEnum = nullptr;
         bool structMode = false;
@@ -875,9 +919,9 @@ static JsonValue buildCompletion(const string& text, const string& path, int lsp
                     if (!curSym) { ok = false; break; }
                     auto mit = curSym->methods.find(String(nm));
                     if (mit == curSym->methods.end() || mit->second.functions.empty()) { ok = false; break; }
-                    Type rt = reifyMethodReturn(*curSym, mit->second.functions[0], inst, da.structs);
-                    auto sit = da.structs.find(rt.name);
-                    if (!rt.isStruct() || sit == da.structs.end()) { ok = false; break; }
+                    Type rt = reifyMethodReturn(*curSym, mit->second.functions[0], inst, structs);
+                    auto sit = structs.find(rt.name);
+                    if (!rt.isStruct() || sit == structs.end()) { ok = false; break; }
                     curSym = &sit->second;
                     inst = rt;
                     continue;
@@ -885,8 +929,8 @@ static JsonValue buildCompletion(const string& text, const string& path, int lsp
                 const StructFieldDef* fd =
                     curSym ? curSym->field_def(String(nm)) : nullptr;
                 std::string tn = fd ? nodeTypeText(fd->type_node) : "";
-                auto sit = da.structs.find(String(tn));
-                if (!tn.empty() && sit != da.structs.end()) { curSym = &sit->second; inst = Type::StructType(String(tn)); continue; }
+                auto sit = structs.find(String(tn));
+                if (!tn.empty() && sit != structs.end()) { curSym = &sit->second; inst = Type::StructType(String(tn)); continue; }
                 ok = false; break;
             }
             String key(nm.c_str());
@@ -894,17 +938,17 @@ static JsonValue buildCompletion(const string& text, const string& path, int lsp
             if (vit != ctx->variables.end()) {
                 ContextObject& obj = vit->second;
                 if (obj.value.T == Ty::Namespace) { ctx = &obj.value.get_ref<Namespace>().context; continue; }
-                auto byName = [&da](const String& n) -> const StructSymbol* {
-                    auto sit = da.structs.find(n);
-                    return sit == da.structs.end() ? nullptr : &sit->second;
+                auto byName = [&structs](const String& n) -> const StructSymbol* {
+                    auto sit = structs.find(n);
+                    return sit == structs.end() ? nullptr : &sit->second;
                 };
                 if (obj.value.T == Ty::Type_ && obj.is_type_decl && obj.value.get<Type>().isStruct()) {
                     inst = obj.value.get<Type>();
                     curSym = byName(inst.name);
                     if (curSym) { structMode = true; continue; }
                 } else if (obj.value.T == Ty::Type_ && obj.is_type_decl && obj.value.get<Type>().isEnum()) {
-                    auto eit = da.enums.find(obj.value.get<Type>().name);
-                    if (eit != da.enums.end()) { curEnum = &eit->second; enumMode = true; continue; }
+                    auto eit = enums.find(obj.value.get<Type>().name);
+                    if (eit != enums.end()) { curEnum = &eit->second; enumMode = true; continue; }
                 } else if (obj.value.T.isStruct()) {
                     inst = obj.value.T;
                     curSym = byName(inst.name);
@@ -915,16 +959,16 @@ static JsonValue buildCompletion(const string& text, const string& path, int lsp
             auto lit = locals.find(nm);
             if (lit != locals.end()) {
                 // P8: РїРѕР»РЅС‹Р№ СЂРµРёС„РёС†РёСЂРѕРІР°РЅРЅС‹Р№ С‚РёРї Р»РѕРєР°Р»СЊРЅРѕР№ РёР· DeepAnalizer
-                auto ltt = da.local_types.find(lit->second.declKey);
-                if (ltt != da.local_types.end()) {
+                auto ltt = local_types.find(lit->second.declKey);
+                if (ltt != local_types.end()) {
                     inst = ltt->second;
-                    auto st = da.structs.find(inst.name);
-                    if (st != da.structs.end()) { curSym = &st->second; structMode = true; continue; }
+                    auto st = structs.find(inst.name);
+                    if (st != structs.end()) { curSym = &st->second; structMode = true; continue; }
                 }
                 std::string dt = lit->second.detail;
                 if (!dt.empty()) {
-                    auto sit = da.structs.find(String(dt));
-                    if (sit != da.structs.end()) { curSym = &sit->second; inst = Type::StructType(String(dt)); structMode = true; continue; }
+                    auto sit = structs.find(String(dt));
+                    if (sit != structs.end()) { curSym = &sit->second; inst = Type::StructType(String(dt)); structMode = true; continue; }
                 }
             }
             ok = false; break;
@@ -981,19 +1025,19 @@ static JsonValue buildCompletion(const string& text, const string& path, int lsp
         collectLetVars(tokens, lineStarts, pos, locals);
         for (const auto& kv : locals) {
             if (!matchPrefix(kv.first)) continue;
-            // P8: полный реифицированный тип локальной из DeepAnalyzer важнее
+            // P8: полный реифицированный тип локальной из TypeAnalyzer важнее
             // текстовой эвристики по токенам: она даёт «static_array» без
             // дженериков для `let x = static_array[...]` и пустую подпись для
             // вызова-конструктора `let x = static_array(...)`. Анализатор знает
             // тип точно (`static_array[char, 5]`).
             std::string det = kv.second.detail;
-            auto ltt = da.local_types.find(kv.second.declKey);
-            if (ltt != da.local_types.end()
+            auto ltt = local_types.find(kv.second.declKey);
+            if (ltt != local_types.end()
                     && !ltt->second.isAny() && !ltt->second.isAuto())
                 det = ltt->second.toString().to_utf8();
             addItem(kv.first, kv.second.kind, det);
         }
-        addContextObjects(da.global_context, &locals);
+        addContextObjects(global, &locals);
     }
 
     // РћРїРµСЂР°С‚РѕСЂРЅС‹Рµ (dunder) РїРµСЂРµРіСЂСѓР·РєРё: РїРѕРґСЃРєР°Р·С‹РІР°РµРј РёРјРµРЅР° РїСЂРё РІРІРѕРґРµ `fn __...`
@@ -1046,16 +1090,16 @@ static JsonValue buildCompletion(const string& text, const string& path, int lsp
             }
             return s;
         };
-        for (const auto& d : pp.defines) {
+        for (const auto& d : g_defines.at(uri)) {
             const string name = d.name_token.value.to_utf8();
-            if (!matchPrefix(name) || da.global_context.has_variable(String(name)))
+            if (!matchPrefix(name) || global.has_variable(String(name)))
                 continue;
             addItem(name, KIND_DEFINE,
                     "#define  " + name + " = " + joinTokens(d.tokens));
         }
-        for (const auto& m : pp.macros) {
+        for (const auto& m : g_macros.at(uri)) {
             const string name = m.name_token.value.to_utf8();
-            if (!matchPrefix(name) || da.global_context.has_variable(String(name)))
+            if (!matchPrefix(name) || global.has_variable(String(name)))
                 continue;
             string args;
             for (const auto& a : m.args_tokens) {
@@ -1095,7 +1139,7 @@ static JsonValue buildCompletion(const string& text, const string& path, int lsp
             {"#break",KIND_DIRECTIVE},{"#continue",KIND_DIRECTIVE},{"#foreach",KIND_DIRECTIVE},
         };
         for (const auto& si : kStatics)
-            if (matchPrefix(si.name) && !da.global_context.has_variable(String(si.name)))
+            if (matchPrefix(si.name) && !global.has_variable(String(si.name)))
                 addItem(si.name, si.kind, "");
     }
 
@@ -2185,7 +2229,9 @@ static JsonValue buildHover(const string& text, const string& path, int lspLine,
                             const std::vector<Macro>& macros,
                             const std::map<String, StructSymbol>* structs,
                             const std::map<String, EnumSymbol>* enums = nullptr,
-                            const std::map<unsigned long long, Type>* localTypes = nullptr) {
+                            const std::map<unsigned long long, Type>* localTypes = nullptr,
+                            const FlowHints* flowHints = nullptr,
+                            const AliasHints* aliases = nullptr) {
     (void)path;
     JsonValue res = JObject();
 
@@ -2205,6 +2251,22 @@ static JsonValue buildHover(const string& text, const string& path, int lspLine,
     // Р В Р ВµР В·Р С•Р В»Р Р†Р С‘Р С Р С”Р С•Р Р…РЎвЂљР ВµР С”РЎРѓРЎвЂљ, Р Р† Р С”Р С•РЎвЂљР С•РЎР‚Р С•Р С Р С‘РЎвЂ°Р ВµР С РЎРѓР В»Р С•Р Р†Р С•. Р вЂўРЎРѓР В»Р С‘ Р С—Р ВµРЎР‚Р ВµР Т‘ РЎРѓР В»Р С•Р Р†Р С•Р С РЎРѓРЎвЂљР С•Р С‘РЎвЂљ РЎвЂ Р ВµР С—Р С•РЎвЂЎР С”Р В°
     // Р С‘Р СРЎвЂР Р… (Р Р…Р В°Р С—РЎР‚. `Math::sq`, `A::B::x`, `p.x`, `Vec::filled`), Р С—РЎвЂ№РЎвЂљР В°Р ВµР СРЎРѓРЎРЏ Р С—РЎР‚Р С•Р в„–РЎвЂљР С‘:
     // РЎРѓР Р…Р В°РЎвЂЎР В°Р В»Р В° Р С—Р С• namespace-Р С”Р С•Р Р…РЎвЂљР ВµР С”РЎРѓРЎвЂљР В°Р С, Р В·Р В°РЎвЂљР ВµР С Р С”Р В°Р С” РЎвЂЎР В»Р ВµР Р… РЎРѓРЎвЂљРЎР‚РЎС“Р С”РЎвЂљРЎС“РЎР‚РЎвЂ№ (Р С—Р С•Р В»Р Вµ/Р СР ВµРЎвЂљР С•Р Т‘).
+    if (aliases && lspLine >= 0 && size_t(lspLine) < lineStarts.size()) {
+        auto key = (uint64_t(uint32_t(lspLine)) << 32) | uint32_t(wstart - lineStarts[lspLine]);
+        auto it = aliases->find(key);
+        if (it != aliases->end()) {
+            auto* fc = findFunctionContainer(it->second.to_utf8(), ctx, ctx);
+            if (fc && !fc->functions.empty()) {
+                string md;
+                appendOverloadDocs(md, *fc, &funcSignature);
+                contents.object["value"] = JString(md);
+                contents.object["kind"] = JString("markdown");
+                res.object["contents"] = contents;
+                res.object["range"] = range;
+                return res;
+            }
+        }
+    }
     const Context* searchCtx = &ctx;
     std::vector<string> owner;
     string prefix;
@@ -2409,6 +2471,23 @@ else {
         }
     }
 
+    if (flowHints && lspLine >= 0 && size_t(lspLine) < lineStarts.size()) {
+        auto key = (uint64_t(uint32_t(lspLine)) << 32) | uint32_t(wstart - lineStarts[lspLine]);
+        auto hint = flowHints->find(key);
+        if (hint != flowHints->end()) {
+            string md = contents["value"].asString();
+            auto newline = md.find('\n');
+            auto at = md.find(" " + word);
+            if (at != string::npos) ++at;
+            string start = at != string::npos && at < newline && md.rfind("**", 0) == 0
+                ? md.substr(0, at + word.size()) : "**let " + word;
+            string label = start + ": " + hint->second.toString().to_utf8() + "**";
+            if (newline != string::npos) label += md.substr(newline);
+            contents.object["value"] = JString(label);
+            contents.object["kind"] = JString("markdown");
+            found = true;
+        }
+    }
     if (!found)
         return res; // Р Р…Р С‘РЎвЂЎР ВµР С–Р С• Р Р…Р Вµ Р Р…Р В°РЎв‚¬Р В»Р С‘ -> null hover
 
@@ -2459,6 +2538,12 @@ static size_t declBodyEndOffset(const std::vector<Token>& tokens,
             bool opened = false;
             for (size_t tj = ti + 1; tj < tokens.size(); ++tj) {
                 const Token& t = tokens[tj];
+                // A single-statement function ends before the next declaration.
+                if (!opened && t.type == TypeOfToken::OPERATOR && t.value == ";") {
+                    size_t line = (size_t)t.position.line;
+                    return (line < lineStarts.size() ? lineStarts[line] : 0)
+                         + t.position.index + t.position.size;
+                }
                 if (t.type == TypeOfToken::BRACE_LEFT_CURVE) { depth++; opened = true; }
                 else if (t.type == TypeOfToken::BRACE_RIGHT_CURVE) {
                     if (depth > 0) depth--;
@@ -3408,7 +3493,9 @@ static JsonValue buildSemanticTokens(const std::vector<Token>& tokens,
             // Р СћР С•Р С”Р ВµР Р…Р С‘Р В·Р В°РЎвЂљР С•РЎР‚ Р Т‘Р В°РЎвЂРЎвЂљ KEYWORD Р С‘ Р Т‘Р В»РЎРЏ Р СР С•Р Т‘Р С‘РЎвЂћР С‘Р С”Р В°РЎвЂљР С•РЎР‚Р С•Р Р†, Р С—Р С•РЎРЊРЎвЂљР С•Р СРЎС“ РЎР‚Р В°Р В·Р В»Р С‘РЎвЂЎР В°Р ВµР С
             // Р С‘РЎвЂ¦ Р С—Р С• Р В·Р Р…Р В°РЎвЂЎР ВµР Р…Р С‘РЎР‹ Р С—Р С• РЎРѓР С—Р С‘РЎРѓР С”РЎС“ Literals::MODIFIERS.
             const std::string v = tok.value.to_utf8();
-            for (const auto& m : Literals::MODIFIERS)
+            // The lexer reserves these type constructors as keywords.
+            if (v == "Array" || v == "Tuple" || v == "Func") semType = 5;
+            else for (const auto& m : Literals::MODIFIERS)
                 if (m.to_utf8() == v) { semType = 11; break; }
         }
 
@@ -3434,6 +3521,9 @@ static JsonValue buildSemanticTokens(const std::vector<Token>& tokens,
             else {
                 auto it = nameType.find(name);
                 if (it != nameType.end()) semType = it->second;
+                // Builtins exist even when document analysis is disabled.
+                else if (TypeAnalyzer::isBuiltinName(tok.value) ||
+                         name == "Namespace" || name == "Lambda") semType = 5;
             }
         }
 
@@ -3990,7 +4080,19 @@ int main() {
         else if (method == "textDocument/didClose") {
             string uri = req["params"]["textDocument"]["uri"].asString();
             g_docs.erase(uri);
-            analyzeAndPublish(uri, ""); // Р С—РЎС“РЎРѓРЎвЂљРЎвЂ№Р Вµ Р Т‘Р С‘Р В°Р С–Р Р…Р С•РЎРѓРЎвЂљР С‘Р С”Р С‘
+            analyzeAndPublish(uri, ""); // clear published diagnostics
+            g_inlayHints.erase(uri);
+            g_flowHints.erase(uri);
+            g_aliasHints.erase(uri);
+            g_localTypes.erase(uri);
+            g_tokens.erase(uri);
+            g_contexts.erase(uri);
+            g_structs.erase(uri);
+            g_enums.erase(uri);
+            g_defines.erase(uri);
+            g_macros.erase(uri);
+            g_trees.erase(uri);
+            g_nodeStorage.erase(uri);
         }
         else if (method == "textDocument/inlayHint") {
             JsonValue params = req["params"];
@@ -4009,8 +4111,8 @@ int main() {
                     pos.object["character"] = JNumber(h.character);
                     hint.object["position"]    = pos;
                     hint.object["label"]       = JString(h.label.to_utf8());
-                    hint.object["kind"]        = JNumber(1); // Type
-                    hint.object["paddingLeft"] = JBool(true);
+                    hint.object["kind"] = JNumber(static_cast<int>(h.kind));
+                    hint.object[h.kind == InlayKind::Parameter ? "paddingRight" : "paddingLeft"] = JBool(true);
                     arr.array.push_back(hint);
                 }
             }
@@ -4052,7 +4154,7 @@ int main() {
 
             JsonValue res = JObject();
             res.object["isIncomplete"] = JBool(false);
-            res.object["items"] = buildCompletion(text, pathFromUri(uri), cLine, cChar);
+            res.object["items"] = buildCompletion(text, uri, cLine, cChar);
             sendResult(id, res);
             responded = true;
         }
@@ -4100,7 +4202,7 @@ int main() {
             if (ltIt != g_localTypes.end()) ltBuf = &ltIt->second;
 
             JsonValue hover = buildHover(text, pathFromUri(uri), hLine, hChar, ctx,
-                                         tokBuf, treeBuf, defBuf, macBuf, structBuf, enumBuf, ltBuf);
+                                         tokBuf, treeBuf, defBuf, macBuf, structBuf, enumBuf, ltBuf, &g_flowHints[uri], &g_aliasHints[uri]);
             if (hover.object.find("contents") == hover.object.end())
                 sendResult(id, JObject()); // null hover
             else

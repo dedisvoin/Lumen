@@ -176,6 +176,9 @@ struct BaseError {
                         ? (end_column < ln_size ? end_column : ln_size)
                         : ln_size;
                     int ul_size = ul_end - ul_start;
+                    // A missing token has a zero-width insertion range in LSP.
+                    if (line == end_line && column == end_column && column <= ln_size)
+                        ul_size = 1;
 
                     if (ul_size > 0) {
                         result += Style(String::WithCapacity(line_number_size," ", false) + " | ", TerminalStyle::BRIGHT_CYAN) +
@@ -1098,7 +1101,7 @@ namespace DEEP_ERRORS {
         return BaseError(msg, token)
             .withType(MessageType::ExecutableError)
             .withCode(76)
-            .withHint("A 'strict' variable must match its declared type exactly.");
+            .withHint("Use a compatible value or an explicit cast to the declared type.");
     }
 
     BaseError STRICT_ANY_POINTLESS(const Token& token) noexcept {

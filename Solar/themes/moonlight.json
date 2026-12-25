@@ -22,6 +22,7 @@
     "warning": "#ffb86c",
     "menu_background": "#2a3a4a",
     "menu_foreground": "#d9e0ee",
+    "doc_inline_code_background": "#324144",
     "inline_hint_background": "#1d2b38"
   },
   "terminal": {

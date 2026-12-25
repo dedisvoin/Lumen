@@ -8,6 +8,8 @@
 #include "../ASTGenerator.cpp"
 
 #include "../runtime/Context.cpp"
+#include "../types/AssignmentRules.h"
+#include "../types/OverloadRanking.h"
 #include "../utils/Strings.cpp"
 #include <vector>
 
@@ -464,7 +466,7 @@ struct FunctionContainer {
 // внутри копии с исходного (source) контекста на объект копии (dst).
 void Namespace::rebind(Context* src, Context* dst) {
     for (auto& kv : dst->variables) {
-        if (!kv.second.value.T.isCallable()) continue;
+        if (!std::any_cast<FunctionContainer>(&kv.second.value.raw())) continue;
         FunctionContainer& fc = kv.second.value.get_ref<FunctionContainer>();
         for (auto& f : fc.functions)
             if (f.context.parent == src)
@@ -500,12 +502,13 @@ void Context::add_function_container(CtxObjectIdentifier identifier, FunctionCon
 
 bool Context::has_function_container_local(CtxObjectIdentifier identifier) const {
     auto it = variables.find(identifier);
-    return it != variables.end() && it->second.value.T.isCallable();
+    // An overload set may have a union of signatures as its public type.
+    return it != variables.end() && std::any_cast<FunctionContainer>(&it->second.value.raw());
 }
 
 FunctionContainer& Context::get_function_container_local(CtxObjectIdentifier identifier) {
     auto it = variables.find(identifier);
-    if (it == variables.end() || !it->second.value.T.isCallable())
+    if (it == variables.end() || !std::any_cast<FunctionContainer>(&it->second.value.raw()))
         throw std::runtime_error("Function not found (local): " + identifier.to_utf8());
     return it->second.value.get_ref<FunctionContainer>();
 }
@@ -564,7 +567,8 @@ static bool resolve_function_call(ErrorContainer& errs,
                                   Context& caller,
                                   const NodeEvaluator& eval,
                                   ResolvedCall& out,
-                                  bool compute_return = true) {
+                                  bool compute_return = true,
+                                  const std::vector<Node*>* origins = nullptr) {
     if (container.functions.empty()) return false;
 
     // Именованные аргументы — ошибки на стороне вызова проверяем один раз
@@ -595,10 +599,8 @@ static bool resolve_function_call(ErrorContainer& errs,
         Function* f;
         GenericBindings b;
         std::map<String, Value> gvals;  // value-генералики: имя -> константа
-        std::vector<int> m;   // ранг совпадения на позицию: 0 exact, 1 widen/sub, 2 auto
-        std::vector<int> s;   // ранг специфичности:           0 concrete, 1 generic, 2 auto
+        std::vector<std::pair<int, int>> ranks;
         std::vector<int> afp; // параметр j -> индекс аргумента (-1 = дефолт)
-        int topParam = 0;     // максимальный предоставленный слот + 1 (для сравнения)
         Cand(Function* f_) : f(f_) {}
     };
     std::vector<Cand> good;
@@ -681,14 +683,12 @@ static bool resolve_function_call(ErrorContainer& errs,
         Cand cand(&f);
         cand.b = b;
         cand.gvals = std::move(gvals);
-        cand.m.assign(np, 0);
-        cand.s.assign(np, 0);
+        cand.ranks.resize(args.size());
         bool ok = true;
         for (size_t j = 0; j < np; ++j) {
             int ai = argForParam[j];
             if (ai < 0) continue;   // дефолт-параметр — не участвует в матче
             if ((size_t)ai >= args.size()) { ok = false; break; }
-            cand.topParam = (cand.topParam > (int)j + 1) ? cand.topParam : (int)j + 1;
             const FuncArg& pa = f.arguments[j];
             Type pt = f.locked_types
                 ? (f.reified_params.size() > j ? f.reified_params[j] : Ty::Any)
@@ -700,8 +700,8 @@ static bool resolve_function_call(ErrorContainer& errs,
 #endif
             if (!ok) break;
             if (pt.is_auto || pt.is_any) {
-                cand.m[j] = 2;
-                cand.s[j] = 2;
+                cand.ranks[ai].first = 2;
+                cand.ranks[ai].second = 2;
                 // Generic deduction for an untyped param (`from[VT](value)`):
                 // if the function still has exactly ONE unbound type-generic,
                 // bind it to the actual argument type. Otherwise the static
@@ -720,9 +720,11 @@ static bool resolve_function_call(ErrorContainer& errs,
                 continue;
             }
             if (args[ai].T == pt) {
-                cand.m[j] = 0;
-            } else if (args[ai].T >> pt) {
-                cand.m[j] = 1;
+                cand.ranks[ai].first = 0;
+            } else if (lumen_rules::matches(pt, args[ai].T,
+                    origins && ai < origins->size() ? (*origins)[ai] : nullptr,
+                    std::find(pa.modifiers.begin(), pa.modifiers.end(), "ref") != pa.modifiers.end())) {
+                cand.ranks[ai].first = 1;
             } else {
                 // Число на месте другого числа: не расширяем молча (раньше здесь
                 // стоял widenTo -> i8->i64, f32->f64, int->float) - такой вызов
@@ -731,7 +733,7 @@ static bool resolve_function_call(ErrorContainer& errs,
                 ok = false;
                 break;
             }
-            cand.s[j] = specRankFor(pa, f);
+            cand.ranks[ai].second = specRankFor(pa, f);
         }
         if (ok) {
             cand.afp = std::move(argForParam);
@@ -751,33 +753,8 @@ static bool resolve_function_call(ErrorContainer& errs,
         return false;
     }
 
-    auto posLess = [](const std::pair<int, int>& a, const std::pair<int, int>& b) {
-        if (a.first != b.first) return a.first < b.first;
-        return a.second < b.second;
-    };
-
-    Cand* best = &good[0];
-    bool ambiguous = false;
-    for (size_t k = 1; k < good.size(); ++k) {
-        Cand& c = good[k];
-        bool domAB = true, domBA = true, strictAB = false, strictBA = false;
-        size_t n = (size_t)((best->topParam > c.topParam) ? best->topParam : c.topParam);
-        if (best->f->arguments.size() < n) n = best->f->arguments.size();
-        if (c.f->arguments.size() < n) n = c.f->arguments.size();
-        for (size_t i = 0; i < n; ++i) {
-            std::pair<int, int> ai(best->m[i], best->s[i]);
-            std::pair<int, int> bi(c.m[i], c.s[i]);
-            if (posLess(ai, bi)) { strictAB = true; domBA = false; }
-            else if (posLess(bi, ai)) { strictBA = true; domAB = false; }
-        }
-        if (strictAB && domAB) { /* best строго лучше или равен c — остаётся */ }
-        else if (strictBA && domBA) { /* c строго лучше best — переключаемся на него */
-            best = &c; ambiguous = false;
-        }
-        else ambiguous = true;
-    }
-
-    if (ambiguous) {
+    auto* best = lumen_rules::uniqueBest(good);
+    if (!best) {
         errs.addError(DEEP_ERRORS::AMBIGUOUS_CALL(tok_start, tok_end, container.name));
         return false;
     }

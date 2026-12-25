@@ -67,70 +67,8 @@ static String formatValue(const Value& v) {
     return "";
 }
 
-// =========================== структуры ====================================
-// Метаданные объявленной структуры (заполняются при NodeStructDeclaration,
-// используются при материализации литералов и вызове методов).
+#include "Symbols.h"
 
-struct StructFieldDef {
-    String name;
-    Token token;
-    Node* type_node = nullptr;      // тип поля (nullptr = auto)
-    Node* default_node = nullptr;   // дефолт-значение (nullptr = обязательное поле)
-    ContextObject::Modifiers mods;
-    String doc_comment;
-};
-
-struct StructSymbol {
-    String name;
-    Token name_token;
-    std::vector<GenericParam> generics;
-    std::vector<StructFieldDef> fields;
-    std::map<String, FunctionContainer> methods;   // методы (перегрузки по имени)
-    Context decl_context;                          // лекс-окружение декларации (для дефолтов)
-    Token decl_token;
-    // имена static-полей (регистрируются как переменные в decl_context)
-    std::vector<String> static_fields;
-    // узел-декларация: повторное исполнение того же узла (структура внутри функции,
-    // вызванной многократно) не считается переопределением
-    Node* decl_node = nullptr;
-    // `final struct X {}` — передекларация такой структуры запрещена
-    bool final = false;
-
-    // Локальная структура внутри generic-функции получает неявные
-    // type-параметры объемлющего кадра (`fn f(T) { struct X { let v: T; } }`).
-    // Они не пишутся в тексте `X`, но несут конкретную специализацию в типе.
-    bool is_implicit_generic(const GenericParam& gp) const {
-        return std::find(gp.modifiers.begin(), gp.modifiers.end(), String(U"implicit"))
-               != gp.modifiers.end();
-    }
-
-    // голый 'T' и 'T: Type' — тип-параметр; 'N: i64' — value-параметр
-    bool is_type_generic(const GenericParam& gp) const {
-        if (gp.type && gp.type->type == NodeTypes::NodeVariable)
-            return static_cast<struct NodeVariable*>(gp.type)->name == "Type";
-        return true;
-    }
-    bool has_field(const String& name) const {
-        for (const auto& f : fields)
-            if (f.name == name) return true;
-        return false;
-    }
-    const StructFieldDef* field_def(const String& name) const {
-        for (const auto& f : fields)
-            if (f.name == name) return &f;
-        return nullptr;
-    }
-};
-
-// C++-стиль enum: набор именованных констант (последовательные целые).
-// Варианты живут как переменные в enum_context — доступ через `Name::var`.
-struct EnumSymbol {
-    String name;
-    Token name_token;
-    Token decl_token;
-    Context enum_context;   // вариант -> ContextObject{ EnumType(name), index }
-    Node* decl_node = nullptr;
-};
 
 // Р‚СЂР°РЅСЃРїР°СЂРµРЅС‚РЅР°СЏ РїСЂРѕРІРµСЂРєР° В«С‡РёСЃС‚РѕС‚С‹В» РІРµС‚РєРё РґР»СЏ dry-РїСЂРѕРіРѕРЅР°:
     // РІРµС‚РєР° РЅРµ РѕР±Р»Р°РґР°РµС‚ РїРѕР±РѕС‡РЅС‹РјРё СЌС„С„РµРєС‚Р°РјРё (РЅРµ РїРёС€РµС‚ РІ РїРµСЂРµРјРµРЅРЅС‹Рµ,
@@ -334,16 +272,12 @@ struct ASTDeepAnalyzer {
     bool call_budget_exhausted = false;
     bool call_budget_warned = false;   // предупреждение о сработавшем бюджете вызовов — один раз
     bool print_input_prompts = false;  // -r: печатать приглашение input() в stdout (без блокировки на stdin)
+    // Только явный запуск -r подключает поток. Анализ, LSP и -bench молчат.
+    std::ostream* console_output = nullptr;
 
     // -r: исполняем программу интерпретатором и выводим результат. В этом режиме
     // внешние C++-функции (extern fn / #cppinclude) вызвать нельзя — даём ошибку.
     bool interpret_mode = false;
-
-    // LSP: собрать только символьные таблицы (structs/enums/globals), НЕ
-    // прокручивая тела циклов. Редактор не должен зависеть от времени работы
-    // программы: типы/хинты считает TypeAnalyzer, а циклы нужны только для
-    // побочных эффектов, которых анализ не требует.
-    bool symbols_only = false;
 
     // имена уже заявленных extern-функций (дубликаты — ошибка)
     std::vector<String> extern_fns;
@@ -484,8 +418,25 @@ struct ASTDeepAnalyzer {
     // поэтому разыменование слота читает/пишет поле напрямую. Адреса слотов
     // выделяются из области, не пересекающейся с VirtualHeap (малые номера).
     std::unordered_map<uint64_t, std::pair<ContextObject*, String>> field_slots;
-    std::map<std::pair<ContextObject*, String>, uint64_t> field_slot_rev;
-    uint64_t field_slot_next = (uint64_t(1) << 60);
+    // Пока выполняется вызов, указатели на поля ref-параметра должны видеть
+    // ту же локальную копию, что и сам параметр. При записи обратно переносим
+    // только его слоты, в том числе переданные через вложенные вызовы.
+    std::unordered_map<ContextObject*, std::vector<uint64_t>> ref_field_slots;
+
+    void trackRefField(uint64_t slot, ContextObject* owner) {
+        if (owner->addr && heap.contains(owner->addr) && heap.get(owner->addr) != owner)
+            ref_field_slots[owner].push_back(slot);
+    }
+
+    void finishRefFields(ContextObject& param, ContextObject* target) {
+        if (!target || ref_field_slots.empty()) return;
+        auto pending = ref_field_slots.extract(&param);
+        if (pending.empty()) return;
+        for (auto slot : pending.mapped()) {
+            field_slots.at(slot).first = target;
+            trackRefField(slot, target);
+        }
+    }
 
     // Слоты элементов `&a[i]` / `&obj.field[i]`: адрес -> владелец контейнера,
     // имя поля (пустое, если контейнер — сама переменная), вычисленные индексы
@@ -597,6 +548,8 @@ struct ASTDeepAnalyzer {
                 if (co.ref_alias_node)
                     return staticTypeOfExpr(co.ref_alias_node,
                         co.ref_alias_ctx ? *co.ref_alias_ctx : context);
+                if (co.explicit_binding_type && (co.wait_type.isAny() || co.wait_type == Ty::Null))
+                    return co.wait_type;
                 bool holds_type_value = (co.value.T == Ty::Type_) && co.value.value.has_value();
                 if (holds_type_value) {
                     Type tv = co.value.get<Type>();
@@ -1599,7 +1552,7 @@ struct ASTDeepAnalyzer {
                     int keep_size = (ft.size == -1) ? -1 : fv.T.size;
                     fv.T = Type::ArrayType(ft.container_1[0], keep_size);
                 }
-                if (fd.mods.Strict && !ft.is_auto && !ft.is_any && !(ft << fv.T)) {
+                if (fd.mods.Strict && !ft.is_auto && !ft.is_any && !lumen_rules::adapt(fv, ft, pit != provided.end() ? pit->second->value : fd.default_node)) {
                     // Ошибка вины инициализатора: если значение задано в литерале,
                     // каретка на нём, а не на объявлении поля (где T ещё абстрактен).
                     const Token& bad_tok = (pit != provided.end()) ? pit->second->token : fd.token;
@@ -1969,7 +1922,7 @@ struct ASTDeepAnalyzer {
     // Спускаемся по цепочке MemberAccess/ArrayAccess, мутируем глубокую копию и
     // на обратном ходу записываем значение обратно на каждом уровне (Value — это
     // глубокая копия, без записи мутация нигде не «прилипает»).
-    bool writePathValue(Node* target, Context& ctx, const Value& v, const Token& tok) {
+    bool writePathValue(Node* target, Context& ctx, Value v, const Token& tok, Node* origin = nullptr) {
         if (!target) return false;
         while (target->type == NodeTypes::NodeScope)
             target = static_cast<struct NodeScope*>(target)->node;
@@ -1994,7 +1947,7 @@ struct ASTDeepAnalyzer {
                         refCycleError(tok, co.identifier);
                         return false;
                     }
-                    bool ok = writePathValue(co.ref_alias_node, ctx, v, tok);
+                    bool ok = writePathValue(co.ref_alias_node, ctx, v, tok, origin);
                     --ref_chain_depth;
                     return ok;
                 }
@@ -2030,9 +1983,9 @@ struct ASTDeepAnalyzer {
                         assignV.T = Type::ArrayType(wt.container_1[0], v.T.size);
                     }
                     bool constrained = co.modifiers.Strict && !is_fn
-                        && !(wt == Ty::Null) && !wt.is_auto && !wt.is_any;
+                        && !wt.is_auto && !wt.is_any;
                     if (!arrayAnnotationOk(wt, assignV.T)
-                            || (constrained && !(wt << assignV.T))) {
+                            || (constrained && !lumen_rules::adapt(assignV, wt, origin))) {
                         error_container.addError(DEEP_ERRORS::ASSIGNMENT_TYPE_MISMATCH(
                             tok, co.identifier, wt.toString(), assignV.T.toString()));
                         return false;
@@ -2067,8 +2020,8 @@ struct ASTDeepAnalyzer {
                 {
                     Type wt = co->wait_type;
                     bool constrained = co->modifiers.Strict
-                        && !(wt == Ty::Null) && !wt.is_auto && !wt.is_any;
-                    if (!arrayAnnotationOk(wt, v.T) || (constrained && !(wt << v.T))) {
+                        && !wt.is_auto && !wt.is_any;
+                    if (!arrayAnnotationOk(wt, v.T) || (constrained && !lumen_rules::adapt(v, wt, origin))) {
                         error_container.addError(DEEP_ERRORS::ASSIGNMENT_TYPE_MISMATCH(
                             tok, co->identifier, wt.toString(), v.T.toString()));
                         return false;
@@ -2092,7 +2045,7 @@ struct ASTDeepAnalyzer {
                         refCycleError(tok, co->identifier);
                         return false;
                     }
-                    bool ok = writePathValue(co->ref_alias_node, ctx, v, tok);
+                    bool ok = writePathValue(co->ref_alias_node, ctx, v, tok, origin);
                     --ref_chain_depth;
                     return ok;
                 }
@@ -2100,8 +2053,8 @@ struct ASTDeepAnalyzer {
                 {
                     Type wt = co->wait_type;
                     bool constrained = co->modifiers.Strict
-                        && !(wt == Ty::Null) && !wt.is_auto && !wt.is_any;
-                    if (!arrayAnnotationOk(wt, v.T) || (constrained && !(wt << v.T))) {
+                        && !wt.is_auto && !wt.is_any;
+                    if (!arrayAnnotationOk(wt, v.T) || (constrained && !lumen_rules::adapt(v, wt, origin))) {
                         error_container.addError(DEEP_ERRORS::ASSIGNMENT_TYPE_MISMATCH(
                             tok, co->identifier, wt.toString(), v.T.toString()));
                         return false;
@@ -2184,7 +2137,7 @@ struct ASTDeepAnalyzer {
                     if (pfd) {
                         Type ft = fieldTypeFor(*psym, p_owner->value.T, f);
                         if (pfd->mods.Strict) {
-                            if (!ft.is_auto && !ft.is_any && !(ft << p_assignV.T)) {
+                            if (!ft.is_auto && !ft.is_any && !lumen_rules::adapt(p_assignV, ft, origin)) {
                                 error_container.addError(DEEP_ERRORS::STRICT_TYPE_MISMATCH(
                                     ma->member_token, ft.toString(), p_assignV.T.toString()));
                                 return false;
@@ -2247,7 +2200,7 @@ struct ASTDeepAnalyzer {
                 if (fd) {
                         Type ft = fieldTypeFor(*sym, parent.T, f);
                         if (fd->mods.Strict) {
-                            if (!ft.is_auto && !ft.is_any && !(ft << assignV.T)) {
+                            if (!ft.is_auto && !ft.is_any && !lumen_rules::adapt(assignV, ft, origin)) {
                                 error_container.addError(DEEP_ERRORS::STRICT_TYPE_MISMATCH(
                                     ma->member_token, ft.toString(), assignV.T.toString()));
                                 return false;
@@ -2277,7 +2230,7 @@ struct ASTDeepAnalyzer {
                 if (elementAt(cur, aa->indices, 0, tok, ctx, elt)) {
                     if (tryAssignDunder(target, ctx, elt, v, tok)) return true;
                 }
-                if (!setIndexRec(cur, aa->indices, 0, tok, ctx, v)) return false;
+                if (!setIndexRec(cur, aa->indices, 0, tok, ctx, v, origin)) return false;
                 bool saved = assign_dunder_disabled;
                 assign_dunder_disabled = true;
                 bool ok = writePathValue(aa->base, ctx, cur, tok);
@@ -2343,7 +2296,7 @@ struct ASTDeepAnalyzer {
     }
 
     // Р—Р°РїРёСЃС‹РІР°РµС‚ Р·РЅР°С‡РµРЅРёРµ v РІ СЌР»РµРјРµРЅС‚ РїРѕ С†РµРїРѕС‡РєРµ РёРЅРґРµРєСЃРѕРІ (РјСѓС‚РёСЂСѓСЏ РєРѕРїРёСЋ root).
-    bool setIndexRec(Value& cur, const std::vector<Node*>& idxs, size_t k, const Token& tok, Context& ctx, const Value& v) {
+    bool setIndexRec(Value& cur, const std::vector<Node*>& idxs, size_t k, const Token& tok, Context& ctx, const Value& v, Node* origin = nullptr) {
         if (cur.T == Ty::Str) {
             error_container.addError(DEEP_ERRORS::STRING_INDEX_IMMUTABLE(tok));
             return false;
@@ -2369,12 +2322,22 @@ struct ASTDeepAnalyzer {
             if (ait != arr.refs.end()) {
                 Node* an = ait->second.first;
                 Context* actx = ait->second.second ? ait->second.second : &ctx;
-                return writePathValue(an, *actx, v, tok);
+                return writePathValue(an, *actx, v, tok, origin);
             }
-            arr.mut()[static_cast<size_t>(idx)] = v;
+            Value item = v;
+            size_t pos = cur.T.isTuple() ? static_cast<size_t>(idx) : 0;
+            if (pos < cur.T.container_1.size()) {
+                const Type& elem = cur.T.container_1[pos];
+                if (!lumen_rules::adapt(item, elem, origin)) {
+                    error_container.addError(DEEP_ERRORS::ASSIGNMENT_TYPE_MISMATCH(
+                        tok, "element", elem.toString(), v.T.toString()));
+                    return false;
+                }
+            }
+            arr.mut()[static_cast<size_t>(idx)] = item;
             return true;
         }
-        return setIndexRec(arr.mut()[static_cast<size_t>(idx)], idxs, k + 1, tok, ctx, v);
+        return setIndexRec(arr.mut()[static_cast<size_t>(idx)], idxs, k + 1, tok, ctx, v, origin);
     }
 
     // копия Значения элемента по цепочке индексов (для диспатча __assign__ в writePathValue)
@@ -2477,14 +2440,14 @@ struct ASTDeepAnalyzer {
         return true;
     }
 
-    bool writeElementSlot(ElementSlot& slot, const Value& v, const Token& tok, Context& ctx) {
+    bool writeElementSlot(ElementSlot& slot, Value v, const Token& tok, Context& ctx, Node* origin = nullptr) {
         // Проверяем границы/живые алиасы и тип до const: неверный тип
         // обязан сообщить именно Type mismatch (семантика `*p = value`).
         Value probe = new_null();
         if (!readElementSlot(slot, tok, ctx, probe)) return false;
         const String slot_name = slot.field.empty() ? String("element") : slot.field;
         if (slot.has_elem_type && !slot.elem_type.is_any && !slot.elem_type.is_auto
-                && !(slot.elem_type >> v.T)) {
+                && !lumen_rules::adapt(v, slot.elem_type, origin)) {
             error_container.addError(DEEP_ERRORS::ASSIGNMENT_TYPE_MISMATCH(
                 tok, slot_name, slot.elem_type.toString(), v.T.toString()));
             return false;
@@ -3647,6 +3610,7 @@ ContextObject::Modifiers saved_mods = active_mods;
                         break;
                     }
                     context_object.wait_type = type_value.get<Type>();
+                    context_object.explicit_binding_type = true;
                 }
 
                 // РџСѓСЃС‚РѕР№ Р»РёС‚РµСЂР°Р» `{}` РІС‹РІРѕРґРёС‚СЃСЏ РєР°Рє {any, 0}; РµСЃР»Рё РѕР±СЉСЏРІР»РµРЅ
@@ -3687,6 +3651,16 @@ ContextObject::Modifiers saved_mods = active_mods;
                     inlay_hints.push_back({hl, hc, hlabel});
                 }
 
+                if (!context_object.modifiers.Strict && var_decl->type_node) {
+                    if (context_object.wait_type.is_auto) {
+                        if (var_decl->value_node) context_object.wait_type = context_object.value.T;
+                    }
+                    else {
+                        context_object.soft_annotation = true;
+                        if (var_decl->value_node && lumen_rules::warnOnWrite(context_object.wait_type, context_object.value.T, var_decl->value_node))
+                            error_container.addError(lumen_rules::annotationWarning(var_decl->name_token, context_object.wait_type, context_object.value.T));
+                    }
+                }
                 if (context_object.modifiers.Strict) {
                     if (context_object.wait_type.is_auto) {
                         if (!var_decl->value_node) {
@@ -3707,7 +3681,7 @@ ContextObject::Modifiers saved_mods = active_mods;
                     else if (context_object.wait_type.is_any) {
                         error_container.addError(DEEP_ERRORS::STRICT_ANY_POINTLESS(var_decl->name_token));
                     }
-                    if (!(context_object.wait_type << context_object.value.T)) {
+                    if (!lumen_rules::adapt(context_object.value, context_object.wait_type, var_decl->value_node, context_object.modifiers.Ref)) {
                         error_container.addError(DEEP_ERRORS::STRICT_TYPE_MISMATCH(var_decl->name_token, context_object.wait_type.toString(), context_object.value.T.toString()));
                         break;
                     }
@@ -5276,7 +5250,7 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                     // выполнит writePathValue по пути цели)
                     if (var.ref_alias_node) {
                         if (commit_ok)
-                            writePathValue(var.ref_alias_node, context, r, var_node->token);
+                            writePathValue(var.ref_alias_node, context, r, var_node->token, binary_node->r_node);
                         return r;
                     }
                     if (tryAssignDunder(binary_node->l_node, context, var.value, r, var_node->token))
@@ -5292,7 +5266,7 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                         error_container.addError(DEEP_ERRORS::FUNCTION_STRICT_REASSIGNED(var_node->token, var_node->name));
                         return r;
                     }
-                    bool constrained = var.modifiers.Strict && !is_fn && !(wt == Ty::Null) && !wt.is_auto && !wt.is_any;
+                    bool constrained = var.modifiers.Strict && !is_fn && !wt.is_auto && !wt.is_any;
                     if (fast_candidate) {
                         // ==== in-place `+=` на массивах: без копии всей конкатенации ====
                         // Тип элемента обновляем инкрементально (как `append`): совпадает с
@@ -5345,13 +5319,15 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                         return var.value;
                     }
                     Value assignR = r;
+                    if (var.soft_annotation && lumen_rules::warnOnWrite(wt, r.T, binary_node->r_node))
+                        error_container.addError(lumen_rules::annotationWarning(var_node->token, wt, r.T));
                     if (r.T.isArray() && r.T.container_1.size() == 1
                             && r.T.container_1[0].isAny() && r.T.size == 0
                             && wt.isArray() && !wt.container_1.empty()) {
                         assignR.T = Type::ArrayType(wt.container_1[0], r.T.size);
                     }
                     if (!arrayAnnotationOk(wt, assignR.T)
-                            || (constrained && !(wt << assignR.T))) {
+                            || (constrained && !lumen_rules::adapt(assignR, wt, binary_node->r_node))) {
                         error_container.addError(DEEP_ERRORS::ASSIGNMENT_TYPE_MISMATCH(var_node->token, var_node->name, wt.toString(), assignR.T.toString()));
                         return r;
                     }
@@ -5386,9 +5362,14 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                         }
                         const StructSymbol* cow_sym = structSymForType(owner->value.T);
                         const StructFieldDef* cf_d = cow_sym ? cow_sym->field_def(fs->second.second) : nullptr;
+                        if (cf_d && cf_d->mods.Const) {
+                            error_container.addError(DEEP_ERRORS::CONST_REASSIGNED(
+                                deref_node->token, fs->second.second));
+                            return r;
+                        }
                         if (cf_d && cf_d->mods.Strict) {
                             Type ft = fieldTypeFor(*cow_sym, owner->value.T, fs->second.second);
-                            if (!ft.is_auto && !ft.is_any && !(ft << r.T)) {
+                            if (!ft.is_auto && !ft.is_any && !lumen_rules::adapt(r, ft, binary_node->r_node)) {
                                 error_container.addError(DEEP_ERRORS::STRICT_TYPE_MISMATCH(
                                     deref_node->token, ft.toString(), r.T.toString()));
                                 return r;
@@ -5399,7 +5380,7 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                     }
                     auto eit = element_slots.find(p.addr);
                     if (eit != element_slots.end()) {
-                        if (!writeElementSlot(eit->second, r, deref_node->token, context))
+                        if (!writeElementSlot(eit->second, r, deref_node->token, context, binary_node->r_node))
                             return r;
                         return r;
                     }
@@ -5415,8 +5396,8 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                     if (tryAssignDunder(binary_node->l_node, context, obj->value, r, deref_node->token))
                         return r;
                     Type wt = obj->wait_type;
-                    bool constrained = obj->modifiers.Strict && !(wt == Ty::Null) && !wt.is_auto && !wt.is_any;
-                    if (constrained && !(wt << r.T)) {
+                    bool constrained = obj->modifiers.Strict && !wt.is_auto && !wt.is_any;
+                    if (constrained && !lumen_rules::adapt(r, wt, binary_node->r_node)) {
                         error_container.addError(DEEP_ERRORS::ASSIGNMENT_TYPE_MISMATCH(deref_node->token, obj->identifier, wt.toString(), r.T.toString()));
                         return r;
                     }
@@ -5426,12 +5407,17 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                     // Внутри выставляются Const/Private/Strict-проверки и write-back
                     // по всей цепочке MemberAccess/ArrayAccess.
                     writePathValue(binary_node->l_node, context, r,
-                                   static_cast<struct NodeMemberAccess*>(binary_node->l_node)->member_token);
+                                   static_cast<struct NodeMemberAccess*>(binary_node->l_node)->member_token, binary_node->r_node);
                     return r;
                 } else if (binary_node->l_node && binary_node->l_node->type == NodeTypes::NodeBinaryScopeResolution) {
                     auto* sr = static_cast<struct NodeBinaryScopeResolution*>(binary_node->l_node);
                     ContextObject* member = resolveScopeMember(sr, context);
                     if (!member) return r;
+                    if (member->modifiers.Const) {
+                        error_container.addError(DEEP_ERRORS::CONST_REASSIGNED(
+                            sr->member_token, member->identifier));
+                        return r;
+                    }
                     // ref-алиас, захваченный namespace-литералом: `n::a = v` —
                     // write-through в живую ячейку цели (как у `ref let`).
                     if (member->ref_alias_node) {
@@ -5442,7 +5428,7 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                     if (tryAssignDunder(binary_node->l_node, context, member->value, r, sr->member_token))
                         return r;
                     Type wt = member->wait_type;
-                    bool constrained = member->modifiers.Strict && !(wt == Ty::Null) && !wt.is_auto && !wt.is_any;
+                    bool constrained = member->modifiers.Strict && !wt.is_auto && !wt.is_any;
                     bool is_callable_slot = member->value.T.isCallable() || r.T.isCallable();
                     if (is_callable_slot) {
                         // P1-8: static method/callable reassignment - no signature check on assignment.
@@ -5452,7 +5438,7 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                             member->modifiers.Strict = false;
                         }
                     } else {
-                        if (!arrayAnnotationOk(wt, r.T) || (constrained && !(wt << r.T))) {
+                        if (!arrayAnnotationOk(wt, r.T) || (constrained && !lumen_rules::adapt(r, wt, binary_node->r_node))) {
                             error_container.addError(DEEP_ERRORS::ASSIGNMENT_TYPE_MISMATCH(sr->member_token, member->identifier, wt.toString(), r.T.toString()));
                             return r;
                         }
@@ -5469,7 +5455,7 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                             auto* rvn = static_cast<struct NodeVariable*>(rb);
                             if (context.has_variable(rvn->name)
                                     && context.get_variable(rvn->name).ref_alias_node) {
-                                writePathValue(acc, context, r, acc->token);
+                                writePathValue(acc, context, r, acc->token, binary_node->r_node);
                                 return r;
                             }
                         }
@@ -5490,7 +5476,7 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                         while (ub && ub->type == NodeTypes::NodeScope)
                             ub = static_cast<struct NodeScope*>(ub)->node;
                         if (ub && ub->type == NodeTypes::NodeFunctionCall) {
-                            writePathValue(acc, context, r, acc->token);
+                            writePathValue(acc, context, r, acc->token, binary_node->r_node);
                             return r;
                         }
                     }
@@ -5546,7 +5532,7 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                                             && tryAssignDunder(acc, context, elt, r, acc->token)) {
                                         return r;
                                     }
-                                    if (!setIndexRec(ffit->second, chain, 0, acc->token, context, r)) {
+                                    if (!setIndexRec(ffit->second, chain, 0, acc->token, context, r, binary_node->r_node)) {
                                         ; // ошибка уже добавлена
                                     } else {
                                         return r;
@@ -5601,7 +5587,7 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                                 return r;
                             }
                         }
-                        if (!setIndexRec(cur, chain, 0, acc->token, context, r)) return r;
+                        if (!setIndexRec(cur, chain, 0, acc->token, context, r, binary_node->r_node)) return r;
                         if (!dry_exec) fit->second = cur;
                         return r;
                     }
@@ -5622,7 +5608,7 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                             return r;
                         }
                     }
-                    if (!setIndexRec(cur, chain, 0, acc->token, context, r)) return r;
+                    if (!setIndexRec(cur, chain, 0, acc->token, context, r, binary_node->r_node)) return r;
                     if (dryAllowsWrite(context, store->identifier)) store->value = cur;
                 } else if (binary_node->l_node && binary_node->l_node->type == NodeTypes::NodeFunctionCall) {
                     // `get() = v` — write-back ref-возврата (для не-ref-функции —
@@ -5716,6 +5702,7 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                     }
                     auto slot = heap.allocate_slot();
                     field_slots[slot] = std::make_pair(owner, field);
+                    trackRefField(slot, owner);
                     // Слот наследует область видимости владельца: иначе `ret &local.field`
                     // проскакивал бы мимо POINTER_ESCAPES_SCOPE (у слота свой адрес, а
                     // проверка выхода ищет адрес локальной переменной), хотя указатель
@@ -5908,15 +5895,11 @@ Node* real_branch = taken ? if_node->then_body : if_node->else_body;
 
             case NodeTypes::NodeWhile: {
                 auto* w = static_cast<struct NodeWhile*>(node);
-                // LSP (symbols_only): тела циклов не прокручиваем — только
-                // собираем символы. Типы/хинты даёт TypeAnalyzer. Исключение —
-                // циклы внутри `eval`: их исполняет драйвер eval (нужны значения).
-                if (symbols_only && !in_eval) break;
                 loop_depth++;
                 if (loop_depth == 1 && !eval_budget_shared) { iter_budget = 10000; budget_exhausted = false; }
                 while (true) {
                     if (budget_exhausted) break;
-                    if (--iter_budget < 0) {
+                    if ((!interpret_mode || dry_exec || eval_budget_shared) && --iter_budget < 0) {
                         budget_exhausted = true;
                         any_budget_hit = true;
                         if (in_eval) error_container.addError(DEEP_ERRORS::EVAL_BUDGET_EXCEEDED(w->token));
@@ -5934,6 +5917,9 @@ Node* real_branch = taken ? if_node->then_body : if_node->else_body;
                     ctx_pool.push_back(std::move(iter_ctx_own));
                     iter_ctx.parent = &context;
                     execute(w->body, iter_ctx);
+                    // No cells or child contexts can point into an empty leaf frame.
+                    if (ctx_pool.back().get() == &iter_ctx && iter_ctx.variables.empty()
+                            && iter_ctx.namespaces.empty()) ctx_pool.pop_back();
                     if (control_flow == ControlFlow::Break_)    { control_flow = ControlFlow::None; break; }
                     if (control_flow == ControlFlow::Continue_) { control_flow = ControlFlow::None; continue; }
                     if (control_flow == ControlFlow::Return_)   { break; }
@@ -5945,7 +5931,6 @@ Node* real_branch = taken ? if_node->then_body : if_node->else_body;
 
             case NodeTypes::NodeFor: {
                 auto* f = static_cast<struct NodeFor*>(node);
-                if (symbols_only && !in_eval) break;   // LSP: тела циклов не прокручиваем (кроме eval)
                 // C++/Rust: переменная инициализации живёт в области видимости
                 // цикла (init/check/update), тело — свежая область на итерацию.
                 // После цикла `let i` из init недоступна снаружи.
@@ -5958,7 +5943,7 @@ Node* real_branch = taken ? if_node->then_body : if_node->else_body;
                 if (loop_depth == 1 && !eval_budget_shared) { iter_budget = 10000; budget_exhausted = false; }
                 while (true) {
                     if (budget_exhausted) break;
-                    if (--iter_budget < 0) {
+                    if ((!interpret_mode || dry_exec || eval_budget_shared) && --iter_budget < 0) {
                         budget_exhausted = true;
                         any_budget_hit = true;
                         if (in_eval) error_container.addError(DEEP_ERRORS::EVAL_BUDGET_EXCEEDED(f->token));
@@ -5974,6 +5959,9 @@ Node* real_branch = taken ? if_node->then_body : if_node->else_body;
                     ctx_pool.push_back(std::move(iter_ctx_own));
                     iter_ctx.parent = &loop_ctx;
                     execute(f->body, iter_ctx);
+                    // No cells or child contexts can point into an empty leaf frame.
+                    if (ctx_pool.back().get() == &iter_ctx && iter_ctx.variables.empty()
+                            && iter_ctx.namespaces.empty()) ctx_pool.pop_back();
                     if (control_flow == ControlFlow::Break_)    { control_flow = ControlFlow::None; break; }
                     if (control_flow == ControlFlow::Continue_) { control_flow = ControlFlow::None; /* РїР°РґР°РµРј РІ update */ }
                     if (control_flow == ControlFlow::Return_)   { break; }
@@ -5986,7 +5974,6 @@ Node* real_branch = taken ? if_node->then_body : if_node->else_body;
 
             case NodeTypes::NodeForEach: {
                 auto* fe = static_cast<struct NodeForEach*>(node);
-                if (symbols_only && !in_eval) break;   // LSP: тела циклов не прокручиваем
                 if (!fe->decl) break;
 
                 // Источник итерирования: массив/кортеж или строка. Значение берём
@@ -6055,7 +6042,7 @@ Node* real_branch = taken ? if_node->then_body : if_node->else_body;
                 if (loop_depth == 1 && !eval_budget_shared) { iter_budget = 10000; budget_exhausted = false; }
                 for (size_t idx = 0; idx < count; ++idx) {
                     if (budget_exhausted) break;
-                    if (--iter_budget < 0) {
+                    if ((!interpret_mode || dry_exec || eval_budget_shared) && --iter_budget < 0) {
                         budget_exhausted = true;
                         any_budget_hit = true;
                         if (in_eval) error_container.addError(DEEP_ERRORS::EVAL_BUDGET_EXCEEDED(fe->token));
@@ -6146,7 +6133,7 @@ Node* real_branch = taken ? if_node->then_body : if_node->else_body;
                 if (!current_returns_ref && r->expr && exprIsLiveRef(r->expr, context))
                     error_container.addError(DEEP_ERRORS::VALUE_RETURNS_REF(r->token));
                 if (supp_ret_mismatch == 0
-                        && !current_ret_type.is_auto && !current_ret_type.is_any && !(current_ret_type << rv.T))
+                        && !current_ret_type.is_auto && !current_ret_type.is_any && !lumen_rules::adapt(rv, current_ret_type, r->expr, current_returns_ref))
                     error_container.addError(DEEP_ERRORS::RETURN_TYPE_MISMATCH(
                         r->token, current_ret_type.toString(), rv.T.toString()));
                 // указатель на локаль этой функции уходить наружу не должен (P2):
@@ -6429,7 +6416,7 @@ Node* real_branch = taken ? if_node->then_body : if_node->else_body;
                     pointee = tv.get<Type>();
                     if (pointee.isAuto())
                         pointee = v.T;  // auto -> вывести тип из значения
-                    if (is_strict && !pointee.isAuto() && !pointee.is_any && !(pointee << v.T)) {
+                    if (is_strict && !pointee.isAuto() && !pointee.is_any && !lumen_rules::adapt(v, pointee, new_node->value)) {
                         error_container.addError(DEEP_ERRORS::STRICT_TYPE_MISMATCH(
                             new_node->token, pointee.toString(), v.T.toString()));
                         return new_null();
@@ -6953,7 +6940,7 @@ recv_value = execute(ma->l_node, context);
         }
         if (!resolve_function_call(error_container, *fc, callStart, call->close_token,
                                    args, arg_meta, generic_args, *resolve_caller, ev, rc,
-                                   /*compute_return=*/csym == nullptr)) {
+                                   /*compute_return=*/csym == nullptr, &argNodes)) {
             if (fc->functions.empty())
                 error_container.addError(DEEP_ERRORS::FUNCTION_NOT_FOUND(call->open_token, fc->name));
             return new_null();
@@ -6964,6 +6951,22 @@ recv_value = execute(ma->l_node, context);
         // P1-9: для Func-поля резолвед-вызов не должен превращаться в запечённый
         // метод в кодогенераторе — транспилятор должен вызвать значение поля.
         if (fn.decl && !func_field_call) resolved_calls[call] = fn.decl;
+
+        // Интерпретируем только extern-примитивы Output.lm. Разрешение
+        // перегрузок << и выбор манипулятора остаются в библиотеке Lumen.
+        if (console_output && !dry_exec && fn.decl && !fn.body
+                && fn.decl->type == NodeTypes::NodeFunctionDeclaration
+                && static_cast<struct NodeFunctionDeclaration*>(fn.decl)->is_extern) {
+            if (fn.name == "lumen_stream_write" && args.size() == 1) {
+                Value value = maybeAutoGet(args.front(), context, call->open_token);
+                *console_output << formatLive(value, context).to_utf8();
+                return new_null();
+            }
+            if (fn.name == "lumen_stream_flush" && args.empty()) {
+                console_output->flush();
+                return new_null();
+            }
+        }
 
         // Возвращаемый тип метода структуры реифицируем под конкретный вызов:
         // resolve_function_call знает только generic-имена функции, а имена
@@ -7022,7 +7025,7 @@ recv_value = execute(ma->l_node, context);
 
         // бюджет вызовов исчерпан: прекращаем глубокий прогон, отдаём нейтральное
         // значение объявленного типа (лучше, чем продолжать экспоненциальную рекурсию)
-        if (call_budget_exhausted || --call_budget < 0) {
+        if ((!interpret_mode || dry_exec || eval_budget_shared) && (call_budget_exhausted || --call_budget < 0)) {
             call_budget_exhausted = true;
             any_budget_hit = true;
             if (!call_budget_warned) {
@@ -7117,6 +7120,9 @@ recv_value = execute(ma->l_node, context);
                 pv = new_null();
             }
             Type wt = (pi < rc.param_types.size()) ? rc.param_types[pi] : Ty::Any;
+            if (std::find(pa.modifiers.begin(), pa.modifiers.end(), "ref") == pa.modifiers.end())
+                lumen_rules::adapt(pv, wt, pi < afp.size() && afp[pi] >= 0 && size_t(afp[pi]) < argNodes.size()
+                    ? argNodes[afp[pi]] : pa.default_value);
             ContextObject po(pa.name, pv, wt);
             for (size_t mi = 0; mi < pa.modifiers.size(); ++mi) {
                 if (pa.modifiers[mi] == "const")    po.modifiers.Const   = true;
@@ -7147,7 +7153,10 @@ recv_value = execute(ma->l_node, context);
                     }
                     // ресивер метода: ref self адресует ЖИВУЮ ячейку владельца
                     if (struct_method_call && pi == 0) {
-                        if (recv_owner) po.addr = recv_owner->addr;
+                        if (recv_owner) {
+                            po.addr = recv_owner->addr;
+                            po.modifiers.Const |= recv_owner->modifiers.Const;
+                        }
                         continue;
                     }
                     // Модификаторы ОБЪЯВЛЕНИЯ аргумента едут вместе с
@@ -7302,9 +7311,11 @@ recv_value = execute(ma->l_node, context);
         // по пути (writePathValue), чтобы мутация «прилипла» в поле структуры.
         if (struct_method_call && !recv_self_name.empty() && !call_self_temp
             && call_ctx.has_variable_local(recv_self_name)) {
-            Value mutated = call_ctx.get_variable_local(recv_self_name).value;
+            auto& self = call_ctx.get_variable_local(recv_self_name);
+            Value mutated = self.value;
             if (recv_owner) {
                 recv_owner->value = mutated;
+                finishRefFields(self, recv_owner);
             } else if (recv_member_node) {
                 writePathValue(recv_member_node, context, mutated, call->close_token);
             }
@@ -7316,12 +7327,17 @@ recv_value = execute(ma->l_node, context);
         for (auto& rb : ref_writebacks) {
             Node* targ = rb.second;
             if (!call_ctx.has_variable_local(rb.first)) continue;
-            Value mutated = call_ctx.get_variable_local(rb.first).value;
+            auto& param = call_ctx.get_variable_local(rb.first);
+            Value mutated = param.value;
             // const-аргумент теперь можно передать как ref (чтобы mod() видел его
             // модификаторы), но писать обратно в const-ячейку нельзя — даже
             // запись того же значения считалась бы нарушением.
             if (targ && !pathRootIsConst(targ, context, true))
                 writePathValue(targ, context, mutated, call->close_token);
+            while (targ && targ->type == NodeTypes::NodeScope)
+                targ = static_cast<struct NodeScope*>(targ)->node;
+            if (targ && targ->type == NodeTypes::NodeVariable && ref_field_slots.count(&param))
+                finishRefFields(param, structOwnerFor(targ, context));
         }
 
         // РЎС‚РµРє РІС‹Р·РѕРІР°: РµСЃР»Рё РїСЂРё РёСЃРїРѕР»РЅРµРЅРёРё С‚РµР»Р° РїРѕСЏРІРёР»РёСЃСЊ РѕС€РёР±РєРё вЂ” РїСЂРёРєР»РµРёРІР°РµРј

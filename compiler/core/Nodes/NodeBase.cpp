@@ -1,4 +1,6 @@
 #pragma once
+#include <memory>
+struct Token;
 
 enum NodeTypes {
     NodeNumber,
@@ -96,6 +98,7 @@ constexpr NodeOperation ST = NodeOperation::STMT;
 struct Node {
     NodeTypes type;
     NodeOperation op;
+    std::shared_ptr<Token> statement_token; // Only statement roots need a diagnostic anchor.
     Node(NodeTypes type, NodeOperation op): type(type), op(op) {};
     virtual ~Node() = default;
 };

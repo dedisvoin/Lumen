@@ -1,3 +1,31 @@
+// Shared by the compiler and standalone generated programs. Keep this
+// section independent of Box and the AST so lumen_rt.h remains portable.
+#ifndef LUMEN_NUMERIC_RULES
+#define LUMEN_NUMERIC_RULES
+#include <string_view>
+namespace lumen_rules {
+inline int intWidth(std::string_view t) {
+    return t=="i8" ? 8 : t=="i16" ? 16 : t=="i32" ? 32 : t=="i64" ? 64 : 0;
+}
+inline int precision(std::string_view t) {
+    return t=="f16" ? 11 : t=="f32" ? 24 : t=="f64" ? 53 : 0;
+}
+inline bool numeric(std::string_view from, std::string_view to, bool literal=false, long long value=0) {
+    int a = intWidth(from), b = intWidth(to);
+    if (a && b) {
+        if (a <= b) return true;
+        const long long bound = 1LL << (b-1);
+        return literal && value >= -bound && value < bound;
+    }
+    int mantissa = precision(to);
+    if (!mantissa) return false;
+    if (a) return a-1 <= mantissa;
+    return precision(from) && precision(from) <= mantissa;
+}
+}
+#endif
+
+#ifndef LUMEN_NUMERIC_ONLY
 #pragma once
 
 #include <string>
@@ -160,6 +188,9 @@ struct Box {
 
     std::string  tname;
     std::string  ftype;   // P2-14: сигнатура функции-значения для typeof()
+    struct Contract { std::string type; bool immutable; };
+    std::shared_ptr<const Contract> contract;
+    bool integer_literal = false;
     std::string  dtype;   // объявленный тип аргумента, принесённый в ref-параметр (typeis)
     std::string  rtype;   // реифицированное имя generic-структуры ("Number[f64]") для typeof;
                           // tname остаётся базовым ("Number") для object(...), дюндеров и static-полей
@@ -366,6 +397,10 @@ static inline Box value_copy(const Box& src, int depth) {
 }
 
 static inline Box value_copy(Box&& src, int depth) {
+    if (!depth) {
+        src.contract.reset();
+        src.integer_literal = false;
+    }
     if (depth > kMaxAliasDepth) return std::move(src);
     if (src.t == Box::T_STRUCT) {
         if (src.sm) {
@@ -464,7 +499,12 @@ static inline long long var_ptr_addr(Box& b) {
 static inline bool is_fieldptr(const Box& v) { return v.t == Box::T_PTR && v.heap && !v.s.empty(); }
 static inline Box fieldptr(Box& owner, const std::string& name) {
     static long long seq = 0;   // каждый & - свой адрес, как слоты VirtualHeap в интерпретаторе
-    Box v; v.t = Box::T_PTR; v.heap = std::shared_ptr<Box>(&owner, [](Box*){});
+    Box v; v.t = Box::T_PTR;
+    // Обёртка ref self живёт только до возврата из метода. Сохраняем
+    // саму ссылку на владельца или путь к нему для индексного алиаса.
+    if (owner.t == Box::T_REF) v.heap = owner.sp;
+    else if (owner.t == Box::T_REFI) v.heap = std::make_shared<Box>(refalias(owner));
+    else v.heap = refcell_ptr(owner);
     v.s = name; v.refi = ++seq;
     v.addr = FIELD_PTR_BASE + v.refi;
     return v;
@@ -1361,6 +1401,7 @@ static const std::vector<BuiltinUnionDef>& builtin_unions() {
 }
 
 static inline bool tag_accepts(Ctx& ctx, const std::string& pt, const std::string& at) {
+    if (pt.find('|') != std::string::npos && typcontains(pt, at)) return true;
     const Box* ty = ctx.find(pt);
     if (ty && ty->t == Box::T_TYPE) return typcontains(ty->s, at);
     // Встроенные union-псевдонимы доступны и без `std/Typing.lm`
@@ -1633,6 +1674,12 @@ static inline Box op_dispatch(char op, Ctx& ctx, Box l, Box r) {
     bool isCmp = (op == 'e' || op == 'n' || op == '<' || op == '>' || op == 'L' || op == 'G');
     return isCmp ? cmp(op, l, r) : bin(op, l, r);
 }
+
+// Инициализация полей по порядку важна для cout << i++ << i++.
+struct ShiftOperands { Box left, right; };
+static inline Box shift_left(Ctx& ctx, ShiftOperands operands) {
+    return op_dispatch('l', ctx, std::move(operands.left), std::move(operands.right));
+}
 // sizeof c диспетчеризацией __sizeof__
 static inline Box szof_dispatch(Ctx& ctx, Box v) {
     v = derefval(v);
@@ -1795,6 +1842,7 @@ static inline Box typunion(const Box& a, const Box& b) {
     std::vector<std::string> unique;
     std::vector<std::string> unique_keys;
     for (auto& p : parts) {
+        if (p == "any") return Box::typ("any");
         std::string key = canonical_type_name(p);
         bool dup = false;
         for (auto& u : unique_keys) if (u == key) { dup = true; break; }
@@ -1847,6 +1895,48 @@ static inline bool cast_primitive_name(const std::string& tn) {
 // если у структуры есть метод (зеркало DeepAnalizer NodeCast). Неизвестная
 // динамическая цель (generic-параметр вроде "T"/"P") — тождество, как возврат lv
 // интерпретатором после INVALID_CAST.
+static inline Box literal_arg(Box v) {
+    v.integer_literal = true;
+    return v;
+}
+
+static inline Box checked(Box v, const std::string& type, bool literal = false) {
+    if (type.empty() || type == "any" || type == "auto") return v;
+    if (type.rfind("Array[", 0) == 0 && type.back() == ']') {
+        if (v.t != Box::T_ARR) rt_fatal("Type mismatch: expected " + type + ", got " + tyname(v));
+        auto elem = type.substr(6, type.size() - 7);
+        int depth = 0;
+        for (size_t i = 0; i < elem.size(); ++i) {
+            if (elem[i] == '[' || elem[i] == '(') ++depth;
+            else if (elem[i] == ']' || elem[i] == ')') --depth;
+            else if (!depth && elem[i] == ',') { elem.resize(i); break; }
+        }
+        auto constraint = std::make_shared<Box::Contract>(Box::Contract{elem, false});
+        for (auto& item : v.items) {
+            if (item.t == Box::T_REF || item.t == Box::T_REFI) continue;
+            item = checked(std::move(item), elem);
+            item.contract = constraint;
+        }
+        return v;
+    }
+    const auto actual = tyname(v);
+    if (typcontains(type, actual)) return v;
+    auto arms = split_union_top(type);
+    // Generic names and structural types are resolved by the frontend.
+    for (const auto& arm : arms)
+        if (!cast_primitive_name(arm) && arm != "Null") return v;
+    for (const auto& arm : arms)
+        if (lumen_rules::numeric(actual, arm, literal, v.i)) return cast(v, arm);
+    rt_fatal("Type mismatch: expected " + type + ", got " + actual);
+}
+
+static inline Box bind_value(Box v, std::string type, bool immutable, bool literal) {
+    if (type == "auto") type = tyname(v);
+    v = checked(std::move(v), type, literal);
+    v.contract = std::make_shared<Box::Contract>(Box::Contract{std::move(type), immutable});
+    return v;
+}
+
 static inline Box cast_dispatch(Ctx& ctx, Box v, Box target) {
     v = derefval(v);
     std::string tn = typename_of(target);
@@ -1968,6 +2058,7 @@ static inline Box assign_dispatch(Ctx& ctx, Box& v, Box val);
 // живую ячейку по ссылке: элементы массива/кортежа меняются в-месте, а не в копии.
 static inline Box setindex_dispatch(Ctx& ctx, Box& v, Box idx, Box val) {
     // Значение на границе: ссылки разворачиваются, структуры/массивы копируются.
+    bool literal = val.integer_literal;
     val = value_of(std::move(val));
     Box* target = lvalue_cell(v);
     if (target->t == Box::T_STRUCT) {
@@ -1996,7 +2087,10 @@ static inline Box setindex_dispatch(Ctx& ctx, Box& v, Box idx, Box val) {
             }
             // элемент — живой алиас (ref-массив: `{a_ref, b_ref}`): запись идёт
             // сквозь ссылку в общую ячейку, алиас в массиве сохраняется.
+            val.integer_literal = literal;
             if (Box* c = ref_target_cell(cell)) return assign_dispatch(ctx, *c, std::move(val));
+            if (cell.contract) return assign_dispatch(ctx, cell, std::move(val));
+            val.integer_literal = false;
             cell = std::move(val);
         }
     }
@@ -2042,7 +2136,13 @@ static inline Box setindex_chain(Ctx& ctx, Box&& base, const std::vector<Box>& i
 static inline Box assign_dispatch(Ctx& ctx, Box& v, Box val) {
     // Значение на границе: верхняя ссылка разворачивается, структуры/массивы
     // копируются, вложенные ref-поля остаются алиасами.
+    bool literal = val.integer_literal;
     val = value_of(std::move(val));
+    if (v.contract) {
+        if (v.contract->immutable) rt_fatal("Cannot reassign const binding");
+        val = checked(std::move(val), v.contract->type, literal);
+        val.contract = v.contract;
+    }
     Box* target = &v;
     bool guarded = false;
     if (target->t == Box::T_STRUCT) {
@@ -2193,3 +2293,5 @@ static inline Box foreach_size(Ctx& ctx, Box& stored) {
 }
 
 } // namespace rt
+
+#endif // LUMEN_NUMERIC_ONLY

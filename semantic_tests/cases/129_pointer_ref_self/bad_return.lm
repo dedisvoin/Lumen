@@ -1,0 +1,10 @@
+// @name: a called method returning *auto must return a pointer
+// @run: both
+// @error: Return type mismatch
+
+struct Item {
+    let n;
+    fn get(ref self) -> *auto : ret 42;
+}
+let item = Item{n: 1};
+let p = item.get();

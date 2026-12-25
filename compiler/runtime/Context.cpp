@@ -37,6 +37,8 @@ struct ContextObject {
     CtxObjectIdentifier identifier;
     Value value;
     Type wait_type = Ty::Null;
+    bool soft_annotation = false;
+    bool explicit_binding_type = false;
     Modifiers modifiers;
     uint64_t addr = 0;
     // настоящее объявление типа (встроенный `i32`, generic-bound T и т.п.),

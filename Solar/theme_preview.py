@@ -14,7 +14,7 @@ ThemePreview — настоящее превью темы: read-only редак�
 
 from typing import Optional
 
-from PyQt6.QtCore import QEvent, QPoint, QRect, QRectF, Qt
+from PyQt6.QtCore import QEvent, QPoint, QRect, QRectF, Qt, QTimer
 from PyQt6.QtGui import QColor, QFont, QFontMetrics, QGuiApplication, QPainter
 from PyQt6.QtWidgets import QComboBox, QFrame, QMenu, QVBoxLayout, QWidget
 from PyQt6.Qsci import QsciScintilla
@@ -268,13 +268,23 @@ class ThemePreview(QFrame):
         editor.SendScintilla(SCI_INDICATORFILLRANGE, self._pos(16, 8), 2)
 
 
-_SAMPLE = """// time.lm
-fn hours(d: i64) -> i64 : {
-    ret d * 24;
+_SAMPLE = """// Weekly schedule
+fn hours(days: i64, daily: i64) -> i64 : {
+    ret days * daily;
 }
 
-echo "Hours in a week";
-echo hours(7);"""
+const let limit: i64 = 40;
+let project = "Solar";
+let total = hours(5, 6);
+
+out project, " / ", total;
+outln " hours";
+if (total < limit) {
+    out "Free hours: ";
+    outln limit - total;
+} else {
+    outln "Schedule full";
+}"""
 
 
 class ThemePreviewPopup(QWidget):
@@ -282,6 +292,7 @@ class ThemePreviewPopup(QWidget):
 
     _HEADER = 40
     _GAP = 8
+    _PREFERRED_WIDTH = 480
 
     def __init__(self, manager: ThemeManager, owner: QMenu | QComboBox):
         super().__init__(owner, Qt.WindowType.ToolTip |
@@ -311,6 +322,8 @@ class ThemePreviewPopup(QWidget):
         ed.setMarginWidth(1, 0)
         ed.setMarginLineNumbers(0, True)
         ed.setMarginWidth(0, 27)
+        ed.SendScintilla(SCI_SETVSCROLLBAR, 0)
+        ed.SendScintilla(SCI_SETHSCROLLBAR, 0)
         ed.setMarginsFont(QFont(code_font_family(), 9))
         ed.setCaretWidth(0)
         ed.setCaretLineVisible(True)
@@ -322,7 +335,7 @@ class ThemePreviewPopup(QWidget):
         self._lexer = LumenLangLexer(ed)
         ed.setLexer(self._lexer)
         ed.setText(_SAMPLE)
-        ed.setCursorPosition(2, 0)
+        ed.setCursorPosition(7, 0)
         ed.setReadOnly(True)
         self.editor = ed
 
@@ -367,26 +380,53 @@ class ThemePreviewPopup(QWidget):
             self._lexer.setPaper(paper, -1)
             metrics = QFontMetrics(self._lexer.font(self._lexer.STYLE_DEFAULT))
             code_width = max(map(metrics.horizontalAdvance, _SAMPLE.splitlines()))
-            width = max(320, code_width + 68)
-            height = ed.SendScintilla(SCI_TEXTHEIGHT, 0) * ed.lines()
-            ed.setGeometry(6, self._HEADER + 6, width - 12, height)
-            ed.SendScintilla(SCI_SETXOFFSET, 0)
-            self.resize(width, self._HEADER + height + 16)
+            self._preferred_width = max(self._PREFERRED_WIDTH, code_width + 76)
             self.update()
 
         anchor = source.mapToGlobal(item.center())
         screen = QGuiApplication.screenAt(anchor) or source.screen()
         bounds = screen.availableGeometry()
         frame = source.window().frameGeometry()
-        x = frame.right() + 1 + self._GAP
-        left = frame.left() - self.width() - self._GAP
-        if x + self.width() > bounds.right() + 1:
-            if left >= bounds.left() or anchor.x() > bounds.center().x():
-                x = left
+        right_space = bounds.right() - frame.right() - self._GAP
+        left_space = frame.left() - bounds.left() - self._GAP
+        width = min(self._preferred_width, max(left_space, right_space), bounds.width())
+        if width < 180:
+            self.hide()
+            return
+        ed = self.editor
+        ed.setWrapMode(QsciScintilla.WrapMode.WrapWord if width < self._preferred_width
+                       else QsciScintilla.WrapMode.WrapNone)
+        ed.setGeometry(6, self._HEADER + 6, width - 12, ed.height())
+        rows = sum(ed.SendScintilla(ed.SCI_WRAPCOUNT, i) for i in range(ed.lines()))
+        height = min(ed.SendScintilla(SCI_TEXTHEIGHT, 0) * rows,
+                     bounds.height() - self._HEADER - 16)
+        ed.resize(width - 12, height)
+        ed.setFirstVisibleLine(0)
+        ed.SendScintilla(SCI_SETXOFFSET, 0)
+        self.resize(width, self._HEADER + height + 16)
+        if right_space >= width:
+            x = frame.right() + 1 + self._GAP
+        else:
+            x = frame.left() - width - self._GAP
         y = anchor.y() - self.height() // 2
         self.move(max(bounds.left(), min(x, bounds.right() - self.width() + 1)),
                   max(bounds.top(), min(y, bounds.bottom() - self.height() + 1)))
-        self.show()
+        if not self.isVisible():
+            self.show()
+            # Qt finalizes menu geometry and Scintilla's wrap counts on show.
+            QTimer.singleShot(0, self._refresh_position)
+
+    def _refresh_position(self):
+        if not self.isVisible():
+            return
+        if isinstance(self._owner, QMenu):
+            action = self._owner.activeAction()
+            if action is not None:
+                self._menu_hovered(action)
+        else:
+            row = self._owner.view().currentIndex().row()
+            if row >= 0:
+                self._combo_highlighted(row)
 
     def paintEvent(self, event):
         tc = self._colors

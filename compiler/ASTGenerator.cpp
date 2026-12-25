@@ -55,13 +55,31 @@
 
 #include "utils/TerminalStyle.cpp"
 #include "core/ErrorBase.cpp"
+#include <memory>
+#include <utility>
 
 #pragma once
 
 using AbstractTreeT = std:: vector<Node*>;
 
 
+#include <map>
 struct ASTGenerator final {
+    // Optional source anchors for LSP. Keep the first token even for -(x + y).
+    std::map<Node*, size_t>* argumentStarts = nullptr;
+
+    // A document snapshot owns even discarded nodes from error recovery.
+    // CLI callers keep their existing raw AST lifetime.
+    using Storage = std::vector<std::unique_ptr<Node>>;
+    Storage* storage = nullptr;
+    template<class T, class... Args>
+    T* makeNode(Args&&... args) {
+        auto node = std::make_unique<T>(std::forward<Args>(args)...);
+        if (!storage) return node.release();
+        auto* raw = node.get();
+        storage->push_back(std::move(node));
+        return raw;
+    }
 
     bool debug_mode;
     Walker walker;
@@ -123,7 +141,7 @@ struct ASTGenerator final {
         auto operand = parseExpression();
         if (!operand)
             reportError(SYNTAX_ERRORS::EXPECTED_EXPRESSION(walker.safeGet()));
-        auto node = new struct NodeScope(operand);
+        auto node = makeNode<struct NodeScope>(operand);
         if (!walker.CheckType(TokenTypes::BRACE_RIGHT)) {
             reportError(SYNTAX_ERRORS::MISSING_CLOSING(walker.safeGet(), "(", ")"));
         } else {
@@ -137,31 +155,31 @@ struct ASTGenerator final {
             auto token = walker.safeGet();
             if (NodeNumber::isCorrectNumber(token.value)) {
                 walker.Next();
-                return new struct NodeNumber(token.value);
+                return makeNode<struct NodeNumber>(token.value);
             } else {
                 error_container.addError(SYNTAX_ERRORS::INVALID_NUMBER_FORMAT(token));
                 walker.Next();
-                return new struct NodeNumber(0);
+                return makeNode<struct NodeNumber>(0);
             }
         } else if (walker.CheckType(TokenTypes::BRACE_LEFT)) {
             return parseScope();
         } else if (walker.CheckType(TokenTypes::LITERAL)) {
             auto token = walker.safeGet();
             walker.Next();
-            return new struct NodeVariable(token.value, token);
+            return makeNode<struct NodeVariable>(token.value, token);
         } else if (walker.CheckType(TokenTypes::STRING)) {
             auto token = walker.safeGet();
             walker.Next();
             if (token.is_char && token.value.size() != 1)
                 error_container.addError(SYNTAX_ERRORS::INVALID_CHAR_LITERAL(token, int(token.value.size())));
-            return new struct NodeString(token.value, token.is_char);
+            return makeNode<struct NodeString>(token.value, token.is_char);
         } else if (walker.Check(TokenTypes::KEYWORD, "true") || walker.Check(TokenTypes::KEYWORD, "false")) {
             bool v = walker.safeGet().value == "true";
             walker.Next();
-            return new struct NodeBool(v);
+            return makeNode<struct NodeBool>(v);
         } else if (walker.Check(TokenTypes::KEYWORD, "null")) {
             walker.Next();
-            return new struct NodeNull();
+            return makeNode<struct NodeNull>();
         } else if (walker.Check(TokenTypes::KEYWORD, "Func")) {
             return parseFunctionType();
         } else if (walker.Check(TokenTypes::KEYWORD, "Tuple")) {
@@ -172,7 +190,7 @@ struct ASTGenerator final {
             // bare `Tuple[...]` — обычная индексация type-значения
             auto tok = walker.safeGet();
             walker.Next();
-            return new struct NodeVariable(tok.value, tok);
+            return makeNode<struct NodeVariable>(tok.value, tok);
         } else if (walker.Check(TokenTypes::KEYWORD, "Array")) {
             if (walker.Check(TokenTypes::OPERATOR, ":", 1)
                 && walker.CheckType(TokenTypes::BRACE_LEFT_RECT, 2))
@@ -180,7 +198,7 @@ struct ASTGenerator final {
             // bare `Array[...]` — обычная индексация type-значения
             auto tok = walker.safeGet();
             walker.Next();
-            return new struct NodeVariable(tok.value, tok);
+            return makeNode<struct NodeVariable>(tok.value, tok);
         } else if (walker.Check(TokenTypes::KEYWORD, "lambda")) {
             return parseLambda();
         } else if (walker.Check(TokenTypes::KEYWORD, "new")) {
@@ -224,7 +242,7 @@ struct ASTGenerator final {
         else
             walker.Next();
 
-        return new struct NodeArray(elements);
+        return makeNode<struct NodeArray>(elements);
     }
 
     Node* parseFunctionType() {
@@ -235,7 +253,7 @@ struct ASTGenerator final {
         // функция-значение, замыкание или структура с методом __call__.
         // Детализированная форма Func[...](...) -> ... разбирается ниже.
         if (!walker.CheckType(TokenTypes::BRACE_LEFT_RECT))
-            return new struct NodeVariable("Func", fn_token);
+            return makeNode<struct NodeVariable>("Func", fn_token);
 
         // заголовок [ ... ] — генерик-аргументы типа (новый синтаксис) либо
         // тип-параметры (старый синтаксис Func[P, ...] -> R без '(')
@@ -281,13 +299,13 @@ struct ASTGenerator final {
         suppress_struct_literals = true;   // `-> Array[i64, 2] {…}`: `{` — тело/литерал
         if (walker.Check(TokenTypes::OPERATOR, "-") && !walker.isEnd() && walker.safeGet(1).value == ">") {
             walker.Next(); walker.Next(); // съедаем ->
-            return_type = parseExpression();
+            return_type = parseAnnotation();
             if (!return_type)
                 reportError(SYNTAX_ERRORS::WAITING_TYPE_EXPRESSION(walker.safeGet()));
         }
         suppress_struct_literals = saved_suppress;
 
-        return new struct NodeFunctionType(generics, params, return_type);
+        return makeNode<struct NodeFunctionType>(generics, params, return_type);
     }
 
     Node* parseTupleType(bool colon_marked = false) {
@@ -324,7 +342,7 @@ struct ASTGenerator final {
         else
             walker.Next();
 
-        auto* tt = new struct NodeTupleType(types);
+        auto* tt = makeNode<struct NodeTupleType>(types);
 
         // `Tuple[T, U]{…}` / `Tuple:[T, U]{…}` — конструктор: типы элементов и
         // позиционная раскладка берутся из `Tuple[…]`, тело — список элементов.
@@ -381,7 +399,7 @@ struct ASTGenerator final {
             // пустой Array[] недопустим: element-тип обязателен (type_expr)
             reportError(SYNTAX_ERRORS::ARRAY_REQUIRES_TYPE(walker.safeGet()));
         } else {
-            element_type = parseExpression();
+            element_type = parseAnnotation();
             if (!element_type)
                 reportError(SYNTAX_ERRORS::WAITING_TYPE_EXPRESSION(walker.safeGet()));
             if (walker.Check(TokenTypes::OPERATOR, ",")) {
@@ -397,7 +415,7 @@ struct ASTGenerator final {
         else
             walker.Next();
 
-        auto* at = new struct NodeArrayType(element_type, count, count_token);
+        auto* at = makeNode<struct NodeArrayType>(element_type, count, count_token);
 
         // `Array[T, N]{…}` — конструктор: тип элемента и длина берутся из
         // `Array[…]`, тело — позиционный список элементов. Без '{' остаётся
@@ -473,7 +491,7 @@ struct ASTGenerator final {
                         reportError(SYNTAX_ERRORS::EXPECTED_EXPRESSION(walker.safeGet()));
                 } else {
                     // шорткат { x } — поле из одноимённой переменной
-                    value = new struct NodeVariable(fname, nameTok);
+                    value = makeNode<struct NodeVariable>(fname, nameTok);
                 }
                 inits.push_back(StructFieldInit{fname, nameTok, value});
                 if (walker.Check(TokenTypes::OPERATOR, ",")) {
@@ -489,7 +507,7 @@ struct ASTGenerator final {
             reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), "}"));
         else
             walker.Next();
-        return new struct NodeStructLiteral(base, gen_args, std::move(inits), openTok,
+        return makeNode<struct NodeStructLiteral>(base, gen_args, std::move(inits), openTok,
                                             closeTok, colon_marked, marker_token);
     }
 
@@ -528,7 +546,7 @@ struct ASTGenerator final {
                 }
                 Token mtok = (right->type == NodeTypes::NodeVariable)
                     ? static_cast<struct NodeVariable*>(right)->token : Token();
-                node = new struct NodeBinaryScopeResolution(node, right, mtok);
+                node = makeNode<struct NodeBinaryScopeResolution>(node, right, mtok);
                 continue;
             }
             // Явный маркер специализации: `f:[T](args)`, `f:<x, y>[T](args)` или
@@ -599,15 +617,17 @@ struct ASTGenerator final {
                                 reportError(SYNTAX_ERRORS::EXPECTED_EXPRESSION(walker.safeGet()));
                                 break;
                             }
-                            args.push_back(new struct NodeNamedArgument(nameTok.value, nameTok, val));
+                            args.push_back(makeNode<struct NodeNamedArgument>(nameTok.value, nameTok, val));
                             saw_named = true;
                         } else {
                             if (saw_named) {
                                 reportError(SYNTAX_ERRORS::POSITIONAL_AFTER_NAMED_ARG(walker.safeGet()));
                                 break;
                             }
+                            const size_t start = walker.index;
                             Node* a = parseExpression();
                             if (!a) break;
+                            if (argumentStarts) argumentStarts->emplace(a, start);
                             args.push_back(a);
                         }
                         if (walker.Check(TokenTypes::OPERATOR, ",")) {
@@ -625,7 +645,7 @@ struct ASTGenerator final {
                     walker.Next();
                 Token calleeTok = (node->type == NodeTypes::NodeVariable)
                     ? static_cast<struct NodeVariable*>(node)->token : openTok;
-                node = new struct NodeFunctionCall(node, args, pending_generics, openTok, closeTok,
+                node = makeNode<struct NodeFunctionCall>(node, args, pending_generics, openTok, closeTok,
                                                    genOpenTok, genCloseTok, calleeTok,
                                                    std::move(pending_param_names), pending_names_open);
                 pending_generics.clear();
@@ -642,9 +662,9 @@ struct ASTGenerator final {
                     break;
                 }
                 Token mtok = walker.safeGet();
-                auto right = new struct NodeVariable(mtok.value, mtok);
+                auto right = makeNode<struct NodeVariable>(mtok.value, mtok);
                 walker.Next();
-                node = new struct NodeMemberAccess(node, right, mtok);
+                node = makeNode<struct NodeMemberAccess>(node, right, mtok);
                 continue;
             }
             if (walker.CheckType(TokenTypes::BRACE_LEFT_RECT)) {
@@ -687,7 +707,7 @@ struct ASTGenerator final {
                     // передаём аргументы в parseStructLiteralBody на следующем шаге.
                     if (!followed_by_call
                         && (!followed_by_curly || suppress_struct_literals)) {
-                        node = new struct NodeGenericFnValue(node, idx, genOpenTok,
+                        node = makeNode<struct NodeGenericFnValue>(node, idx, genOpenTok,
                                                              std::move(pending_param_names),
                                                              pending_names_open);
                         colon_generic = false;
@@ -713,7 +733,7 @@ struct ASTGenerator final {
                         reportError(SYNTAX_ERRORS::EXPECTED_EXPRESSION(walker.safeGet()));
                         break;
                     }
-                    node = new struct NodeArrayAccess(node, idx, genOpenTok);
+                    node = makeNode<struct NodeArrayAccess>(node, idx, genOpenTok);
                     pending_colon_generics = false;
                     pending_marker_token = Token();
                 }
@@ -723,13 +743,13 @@ struct ASTGenerator final {
             if (walker.Check(TokenTypes::OPERATOR, "+") && walker.safeGet(1).value == "+") {
                 Token op = walker.safeGet();
                 walker.Next(); walker.Next();
-                node = new struct NodeUnaryPostfixIncrement(node, op);
+                node = makeNode<struct NodeUnaryPostfixIncrement>(node, op);
                 continue;
             }
             if (walker.Check(TokenTypes::OPERATOR, "-") && walker.safeGet(1).value == "-") {
                 Token op = walker.safeGet();
                 walker.Next(); walker.Next();
-                node = new struct NodeUnaryPostfixDecrement(node, op);
+                node = makeNode<struct NodeUnaryPostfixDecrement>(node, op);
                 continue;
             }
             // постфиксный ? : развернуть через __get__, если метод есть.
@@ -738,7 +758,7 @@ struct ASTGenerator final {
             if (walker.Check(TokenTypes::OPERATOR, "?") && multiCharOperator() != "??") {
                 Token op = walker.safeGet();
                 walker.Next();
-                node = new struct NodePostfixUnwrap(node, op);
+                node = makeNode<struct NodePostfixUnwrap>(node, op);
                 continue;
             }
             break;
@@ -756,11 +776,11 @@ struct ASTGenerator final {
                 walker.Next();
                 Node* dec = parseUnaryExpression();
                 if (!dec) reportError(SYNTAX_ERRORS::MISSING_OPERAND(walker.safeGet(), "--"));
-                return new struct NodeUnaryPrefixDecrement(dec, op);
+                return makeNode<struct NodeUnaryPrefixDecrement>(dec, op);
             }
             operand = parseUnaryExpression();
             if (!operand) reportError(SYNTAX_ERRORS::MISSING_OPERAND(walker.safeGet(), "-"));
-            return new struct NodeUnaryMinus(operand, op);
+            return makeNode<struct NodeUnaryMinus>(operand, op);
         } else if (walker.Check(TokenTypes::OPERATOR, "+")) {
             walker.Next();
             // префиксный ++ : два подряд идущих токена "+"
@@ -768,36 +788,36 @@ struct ASTGenerator final {
                 walker.Next();
                 Node* inc = parseUnaryExpression();
                 if (!inc) reportError(SYNTAX_ERRORS::MISSING_OPERAND(walker.safeGet(), "++"));
-                return new struct NodeUnaryPrefixIncrement(inc, op);
+                return makeNode<struct NodeUnaryPrefixIncrement>(inc, op);
             }
             operand = parseUnaryExpression();
             if (!operand) reportError(SYNTAX_ERRORS::MISSING_OPERAND(walker.safeGet(), "+"));
-            return new struct NodeUnaryPlus(operand, op);
+            return makeNode<struct NodeUnaryPlus>(operand, op);
         } else if (walker.Check(TokenTypes::OPERATOR, "!")) {
             walker.Next();
             operand = parseUnaryExpression();
             if (!operand) reportError(SYNTAX_ERRORS::MISSING_OPERAND(walker.safeGet(), "!"));
-            return new struct NodeUnaryNegation(operand, op);
+            return makeNode<struct NodeUnaryNegation>(operand, op);
         } else if (walker.Check(TokenTypes::OPERATOR, "?")) {
             walker.Next();
             operand = parseUnaryExpression();
             if (!operand) reportError(SYNTAX_ERRORS::MISSING_OPERAND(walker.safeGet(), "?"));
-            return new struct NodeUnaryNegation(operand, op);
+            return makeNode<struct NodeUnaryNegation>(operand, op);
         } else if (walker.Check(TokenTypes::OPERATOR, "*")) {
             walker.Next();
             operand = parseUnaryExpression();
             if (!operand) reportError(SYNTAX_ERRORS::MISSING_OPERAND(walker.safeGet(), "*"));
-            return new struct NodeUnaryDereference(operand, op);
+            return makeNode<struct NodeUnaryDereference>(operand, op);
         } else if (walker.Check(TokenTypes::OPERATOR, "~")) {
             walker.Next();
             operand = parseUnaryExpression();
             if (!operand) reportError(SYNTAX_ERRORS::MISSING_OPERAND(walker.safeGet(), "~"));
-            return new struct NodeUnaryBitwiseNot(operand, op);
+            return makeNode<struct NodeUnaryBitwiseNot>(operand, op);
         } else if (walker.Check(TokenTypes::OPERATOR, "&") && multiCharOperator() != "&&") {
             walker.Next();
             operand = parseUnaryExpression();
             if (!operand) reportError(SYNTAX_ERRORS::MISSING_OPERAND(walker.safeGet(), "&"));
-            return new struct NodeUnaryAddressOf(operand, op);
+            return makeNode<struct NodeUnaryAddressOf>(operand, op);
         }
         return parsePostfixExpression();
     }
@@ -814,7 +834,7 @@ struct ASTGenerator final {
                 reportError(SYNTAX_ERRORS::MISSING_OPERAND(walker.safeGet(), "as"));
                 return l_operand;
             }
-            return new struct NodeCast(l_operand, r_operand, asTok);
+            return makeNode<struct NodeCast>(l_operand, r_operand, asTok);
         }
         return l_operand;
     }
@@ -835,7 +855,7 @@ struct ASTGenerator final {
                     reportError(SYNTAX_ERRORS::MISSING_OPERAND(walker.safeGet(), "*"));
                     break;
                 }
-                l_operand = new struct NodeBinaryMultiplicative(l_operand, r_operand, start, walker.safeGet(-1));
+                l_operand = makeNode<struct NodeBinaryMultiplicative>(l_operand, r_operand, start, walker.safeGet(-1));
             } else if (walker.Check(TokenTypes::OPERATOR, "/")) {
                 walker.Next();
                 auto r_operand = parseUnaryExpression();
@@ -843,7 +863,7 @@ struct ASTGenerator final {
                     reportError(SYNTAX_ERRORS::MISSING_OPERAND(walker.safeGet(), "/"));
                     break;
                 }
-                l_operand = new struct NodeBinaryDivision(l_operand, r_operand, start, walker.safeGet(-1));
+                l_operand = makeNode<struct NodeBinaryDivision>(l_operand, r_operand, start, walker.safeGet(-1));
             } else if (walker.Check(TokenTypes::OPERATOR, "%")) {
                 walker.Next();
                 auto r_operand = parseUnaryExpression();
@@ -851,7 +871,7 @@ struct ASTGenerator final {
                     reportError(SYNTAX_ERRORS::MISSING_OPERAND(walker.safeGet(), "%"));
                     break;
                 }
-                l_operand = new struct NodeBinaryRemainder(l_operand, r_operand, start, walker.safeGet(-1));
+                l_operand = makeNode<struct NodeBinaryRemainder>(l_operand, r_operand, start, walker.safeGet(-1));
             } else {
                 break;
             }
@@ -875,7 +895,7 @@ struct ASTGenerator final {
                     reportError(SYNTAX_ERRORS::MISSING_OPERAND(walker.safeGet(), "-"));
                     break;
                 }
-                l_operand = new struct NodeBinarySubtraction(l_operand, r_operand, start, walker.safeGet(-1));
+                l_operand = makeNode<struct NodeBinarySubtraction>(l_operand, r_operand, start, walker.safeGet(-1));
             } else if (walker.Check(TokenTypes::OPERATOR, "+")) {
                 walker.Next();
                 auto r_operand = parseMultiplicativeExpression();
@@ -883,7 +903,7 @@ struct ASTGenerator final {
                     reportError(SYNTAX_ERRORS::MISSING_OPERAND(walker.safeGet(), "+"));
                     break;
                 }
-                l_operand = new struct NodeBinaryAdditive(l_operand, r_operand, start, walker.safeGet(-1));
+                l_operand = makeNode<struct NodeBinaryAdditive>(l_operand, r_operand, start, walker.safeGet(-1));
             } else {
                 break;
             }
@@ -907,7 +927,7 @@ struct ASTGenerator final {
                     reportError(SYNTAX_ERRORS::MISSING_OPERAND(walker.safeGet(), "<<"));
                     break;
                 }
-                l_operand = new struct NodeBinaryShiftLeft(l_operand, r_operand, start, walker.safeGet(-1));
+                l_operand = makeNode<struct NodeBinaryShiftLeft>(l_operand, r_operand, start, walker.safeGet(-1));
             } else if (op == ">>") {
                 walker.Next(); walker.Next();
                 auto r_operand = parseAdditiveExpression();
@@ -915,7 +935,7 @@ struct ASTGenerator final {
                     reportError(SYNTAX_ERRORS::MISSING_OPERAND(walker.safeGet(), ">>"));
                     break;
                 }
-                l_operand = new struct NodeBinaryShiftRight(l_operand, r_operand, start, walker.safeGet(-1));
+                l_operand = makeNode<struct NodeBinaryShiftRight>(l_operand, r_operand, start, walker.safeGet(-1));
             } else {
                 break;
             }
@@ -936,32 +956,32 @@ struct ASTGenerator final {
                 walker.Next(); walker.Next();
                 auto r_operand = parseShiftExpression();
                 if (!r_operand) { reportError(SYNTAX_ERRORS::MISSING_OPERAND(walker.safeGet(), "==")); break; }
-                l_operand = new struct NodeBinaryEqual(l_operand, r_operand, start, walker.safeGet(-1));
+                l_operand = makeNode<struct NodeBinaryEqual>(l_operand, r_operand, start, walker.safeGet(-1));
             } else if (op == "!=") {
                 walker.Next(); walker.Next();
                 auto r_operand = parseShiftExpression();
                 if (!r_operand) { reportError(SYNTAX_ERRORS::MISSING_OPERAND(walker.safeGet(), "!=")); break; }
-                l_operand = new struct NodeBinaryNotEqual(l_operand, r_operand, start, walker.safeGet(-1));
+                l_operand = makeNode<struct NodeBinaryNotEqual>(l_operand, r_operand, start, walker.safeGet(-1));
             } else if (op == "<=") {
                 walker.Next(); walker.Next();
                 auto r_operand = parseShiftExpression();
                 if (!r_operand) { reportError(SYNTAX_ERRORS::MISSING_OPERAND(walker.safeGet(), "<=")); break; }
-                l_operand = new struct NodeBinaryLessEqual(l_operand, r_operand, start, walker.safeGet(-1));
+                l_operand = makeNode<struct NodeBinaryLessEqual>(l_operand, r_operand, start, walker.safeGet(-1));
             } else if (op == ">=") {
                 walker.Next(); walker.Next();
                 auto r_operand = parseShiftExpression();
                 if (!r_operand) { reportError(SYNTAX_ERRORS::MISSING_OPERAND(walker.safeGet(), ">=")); break; }
-                l_operand = new struct NodeBinaryGreaterEqual(l_operand, r_operand, start, walker.safeGet(-1));
+                l_operand = makeNode<struct NodeBinaryGreaterEqual>(l_operand, r_operand, start, walker.safeGet(-1));
             } else if (walker.Check(TokenTypes::OPERATOR, "<")) {
                 walker.Next();
                 auto r_operand = parseShiftExpression();
                 if (!r_operand) { reportError(SYNTAX_ERRORS::MISSING_OPERAND(walker.safeGet(), "<")); break; }
-                l_operand = new struct NodeBinaryLess(l_operand, r_operand, start, walker.safeGet(-1));
+                l_operand = makeNode<struct NodeBinaryLess>(l_operand, r_operand, start, walker.safeGet(-1));
             } else if (walker.Check(TokenTypes::OPERATOR, ">")) {
                 walker.Next();
                 auto r_operand = parseShiftExpression();
                 if (!r_operand) { reportError(SYNTAX_ERRORS::MISSING_OPERAND(walker.safeGet(), ">")); break; }
-                l_operand = new struct NodeBinaryGreater(l_operand, r_operand, start, walker.safeGet(-1));
+                l_operand = makeNode<struct NodeBinaryGreater>(l_operand, r_operand, start, walker.safeGet(-1));
             } else {
                 break;
             }
@@ -982,7 +1002,7 @@ struct ASTGenerator final {
                 walker.Next();
                 auto r_operand = parseComparisonExpression();
                 if (!r_operand) { reportError(SYNTAX_ERRORS::MISSING_OPERAND(walker.safeGet(), "&")); break; }
-                l_operand = new struct NodeBinaryBitwiseAnd(l_operand, r_operand, start, walker.safeGet(-1));
+                l_operand = makeNode<struct NodeBinaryBitwiseAnd>(l_operand, r_operand, start, walker.safeGet(-1));
             } else {
                 break;
             }
@@ -1002,7 +1022,7 @@ struct ASTGenerator final {
                 walker.Next();
                 auto r_operand = parseBitwiseAndExpression();
                 if (!r_operand) { reportError(SYNTAX_ERRORS::MISSING_OPERAND(walker.safeGet(), "^")); break; }
-                l_operand = new struct NodeBinaryBitwiseXor(l_operand, r_operand, start, walker.safeGet(-1));
+                l_operand = makeNode<struct NodeBinaryBitwiseXor>(l_operand, r_operand, start, walker.safeGet(-1));
             } else {
                 break;
             }
@@ -1023,7 +1043,7 @@ struct ASTGenerator final {
                 walker.Next();
                 auto r_operand = parseBitwiseXorExpression();
                 if (!r_operand) { reportError(SYNTAX_ERRORS::MISSING_OPERAND(walker.safeGet(), "|")); break; }
-                l_operand = new struct NodeBinaryBitwiseOr(l_operand, r_operand, start, walker.safeGet(-1));
+                l_operand = makeNode<struct NodeBinaryBitwiseOr>(l_operand, r_operand, start, walker.safeGet(-1));
             } else {
                 break;
             }
@@ -1042,7 +1062,7 @@ struct ASTGenerator final {
                 walker.Next(); walker.Next();
                 auto r_operand = parseBitwiseOrExpression();
                 if (!r_operand) { reportError(SYNTAX_ERRORS::MISSING_OPERAND(walker.safeGet(), "&&")); break; }
-                l_operand = new struct NodeBinaryLogicalAnd(l_operand, r_operand, start, walker.safeGet(-1));
+                l_operand = makeNode<struct NodeBinaryLogicalAnd>(l_operand, r_operand, start, walker.safeGet(-1));
             } else {
                 break;
             }
@@ -1061,7 +1081,7 @@ struct ASTGenerator final {
                 walker.Next(); walker.Next();
                 auto r_operand = parseLogicalAndExpression();
                 if (!r_operand) { reportError(SYNTAX_ERRORS::MISSING_OPERAND(walker.safeGet(), "||")); break; }
-                l_operand = new struct NodeBinaryLogicalOr(l_operand, r_operand, start, walker.safeGet(-1));
+                l_operand = makeNode<struct NodeBinaryLogicalOr>(l_operand, r_operand, start, walker.safeGet(-1));
             } else {
                 break;
             }
@@ -1082,7 +1102,7 @@ struct ASTGenerator final {
                 walker.Next(); walker.Next();
                 auto r_operand = parseNullCoalesceExpression();
                 if (!r_operand) { reportError(SYNTAX_ERRORS::MISSING_OPERAND(walker.safeGet(), "??")); break; }
-                l_operand = new struct NodeBinaryNullCoalesce(l_operand, r_operand, start, walker.safeGet(-1));
+                l_operand = makeNode<struct NodeBinaryNullCoalesce>(l_operand, r_operand, start, walker.safeGet(-1));
             } else {
                 break;
             }
@@ -1092,6 +1112,17 @@ struct ASTGenerator final {
 
     Node* parseExpression() {
         return parseNullCoalesceExpression();
+    }
+
+    // In a type annotation the legacy suffix T? denotes the same union as ?T.
+    // Expressions outside annotations retain their postfix unwrap semantics.
+    Node* parseAnnotation() {
+        Node* t = parseExpression();
+        if (t && t->type == NodePostfixUnwrap) {
+            auto* u = static_cast<struct NodePostfixUnwrap*>(t);
+            return makeNode<struct NodeUnaryNegation>(u->node, u->token);
+        }
+        return t;
     }
 
     Node* parseVariableDeclaration() {
@@ -1110,7 +1141,7 @@ struct ASTGenerator final {
         Node* type_node = nullptr;
         if (walker.Check(TokenTypes::OPERATOR, ":")) {
             walker.Next();
-            type_node = parseExpression();
+            type_node = parseAnnotation();
             if (!type_node) {
                 reportError(SYNTAX_ERRORS::WAITING_TYPE_EXPRESSION(walker.safeGet()));
                 walker.passStatement();
@@ -1127,24 +1158,29 @@ struct ASTGenerator final {
         }
 
         if (!walker.Check(TokenTypes::OPERATOR, ";")) {
-            reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), ";"));
+            reportMissingSemicolon();
             walker.passStatement();
             return nullptr;
         }
         walker.Next();
 
-        auto* decl = new struct NodeVariableDeclaration(name, value_node, type_node, nameTok);
+        auto* decl = makeNode<struct NodeVariableDeclaration>(name, value_node, type_node, nameTok);
         decl->doc_comment = docCommentAbove(letTok.position);
         return decl;
     }
 
-    Node* parseStatementScope() {
+    // Only the immediate items of a value-producing block can be its tail.
+    // Nested loops and ordinary blocks start a fresh statement context.
+    enum class StatementContext { Ordinary, ValueBody, ValueBlockItem };
+
+    Node* parseStatementScope(bool allowTail = false) {
         std::vector<Node*> nodes;
         walker.Next();
 
         while (!walker.isEnd() && !walker.CheckType(TokenTypes::BRACE_RIGHT_CURVE)) {
             size_t before = walker.index;
-            Node* stmt = parseStatement();
+            Node* stmt = parseStatement(allowTail ? StatementContext::ValueBlockItem
+                                                  : StatementContext::Ordinary);
             if (stmt) nodes.push_back(stmt);
             if (walker.index == before) {
                 reportError(SYNTAX_ERRORS::EXPECTED_STATEMENT(walker.safeGet()));
@@ -1154,7 +1190,7 @@ struct ASTGenerator final {
         if (!walker.CheckType(TokenTypes::BRACE_RIGHT_CURVE))
             reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), "}"));
         walker.Next();
-        return new struct NodeStatementsScope(nodes);
+        return makeNode<struct NodeStatementsScope>(nodes);
     }
 
     Node* parseNamespace() {
@@ -1174,7 +1210,7 @@ struct ASTGenerator final {
         namespace_depth++;
         Node* body = parseStatement(); // тело namespace — блок {…} (NodeStatementsScope)
         namespace_depth--;
-        return new struct NodeNamespace(name, body, nameTok);
+        return makeNode<struct NodeNamespace>(name, body, nameTok);
     }
 
     Node* parseStruct() {
@@ -1220,7 +1256,7 @@ struct ASTGenerator final {
         if (!body)
             reportError(SYNTAX_ERRORS::EXPECTED_STATEMENT(walker.safeGet()));
 
-        auto* st = new struct NodeStructDeclaration(name, body, nameTok, std::move(generics));
+        auto* st = makeNode<struct NodeStructDeclaration>(name, body, nameTok, std::move(generics));
         st->doc_comment = docCommentAbove(structTok.position);
         return st;
     }
@@ -1266,7 +1302,7 @@ struct ASTGenerator final {
         else
             walker.Next();
 
-        auto* en = new struct NodeEnumDeclaration(name, std::move(variants), nameTok);
+        auto* en = makeNode<struct NodeEnumDeclaration>(name, std::move(variants), nameTok);
         en->doc_comment = docCommentAbove(enumTok.position);
         return en;
     }
@@ -1289,7 +1325,7 @@ struct ASTGenerator final {
         Node* type_node = nullptr;
         if (walker.Check(TokenTypes::OPERATOR, ":")) {
             walker.Next();
-            type_node = parseExpression();
+            type_node = parseAnnotation();
             if (!type_node)
                 reportError(SYNTAX_ERRORS::WAITING_TYPE_EXPRESSION(walker.safeGet()));
         }
@@ -1324,7 +1360,7 @@ struct ASTGenerator final {
         Node* type_node = nullptr;
         if (walker.Check(TokenTypes::OPERATOR, ":")) {
             walker.Next();
-            type_node = parseExpression();
+            type_node = parseAnnotation();
             if (!type_node)
                 reportError(SYNTAX_ERRORS::WAITING_TYPE_EXPRESSION(walker.safeGet()));
         }
@@ -1443,7 +1479,7 @@ struct ASTGenerator final {
                 returns_ref = true;
                 walker.Next();
             }
-            return_type = parseExpression();
+            return_type = parseAnnotation();
             if (!return_type)
                 reportError(SYNTAX_ERRORS::WAITING_TYPE_EXPRESSION(walker.safeGet()));
         }
@@ -1458,34 +1494,38 @@ struct ASTGenerator final {
             reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), ":"));
 
         Node* body = nullptr;
+        // A nested function cannot break or continue its caller's loop.
+        const auto outer_loop_depth = loop_depth;
+        loop_depth = 0;
         if (is_extern) {
             if (walker.CheckType(TokenTypes::BRACE_LEFT_CURVE)) {
                 // runtime-фолбак: extern fn f() -> T { <expr> }; — значение тела
                 // используется интерпретатором, если C++-функция недоступна
                 function_depth++;
-                body = parseStatement();
+                body = parseStatement(StatementContext::ValueBody);
                 function_depth--;
                 if (!body)
                     reportError(SYNTAX_ERRORS::EXPECTED_STATEMENT(walker.safeGet()));
                 if (walker.Check(TokenTypes::OPERATOR, ";")) // необязательная ';' после '}'
                     walker.Next();
             } else if (!walker.Check(TokenTypes::OPERATOR, ";"))
-                reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), ";"));
+                reportMissingSemicolon();
             else
                 walker.Next();
         } else {
             function_depth++;
-            body = parseStatement();
+            body = parseStatement(returns_ref ? StatementContext::Ordinary : StatementContext::ValueBody);
             function_depth--;
             if (!body)
                 reportError(SYNTAX_ERRORS::EXPECTED_STATEMENT(walker.safeGet()));
         }
 
+        loop_depth = outer_loop_depth;
         if (is_extern && returns_ref) {
             reportError(SYNTAX_ERRORS::WAITING(nameTok, "extern functions cannot return references ('-> ref T')"));
         }
 
-        auto* fn = new struct NodeFunctionDeclaration(name, generics, params, return_type, body, nameTok, genOpenTok, genCloseTok, argsOpenTok, argsCloseTok);
+        auto* fn = makeNode<struct NodeFunctionDeclaration>(name, generics, params, return_type, body, nameTok, genOpenTok, genCloseTok, argsOpenTok, argsCloseTok);
         fn->returns_ref = returns_ref;
         fn->is_extern = is_extern;
         fn->doc_comment = docCommentAbove(fnTok.position);
@@ -1631,7 +1671,7 @@ struct ASTGenerator final {
             reportError(SYNTAX_ERRORS::EXPECTED_STATEMENT_DECLARATION(walker.safeGet()));
 
 
-        return new struct NodeModifier(m.value, stmt, m);   // цепочка: parseModifier -> parseStatement(modifiers)
+        return makeNode<struct NodeModifier>(m.value, stmt, m);   // цепочка: parseModifier -> parseStatement(modifiers)
     }
 
     Node* parseIf() {
@@ -1650,19 +1690,19 @@ struct ASTGenerator final {
             reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), ")"));
         walker.Next();
 
-        Node* then_body = parseStatement();
+        Node* then_body = parseStatement(StatementContext::ValueBody);
         if (!then_body)
             reportError(SYNTAX_ERRORS::EXPECTED_STATEMENT(walker.safeGet()));
 
         Node* else_body = nullptr;
         if (walker.Check(TokenTypes::KEYWORD, "else")) {
             walker.Next();
-            else_body = parseStatement();
+            else_body = parseStatement(StatementContext::ValueBody);
             if (!else_body)
                 reportError(SYNTAX_ERRORS::EXPECTED_STATEMENT(walker.safeGet()));
         }
 
-        return new struct NodeIf(condition, then_body, else_body, kw);
+        return makeNode<struct NodeIf>(condition, then_body, else_body, kw);
     }
 
     Node* parseWhile() {
@@ -1688,7 +1728,7 @@ struct ASTGenerator final {
         if (!body)
             reportError(SYNTAX_ERRORS::EXPECTED_STATEMENT(walker.safeGet()));
 
-        return new struct NodeWhile(condition, body, keyword);
+        return makeNode<struct NodeWhile>(condition, body, keyword);
     }
 
     Node* parseLambda() {
@@ -1716,7 +1756,7 @@ struct ASTGenerator final {
         suppress_struct_literals = true;   // `-> T { тело }`: `{` — тело лямбды
         if (walker.Check(TokenTypes::OPERATOR, "-") && !walker.isEnd() && walker.safeGet(1).value == ">") {
             walker.Next(); walker.Next(); // съедаем ->
-            return_type = parseExpression();
+            return_type = parseAnnotation();
             if (!return_type)
                 reportError(SYNTAX_ERRORS::WAITING_TYPE_EXPRESSION(walker.safeGet()));
         } else {
@@ -1743,7 +1783,7 @@ struct ASTGenerator final {
         else
             walker.Next();
 
-        return new struct NodeLambda(params, return_type, body);
+        return makeNode<struct NodeLambda>(params, return_type, body);
     }
 
     Node* parseNew() {
@@ -1796,7 +1836,7 @@ struct ASTGenerator final {
                 reportError(SYNTAX_ERRORS::EXPECTED_EXPRESSION(walker.safeGet()));
         }
 
-        return new struct NodeNew(modifiers, value, new_token);
+        return makeNode<struct NodeNew>(modifiers, value, new_token);
     }
 
     Node* parseTypeOf(bool is_static = false) {
@@ -1817,7 +1857,7 @@ struct ASTGenerator final {
         else
             walker.Next();
 
-        Node* n = new struct NodeTypeOf(expr, kw);
+        Node* n = makeNode<struct NodeTypeOf>(expr, kw);
         static_cast<struct NodeTypeOf*>(n)->is_static = is_static;
         return n;
     }
@@ -1840,7 +1880,7 @@ struct ASTGenerator final {
         else
             walker.Next();
 
-        return new struct NodeSizeOf(expr, kw);
+        return makeNode<struct NodeSizeOf>(expr, kw);
     }
 
     Node* parseMod() {
@@ -1874,7 +1914,7 @@ struct ASTGenerator final {
         else
             walker.Next();
 
-        return new struct NodeMod(expr, modifier, kw);
+        return makeNode<struct NodeMod>(expr, modifier, kw);
     }
 
     Node* parseInput() {
@@ -1902,7 +1942,7 @@ struct ASTGenerator final {
 
         Token token_end = walker.safeGet(-1);
 
-        return new struct NodeInput(prompt_expr, token_start, token_end);
+        return makeNode<struct NodeInput>(prompt_expr, token_start, token_end);
     }
 
     Node* parsePtr() {
@@ -1932,7 +1972,7 @@ struct ASTGenerator final {
         else
             walker.Next();
 
-        return new struct NodePtr(addr, type, kw);
+        return makeNode<struct NodePtr>(addr, type, kw);
     }
 
     // for-each: `for (<decl>; of <expr>;) { ... }`, где <decl> — `let x` / `let x: T`
@@ -1983,12 +2023,12 @@ struct ASTGenerator final {
         Node* type_node = nullptr;
         if (walker.Check(TokenTypes::OPERATOR, ":")) {
             walker.Next();
-            type_node = parseExpression();
+            type_node = parseAnnotation();
             if (!type_node)
                 reportError(SYNTAX_ERRORS::WAITING_TYPE_EXPRESSION(walker.safeGet()));
         }
 
-        return new struct NodeVariableDeclaration(name, nullptr, type_node, nameTok);
+        return makeNode<struct NodeVariableDeclaration>(name, nullptr, type_node, nameTok);
     }
 
     Node* parseForEach(Token kw) {
@@ -2000,7 +2040,7 @@ struct ASTGenerator final {
             return nullptr;
         }
         if (!walker.Check(TokenTypes::OPERATOR, ";"))
-            reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), ";"));
+            reportMissingSemicolon();
         else
             walker.Next();
 
@@ -2015,7 +2055,7 @@ struct ASTGenerator final {
             reportError(SYNTAX_ERRORS::EXPECTED_EXPRESSION(walker.safeGet()));
 
         if (!walker.Check(TokenTypes::OPERATOR, ";"))
-            reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), ";"));
+            reportMissingSemicolon();
         else
             walker.Next();
 
@@ -2028,7 +2068,7 @@ struct ASTGenerator final {
         loop_depth++;
         body = parseStatement();
         loop_depth--;
-        return new struct NodeForEach(static_cast<struct NodeVariableDeclaration*>(decl),
+        return makeNode<struct NodeForEach>(static_cast<struct NodeVariableDeclaration*>(decl),
                                       source, body, by_ref, kw, ofTok);
     }
 
@@ -2056,7 +2096,7 @@ struct ASTGenerator final {
             if (!check)
                 reportError(SYNTAX_ERRORS::EXPECTED_EXPRESSION(walker.safeGet()));
             if (!walker.Check(TokenTypes::OPERATOR, ";"))
-                reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), ";"));
+                reportMissingSemicolon();
             else
                 walker.Next();
         }
@@ -2077,7 +2117,7 @@ struct ASTGenerator final {
         loop_depth++;
         body = parseStatement();
         loop_depth--;
-        return new struct NodeFor(init, check, update, body, kw);
+        return makeNode<struct NodeFor>(init, check, update, body, kw);
     }
 
     Node* parseBreak() {
@@ -2086,10 +2126,10 @@ struct ASTGenerator final {
         if (loop_depth == 0)
             reportError(SYNTAX_ERRORS::BREAK_OUTSIDE_LOOP(token));
         if (!walker.Check(TokenTypes::OPERATOR, ";"))
-            reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), ";"));
+            reportMissingSemicolon();
         else
             walker.Next();
-        return new struct NodeBreak();
+        return makeNode<struct NodeBreak>();
     }
 
     Node* parseContinue() {
@@ -2098,10 +2138,10 @@ struct ASTGenerator final {
         if (loop_depth == 0)
             reportError(SYNTAX_ERRORS::CONTINUE_OUTSIDE_LOOP(token));
         if (!walker.Check(TokenTypes::OPERATOR, ";"))
-            reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), ";"));
+            reportMissingSemicolon();
         else
             walker.Next();
-        return new struct NodeContinue();
+        return makeNode<struct NodeContinue>();
     }
 
     Node* parseReturn() {
@@ -2117,10 +2157,10 @@ struct ASTGenerator final {
                 reportError(SYNTAX_ERRORS::EXPECTED_EXPRESSION(walker.safeGet()));
         }
         if (!walker.Check(TokenTypes::OPERATOR, ";"))
-            reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), ";"));
+            reportMissingSemicolon();
         else
             walker.Next();
-        return new struct NodeReturn(token, expr);
+        return makeNode<struct NodeReturn>(token, expr);
     }
     Node* parseExit() {
         auto token = walker.safeGet();
@@ -2130,10 +2170,10 @@ struct ASTGenerator final {
         if (!expr)
             reportError(SYNTAX_ERRORS::EXPECTED_EXPRESSION(walker.safeGet()));
         if (!walker.Check(TokenTypes::OPERATOR, ";"))
-            reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), ";"));
+            reportMissingSemicolon();
         else
             walker.Next();
-        return new struct NodeExit(token, expr);
+        return makeNode<struct NodeExit>(token, expr);
     }
     Node* parseAppend() {
         auto token = walker.safeGet();
@@ -2150,10 +2190,10 @@ struct ASTGenerator final {
         if (!value_expr)
             reportError(SYNTAX_ERRORS::EXPECTED_EXPRESSION(walker.safeGet()));
         if (!walker.Check(TokenTypes::OPERATOR, ";"))
-            reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), ";"));
+            reportMissingSemicolon();
         else
             walker.Next();
-        return new struct NodeAppend(token, array_expr, value_expr);
+        return makeNode<struct NodeAppend>(token, array_expr, value_expr);
     }
     Node* parseReserve() {
         auto token = walker.safeGet();
@@ -2170,10 +2210,10 @@ struct ASTGenerator final {
         if (!count_expr)
             reportError(SYNTAX_ERRORS::EXPECTED_EXPRESSION(walker.safeGet()));
         if (!walker.Check(TokenTypes::OPERATOR, ";"))
-            reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), ";"));
+            reportMissingSemicolon();
         else
             walker.Next();
-        return new struct NodeReserve(token, array_expr, count_expr);
+        return makeNode<struct NodeReserve>(token, array_expr, count_expr);
     }
     Node* parseEcho() {
         Token kw = walker.safeGet(); // токен echo
@@ -2186,12 +2226,12 @@ struct ASTGenerator final {
             reportError(SYNTAX_ERRORS::EXPECTED_EXPRESSION(walker.safeGet()));
 
         if (!walker.Check(TokenTypes::OPERATOR, ";"))
-            reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), ";"));
+            reportMissingSemicolon();
         else {
             end = walker.safeGet();
             walker.Next();
         }
-        return new struct NodeEcho(expr, kw, end);
+        return makeNode<struct NodeEcho>(expr, kw, end);
     }
 
     Node* parseOutput(bool newline) {
@@ -2212,13 +2252,13 @@ struct ASTGenerator final {
         }
 
         if (!walker.Check(TokenTypes::OPERATOR, ";"))
-            reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), ";"));
+            reportMissingSemicolon();
         else
             walker.Next();
 
         return newline
-            ? (Node*) new struct NodeOutln(exprs, kw)
-            : (Node*) new struct NodeOut(exprs, kw);
+            ? (Node*) makeNode<struct NodeOutln>(exprs, kw)
+            : (Node*) makeNode<struct NodeOut>(exprs, kw);
     }
 
     Node* parseAssert() {
@@ -2249,11 +2289,11 @@ struct ASTGenerator final {
         }
 
         if (!walker.Check(TokenTypes::OPERATOR, ";"))
-            reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), ";"));
+            reportMissingSemicolon();
         else
             walker.Next();
 
-        return new struct NodeAssert(kw, check, message);
+        return makeNode<struct NodeAssert>(kw, check, message);
     }
 
     Node* parseDel() {
@@ -2274,53 +2314,60 @@ struct ASTGenerator final {
         }
 
         if (!walker.Check(TokenTypes::OPERATOR, ";"))
-            reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), ";"));
+            reportMissingSemicolon();
         else
             walker.Next();
 
-        return new struct NodeDelete(expr, index, kw);
+        return makeNode<struct NodeDelete>(expr, index, kw);
     }
 
     // Собирает бинарный узел для составного присваивания a op= b
     // (в RHS NodeBinaryAssignment кладём (lhs op rhs)).
     Node* makeCompoundBinop(const String& op, Node* l, Node* r, const Token& start, const Token& end) {
-        if      (op == "+=") return new struct NodeBinaryAdditive(l, r, start, end);
-        else if (op == "-=") return new struct NodeBinarySubtraction(l, r, start, end);
-        else if (op == "*=") return new struct NodeBinaryMultiplicative(l, r, start, end);
-        else if (op == "/=") return new struct NodeBinaryDivision(l, r, start, end);
-        else if (op == "%=") return new struct NodeBinaryRemainder(l, r, start, end);
-        else if (op == "&=") return new struct NodeBinaryBitwiseAnd(l, r, start, end);
-        else if (op == "|=") return new struct NodeBinaryBitwiseOr(l, r, start, end);
-        else if (op == "^=") return new struct NodeBinaryBitwiseXor(l, r, start, end);
-        else if (op == "<<=") return new struct NodeBinaryShiftLeft(l, r, start, end);
-        else if (op == ">>=") return new struct NodeBinaryShiftRight(l, r, start, end);
+        if      (op == "+=") return makeNode<struct NodeBinaryAdditive>(l, r, start, end);
+        else if (op == "-=") return makeNode<struct NodeBinarySubtraction>(l, r, start, end);
+        else if (op == "*=") return makeNode<struct NodeBinaryMultiplicative>(l, r, start, end);
+        else if (op == "/=") return makeNode<struct NodeBinaryDivision>(l, r, start, end);
+        else if (op == "%=") return makeNode<struct NodeBinaryRemainder>(l, r, start, end);
+        else if (op == "&=") return makeNode<struct NodeBinaryBitwiseAnd>(l, r, start, end);
+        else if (op == "|=") return makeNode<struct NodeBinaryBitwiseOr>(l, r, start, end);
+        else if (op == "^=") return makeNode<struct NodeBinaryBitwiseXor>(l, r, start, end);
+        else if (op == "<<=") return makeNode<struct NodeBinaryShiftLeft>(l, r, start, end);
+        else if (op == ">>=") return makeNode<struct NodeBinaryShiftRight>(l, r, start, end);
         return r;
     }
 
-    // Завершение statement'а: ';' (обычный случай). Перед закрывающей '}' или
-    // концом файла ';' можно опустить — это хвостовое выражение блока,
-    // например ветки if-выражения: `if (c) { 0 } else { 1 }`.
-    bool consumeStatementEnd() {
+    void reportMissingSemicolon() {
+        Token found = walker.safeGet();
+        if (walker.index > 0 && walker.index <= walker.tokens.size()) {
+            found.position = walker.safeGet(-1).position;
+            found.position.index += found.position.size;
+            found.position.size = 0;
+        }
+        reportError(SYNTAX_ERRORS::WAITING(found, ";"));
+    }
+
+    void consumeStatementEnd(bool allowTail = false) {
         if (walker.Check(TokenTypes::OPERATOR, ";")) {
             walker.Next();
-            return true;
+            return;
         }
-        if (walker.CheckType(TokenTypes::BRACE_RIGHT_CURVE) || walker.isEnd())
-            return true;
-        reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), ";"));
-        return false;
+        if (allowTail && walker.CheckType(TokenTypes::BRACE_RIGHT_CURVE)) return;
+        reportMissingSemicolon();
     }
 
     // Обёртка ведёт счётчик глубины стейтментов (см. statement_depth): верхний
     // уровень файла — 1. Используется правилом размещения `eval` (top-level).
-    Node* parseStatement() {
+    Node* parseStatement(StatementContext context = StatementContext::Ordinary) {
         ++statement_depth;
-        Node* result = parseStatementInner();
+        Token first = walker.safeGet();
+        Node* result = parseStatementInner(context);
+        if (result) result->statement_token = std::make_shared<Token>(first);
         --statement_depth;
         return result;
     }
 
-    Node* parseStatementInner() {
+    Node* parseStatementInner(StatementContext context) {
         if (walker.CheckType(TokenTypes::KEYWORD) && isModifierKeyword(walker.safeGet().value)) {
             return parseModifier();
         }
@@ -2328,7 +2375,7 @@ struct ASTGenerator final {
             return parseVariableDeclaration();
         }
         else if (walker.CheckType(TokenTypes::BRACE_LEFT_CURVE)) {
-            return parseStatementScope();
+            return parseStatementScope(context == StatementContext::ValueBody);
         }
         else if (walker.Check(TokenTypes::KEYWORD, "if")) {
             return parseIf();
@@ -2406,7 +2453,7 @@ struct ASTGenerator final {
             Node* binop = makeCompoundBinop(cmpOp, lhs, rhs, start_token, walker.safeGet(-1));
             Token assign_end = walker.safeGet(-1);
             consumeStatementEnd();
-            return new struct NodeBinaryAssignment(lhs, binop, start_token, assign_end);
+            return makeNode<struct NodeBinaryAssignment>(lhs, binop, start_token, assign_end);
         }
         if (lhs && walker.Check(TokenTypes::OPERATOR, "=") && walker.safeGet(1).value != "=") {
             walker.Next(); // съедаем =
@@ -2416,10 +2463,10 @@ struct ASTGenerator final {
             Token assign_end = walker.safeGet(-1); // последний токен RHS, до ';'
             consumeStatementEnd();
 
-            return new struct NodeBinaryAssignment(lhs, rhs, start_token, assign_end);
+            return makeNode<struct NodeBinaryAssignment>(lhs, rhs, start_token, assign_end);
         }
         if (lhs) {
-            consumeStatementEnd();
+            consumeStatementEnd(context == StatementContext::ValueBlockItem);
         }
         return lhs;
     }
@@ -2438,7 +2485,7 @@ struct ASTGenerator final {
             body = parseStatement();
 
         Token endTok = walker.safeGet(-1);   // закрывающая '}' блока или последний токен
-        Node* node = new struct NodeEvalBlock(evalTok, endTok, body);
+        Node* node = makeNode<struct NodeEvalBlock>(evalTok, endTok, body);
 
         if (statement_depth > 1)
             reportError(DEEP_ERRORS::EVAL_NOT_TOP_LEVEL(evalTok));

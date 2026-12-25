@@ -1,0 +1,15 @@
+// @name: evaluate and insert once, left to right, also across calls
+// @run: both
+// @no_error
+// @out_lines:
+// | 012=3
+// | A(B)C
+#include "std/Stream/Output.lm"
+
+let i = 0;
+std::cout << i++ << i++ << i++ << "=" << i << std::endl;
+fn side() -> str : {
+    std::cout << "(";
+    ret "B";
+}
+std::cout << "A" << side() << ")C" << std::endl;

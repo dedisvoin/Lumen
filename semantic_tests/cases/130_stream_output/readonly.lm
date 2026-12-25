@@ -1,0 +1,5 @@
+// @name: the standard output stream cannot be reassigned
+// @run: both
+// @error: Cannot reassign variable 'cout' declared as 'const'
+#include "std/Stream/Output.lm"
+std::cout = 10;
