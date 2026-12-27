@@ -51,6 +51,10 @@ class Solver {
         f.type = Ty::Any;
         f.nulls = Nullness::Unknown;
         f.refined = false;
+        f.owners.clear();
+        f.outOfScope = false;
+        f.otherOrigin = true;
+        f.freshAllocation = false;
     }
 
     void transfer(State& state, const Op& op, bool publish) {
@@ -65,7 +69,29 @@ class Solver {
             state.vars.insert_or_assign(op.id, std::move(next));
             break;
         }
-        case Kind::Drop: state.vars.erase(op.id); break;
+        case Kind::Drop:
+            state.vars.erase(op.id);
+            if (graph.addressTaken.count(op.id))
+                for (auto& [id, fact] : state.vars)
+                    if (fact.owners.count(op.id)) fact.outOfScope = true;
+            break;
+        case Kind::Escape: {
+            if (!publish) break;
+            auto source = state.vars.find(op.source);
+            const auto& fact = source == state.vars.end() ? op.fact : source->second;
+            if (fact.freshAllocation) types.flowCheckedEscapes.insert(op.node);
+            if (fact.owners.empty()) break;
+            const Token& tok = op.node->type == NodeReturn
+                ? static_cast<struct NodeReturn*>(op.node)->token
+                : op.node->statement_token ? *op.node->statement_token : fn->name_token;
+            types.flowCheckedEscapes.insert(op.node);
+            if (fact.otherOrigin)
+                types.error_container.addError(possibleEscape(tok));
+            else
+                types.error_container.addError(DEEP_ERRORS::POINTER_ESCAPES_SCOPE(
+                    tok, graph.addressTaken.at(*fact.owners.begin())));
+            break;
+        }
         case Kind::Invalidate:
             for (auto& pair : state.vars) invalidate(pair.second);
             break;
@@ -91,6 +117,7 @@ class Solver {
                 }
             } else if (fact.assigned && reported.insert(op.node).second) {
                 auto& tok = static_cast<struct NodeUnaryDereference*>(op.node)->token;
+                if (fact.outOfScope) types.error_container.addError(expiredAddress(tok));
                 if (fact.nulls == Nullness::Null) types.error_container.addError(definiteNull(tok));
                 if (fact.nulls == Nullness::MaybeNull) types.error_container.addError(possibleNull(tok));
             }
@@ -196,6 +223,8 @@ public:
         // Emit only after convergence, never on a speculative loop pass.
         for (size_t i = 0; i < graph.blocks.size(); ++i) {
             auto& state = incoming[i];
+            if (!state.reachable && graph.blocks[i].result)
+                types.flowCheckedEscapes.insert(graph.blocks[i].result);
             for (auto& action : graph.blocks[i].ops) {
                 if (state.reachable) transfer(state, action, true);
                 else if (action.kind == Kind::Statement) {

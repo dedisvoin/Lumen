@@ -123,14 +123,14 @@ class LumenLangLexer(QsciLexerCustom):
 
         self.keywords = {
             'if', 'else', 'for', 'while', 'let', 'in', 'and', 'or', 'echo',
-            'ret', 'assert', 'lambda', 'do', "is", "as", "ptr",
+            'ret', 'assert', 'do', "is", "as", "ptr",
             'struct', 'enum', 'namespace', 'fn', 'continue', 'break', '__LINE__', '__FILE__', '__LUMEN__',
             'new', 'del', 'typeof', 'sizeof', 'out', 'outln',
             'input', 'exit', 'append', 'reserve', 'typeis', 'mod', 'eval',
         }
         self.modifiers = {'const', 'static', 'global', 'final', 'private', 'shadow', 'strict', 'ref'}
         self.types = {'str', 'char', 'bool', 'Type', 'Namespace',
-                      'Func', 'Lambda', 'auto', 'Null', "any",
+                      'Func', 'auto', 'Null', "any",
                       'i8', 'i16', 'i32', 'i64', 'f16', 'f32', 'f64',
                       'Array', 'Tuple'}
         self.literals = {'true', 'false', 'null', 'self', 'this'}

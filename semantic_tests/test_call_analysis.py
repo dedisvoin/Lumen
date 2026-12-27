@@ -11,6 +11,110 @@ from semantic_tests.test_flow_analysis import ROOT, analyze
 
 
 class CallAnalysis(unittest.TestCase):
+    box = ('struct[T] Box { let value:T; fn get(ref self) -> T : ret self.value; '
+           'fn set(ref self, x:T) : { self.value = x; } '
+           'static fn make(x:T) -> Box:[T] : ret Box:[T]{value:x}; }\n')
+
+    def test_generic_struct_calls(self):
+        src = self.box + 'let b = Box:[i64]::make(1); '
+        self.check(src + 'b.set(2); strict let n:i64 = b.get();')
+        self.check(src + 'b.set("bad");', 93)
+        self.check(self.box + 'let b = Box:[i64]::make("bad");', 93)
+        self.check(src + 'strict let s:str = b.get();', 76)
+
+    def test_generic_struct_member_hover(self):
+        src = self.box + 'let b=Box:[i64]{value:1};\necho b.value;\necho b.get();\nb.set(2);'
+        _, hover = analyze(src, hover_at={2: 7, 3: 7, 4: 2})
+        self.assertIn('let value: i64', hover[2])
+        self.assertIn('get(ref self) -> i64', hover[3])
+        self.assertIn('set(ref self, x: i64)', hover[4])
+
+    def test_generic_struct_alias_and_defaults(self):
+        self.check(self.box + 'let B=Box:[i64]; let bad=B{value:"bad"};', 83)
+        self.check(self.box + 'let b=Box:[f64]{value:4};')
+        self.check('struct[N:i64,T=str] S { let x:T; } let s=S:[2]{x:1};', 83)
+        self.check(self.box + 'let b=Box:[i64]{oops:1};', 109)
+        self.check(self.box + 'let b=Box:[str]{value:"a"}; echo b.oops;', 109)
+        self.check(self.box + 'let b=Box:[str]{value:"a"}; b.oops();', 112)
+
+    def test_generic_struct_mutability(self):
+        src = self.box + 'const let b=Box:[i64]{value:1}; '
+        self.check(src + 'b.value=2;', 91)
+        self.check(src + 'b.set(2);', 91)
+        self.check(src + 'strict let n:i64=b.get();')
+        self.check(self.box + 'final let b=Box:[i64]{value:1}; b.set(2);')
+        self.check('struct[T] S { fn take(ref self, ref x:T) : { echo x; } } '
+                   'let a=S:[i64]{}; a.take(1);', 190)
+
+    def test_generic_struct_composite_checks(self):
+        for field in ['?T', 'T | str', 'Box:[T]']:
+            with self.subTest(field=field):
+                self.check(self.box + 'struct[T] S { let x:' + field + '; } '
+                           'let a=S:[i64]{x:false};', 83)
+        self.check('struct[T] S { let data:Array:[T]; } let a=S:[i64]{data:{1,2}}; '
+                   'strict let s:str=a.data[0];', 76)
+
+    def test_generic_struct_initializers(self):
+        src = self.box + 'let b = Box:[i64]{value:"bad"};'
+        data = self.check(src, 83)
+        self.assertIn(b"expected 'i64'", data)
+        raw = []
+        analyze(src, raw_diagnostics=raw)
+        self.assertEqual(next(d for d in raw if d['code'] == 83)['range']['start'],
+                         dict(line=1, character=18))
+        self.check('struct[T] S { strict let x:T; } let s=S:[str]{x:1};', 76)
+        self.check('struct[T] S { let x:?T; let y:T | str; } let s=S:[i64]{x:null,y:"ok"};')
+
+    def test_generic_struct_fields(self):
+        src = (self.box + 'struct[T] Wrap { let inner:Box:[T]; let data:*T; let pair:Tuple:[T,str]; }\n'
+               'let w = Wrap:[i64]{inner:Box:[i64]{value:1},data:new 2,pair:Tuple:[i64,str]{3,"a"}};\n')
+        for expr in ['w.inner.value', '*w.data', 'w.pair[0]']:
+            with self.subTest(expr=expr):
+                self.check(src + 'strict let s:str = ' + expr + ';', 76)
+        hints = []
+        errors, hover = analyze(src + 'let n:auto = w.inner.get();\necho n;', hints=hints)
+        self.assertFalse([e for e in errors if e[2] == 1])
+        self.assertIn('let n: i64', hover[4])
+        self.assertIn(' > i64', [h['label'] for h in hints])
+
+    def test_signature_calls(self):
+        prefix = 'fn apply(f: Func[](i64) -> i64) -> auto : ret '
+        for expr in ['f()', 'f(1,2)', 'f("bad")']:
+            with self.subTest(expr=expr):
+                self.check(prefix + expr + ';', 93)
+        self.check('fn dynamic(f: Func) : { f("bad", 2); }')
+        self.check('fn greet(s:str) -> str : ret s; strict let f: Func[](i64) -> i64 = greet;', 76)
+        self.check('fn greet(s:str) -> str : ret s; ' + prefix + 'f(1); apply(greet);', 93)
+        hints = []
+        source = 'fn inc(n:i64) -> i64 : ret n+1; ' + prefix + 'f(1); let v: auto = apply(inc);'
+        self.assertFalse([d for d in analyze(source, hints=hints)[0] if d[2] == 1])
+        self.assertIn(' > i64', [h['label'] for h in hints])
+        self.assertIn(' ≡ i64', [h['label'] for h in hints])
+        self.assertNotIn('n:', [h['label'] for h in hints])
+
+    def test_signature_hover_and_return(self):
+        src = ('fn apply(f: Func[](i64) -> i64, x:i64) -> auto : {\n'
+               '    echo f(x);\n    ret f(x);\n}\n')
+        diagnostics, hover = analyze(src)
+        self.assertFalse(diagnostics)
+        self.assertIn('let f: Func[](i64) -> i64', hover[1])
+        inc = 'fn inc(n:i64) -> i64 : ret n+1; '
+        self.check(src + inc + 'strict let text:str = apply(inc, 1);', 76)
+        self.check(inc + 'strict let wrong:Func[](i64) -> str = inc;', 76)
+        self.check('fn run(f:Func[i64] -> i64) : { f("bad"); }', 93)
+        self.check('fn run(f:Func[]() -> i64) : { strict let n:i64 = f(); }')
+
+    def test_indirect_signatures(self):
+        for decl, target in [
+                ('struct S { let op: Func[](i64) -> i64; } fn run(s:S)', 's.op'),
+                ('fn run(fs:Array:[Func[](i64) -> i64])', 'fs[0]'),
+                ('fn factory() -> Func[](i64) -> i64 : ret inc; fn run()', 'factory()')]:
+            with self.subTest(target=target):
+                src = 'fn inc(n:i64) -> i64 : ret n+1; ' + decl + ' : { '
+                self.check(src + target + '("bad"); }', 93)
+                self.check(src + 'strict let x:str = ' + target + '(1); }', 76)
+                self.check(src + 'strict let x:i64 = ' + target + '(1); }')
+
     def check(self, source, code=None, mode=None):
         errors = [c for c, _, severity in analyze(source)[0] if severity == 1]
         with tempfile.TemporaryDirectory() as tmp:

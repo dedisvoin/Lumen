@@ -272,17 +272,6 @@ get_member(a, "b")
 Используется как аннотация типа; в фазу 1 это метаданные-аннотация, runtime-значение
 не создаётся (проверка типов остаётся анализерской).
 
-### NodeLambda — `(i: i32) -> i32 { expr }`
-```cpp
-Value lambda = makeLambda(std::vector<FuncArg> params, std::vector<Value> env,
-                          [](Args args) -> Value { return /* тело = одно выражение */; });
-```
-**Открытый вопрос №1**: `NodeLambda` **не обработан** в текущем execute-свиче
-DeepAnalizer — транспилятор должен принять решение отдельно: (а) сначала
-«вручную» поддержать лямбду и в интерпретаторе (closure = capture-контекст),
-(б) временно выдавать ошибку «lambda not supported yet» на этапе транспиляции.
-Рекомендация: (а) — лямбда важна для `==`-сравнения в `Dict` и передачи колбэков.
-
 ---
 
 ## 9. Операторы
@@ -581,7 +570,6 @@ LSP-hint в дебаге). Узел `NodeEcho` в AST сохраняется р�
 | 50 | NodeArrayType | аннотация |
 | 51 | NodeArray | `Value(RuntimeArray(els))` |
 | 52 | NodeArrayAccess | `get_index(a, {i...})` |
-| 53 | NodeLambda | `std::function` (**вопрос №1**) |
 | 54 | NodeNew | `makeNew(...)` |
 | 55 | NodeTypeOf | статический `static_type`/дюндер/`typeof_dispatch` |
 | 56 | NodeSizeOf | дюндер/compile-const |
@@ -665,7 +653,7 @@ clang++ demo.cpp -std=c++17 -o demo.exe  # нативная сборка
   структуры (struct/StructLiteral/поля/self/методы), enum, namespace, `::`.
 - **M4** — операторы (все, составные присваивания), массивы/индексы/delete, cast,
   postfix ++/--, `&`/`*`/`new`.
-- **M5** — дюндеры (все 5 неявных), typeof/sizeof, лямбды (см. вопрос №1), echo/out/outln,
+- **M5** — дюндеры (все 5 неявных), typeof/sizeof, echo/out/outln,
   **консолидированная регрессия**: каждый probe-скрипт транслируется и запускается,
   вывод сравнивается с интерпретатором (погрунт-тесты, как `def_probe.py` и др.).
 
@@ -675,8 +663,6 @@ clang++ demo.cpp -std=c++17 -o demo.exe  # нативная сборка
 
 ## 19. Открытые вопросы перед реализацией
 
-1. **NodeLambda** — не поддержан в интерпретаторе: сначала реализовать лямбды в
-   рантайме (closure = captured context), либо временно запретить на транспиляции.
 2. **Операторные дюндеры** (`__add__`, `__eq__`, `__bool__`, `__neg__`, `__invert__`,
    `__as__` и т.д.) — **диспатчатся** в анализаторе через `tryDunder`
    (DeepAnalizer.cpp:~2955): бинарные/унарные операторы и `as` сначала пробуют

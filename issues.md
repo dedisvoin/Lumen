@@ -34,7 +34,7 @@ echo sum(10)(20);
 
 Исходная причина: `Ctx::parent` объявлен как `shared_ptr<Ctx>`, а кодогенератор
 присваивал сырой указатель.
-Файлы: `compiler/CodeGenerator.cpp` (генерация лямбд), `compiler/runtime/lumen_rt.h` (`Ctx`, `scope_snapshot`).
+Файлы: `compiler/CodeGenerator.cpp` (генерация кода C++), `compiler/runtime/lumen_rt.h` (`Ctx`, `scope_snapshot`).
 
 ### [x] P0-1b. Замыкания ломаются (2+ уровней вложенности)
 
@@ -834,7 +834,7 @@ echo call(id:[i64]);
 на прямой вызов это не влияет. В `-r` `DeepAnalizer` возвращает callable с
 копией функции и зафиксированными generic-аргументами; в `-build` `CodeGenerator`
 синтезирует функцию-обёртку с конкретными типами и телом `ret id:[i64](x);`
-и регистрирует её в `lambdaMap` (runtime не менялся). `TypeAnalyzer` выводит
+и регистрирует её в `genericFnWrappers` (runtime не менялся). `TypeAnalyzer` выводит
 тип `FunctionType` с подставленными аргументами. Оба движка дают `7`.
 
 Примечание: явный маркер специализации `:[...]` работает и в вызове
@@ -886,7 +886,7 @@ generic-функции не поддерживается. Негативная �
 аналогично `1 + call(...)`, `-call(...)`, `call(...) > 0` — `null`/`false`.
 
 Суть: в `CodeGenerator.cpp` обход `scanGenericFnValues()` (регистрация
-синтетических wrapper-функций для value-позиции `id:[i64]` в `lambdaMap`)
+синтетических wrapper-функций для value-позиции `id:[i64]` в `genericFnWrappers`)
 не обходил дочерние узлы бинарных и унарных выражений. Такой узел не получал
 обёртку, и `emitExpr` подставлял `rt::Box::null()`. В `-r` отдельного обхода
 нет, поэтому результат был корректным.
@@ -1040,7 +1040,7 @@ commit/push не выполнялись, дерево остаётся uncommitt
 
 | Кейсы | Красный симптом | Причина / исправление |
 | --- | --- | --- |
-| `12_refs\ref_return_writeback.lm`, `71_p0_regressions\ref_return_array_writeback.lm` | `-r` PASS, `-build`: `error: expected ';' after expression` на сгенерированной лямбде `([&]() -> rt::Box { ... return __bi; }())` | В фиксе `03` ветка index-assign через временную `Box` возвращалась как statement без завершающей `;`. В `compiler/CodeGenerator.cpp` к обеим temp-лямбдам (одиночный и вложенный индекс) добавлено `; // index writeback via temp`; комментарий после `;` не даёт `emitInitOrStep()` срезать разделитель в for-step |
+| `12_refs\ref_return_writeback.lm`, `71_p0_regressions\ref_return_array_writeback.lm` | `-r` PASS, `-build`: `error: expected ';' after expression` на сгенерированном выражении `([&]() -> rt::Box { ... return __bi; }())` | В фиксе `03` ветка index-assign через временную `Box` возвращалась как statement без завершающей `;`. В `compiler/CodeGenerator.cpp` к обоим временным выражениям (одиночный и вложенный индекс) добавлено `; // index writeback via temp`; комментарий после `;` не даёт `emitInitOrStep()` срезать разделитель в for-step |
 | `85_p2_16_type_equality\any_basics.lm`, `85_p2_16_type_equality\type_compare.lm`, `87_semantic_divergences\d05_any_typeis_after_assign.lm` | `-r` PASS, `-build`: `typeis(v: any)` давал `i64`/`f64`/`str` вместо `any` | Фикс `09` отключил свёртку `static_type == "any"` для всех `typeis`. Теперь различаются явная аннотация и выведенный тип: добавлены `StaticValue::explicit_declared_type` и `NodeTypeOf::declared_static_type`; `TypeAnalyzer` выставляет флаг только при `let v: any`, `CodeGenerator` сворачивает `any` только при флаге. Для `let a = maybe(false)` остаётся runtime-dispatch (`Null`) |
 
 Точечные проверки после правки: `[2/2]`, `[2/2]`, `[9/9]`, `[2/2]`, `[2/2]` PASS
@@ -1821,18 +1821,6 @@ allowed», native молчит. При этом оба движка обнуля
 сохранения `char`; документированное поведение — ошибка без изменения значения.
 **Требует исправления в обоих движках.**
 
-### [ ] P2-36. Вызов сохранённой лямбды: `-r` не поддерживает, native работает
-
-```lumen
-let d = lambda(v: i64) -> i64 : { v * 2 };
-echo typeof(d);  // -r: Null; native: (Function[](i64) -> i64)
-echo d(21);      // -r: error[95] Call attempted on a value of type 'Null'; native: 42
-```
-
-`keywords/lambda.md` прямо утверждает, что вызов сохранённой лямбды в рантайме
-не поддерживается. Нужно либо дореализовать `-r`, либо обновить документацию
-под native. **Требует исправления/решения.**
-
 ### [x] P2-37. strict-ошибка поля generic-структуры указывает на объявление, а не на литерал
 
 ```lumen
@@ -1919,14 +1907,6 @@ for (strict let i: auto = 0; i < 10; i = i + 1) {
 вариант — `for (...; i = i + 1;) {`; то же для примеров с `i += 1`.
 **Требует исправления документации.**
 
-### [ ] P3-2. `keywords/lambda.md` устарел и содержит опечатку
-
-- утверждение «вызов сохранённой лямбды в рантайме пока не поддерживается» не
-  соответствует native (см. P2-36);
-- в примере `let f: Func = twiceork;` — опечатка вместо `twice`.
-
-**Требует исправления документации.**
-
 ### [ ] P3-3. Общая дыра: обычная аннотация `let x: T` не проверяется
 
 ```lumen
@@ -1948,7 +1928,7 @@ echo x;
 - `compiler/runtime/lumen_rt.h` — `Box`/`T_REF`/`T_REFI`, `refi_cell`, `refpath`,
   `refindex_cell`, `refindex_path`, `setref_dispatch`.
 - `compiler/plan/references-plan.md` — правила `ref`.
-- `compiler/plan/transpilation-cpp.md` — §14 `out`, §19 `NodeLambda`.
+- `compiler/plan/transpilation-cpp.md` — §14 `out`.
 - `compiler/core/TypeSystem.cpp:214` — `Type::operator==`.
 - `std/Dict.lm`, `std/String.lm`, `std/Pair.lm`, `keywords/Func.md`.
 

@@ -21,7 +21,7 @@
 |---|---|
 | декларации переменных | исполняемый вывод соответствует `// комментариям` |
 | пространства имён | `std::a`, анонимный namespace |
-| функции | defaults, void, generic, рекурсия, Func, lambda-присваивание |
+| функции | defaults, void, generic, рекурсия, Func |
 | условия / циклы | if-выражения, while/for/break/continue |
 | массивы / кортежи / строки | `+=`, `del host, idx`, `!{…}`, `s[i]` |
 | указатели и память | `new`, `*`, `&`, `ptr()`, const-ячейка |
@@ -77,7 +77,7 @@ all_semantic.lm
 | `null` | `Value(Ty::Null, nullptr)` | |
 | `Array[T]` | `Value` → `RuntimeArray` (vector<Value>) | |
 | `Tuple[...]` | `Value` → `RuntimeArray` фикс. длины | литерал `!{a,b}` = унарный `!` от массива (см. §4.6) |
-| `Func`/`Lambda` | `Value` callable | лямбда-значение — открытый вопрос №1 |
+| `Func` | `Value` callable | именованная функция |
 | `Type` | `Value` (Ty::Type_, reified `Type`) | `strict let X: Type = i8 \| i16` |
 | `?T` (nullable) | `Value` (union-тип включает `Null`) | runtime-локаль в `Type`, поведение уже в рантайме |
 | `A \| B` (union) | `Value` (union-тип `A\|B`) | конструкции те же |
@@ -146,11 +146,6 @@ registerFunction("add", pack(params), [](Args a)->Value { /* тело */ });
 | const fn — только метод struct | см. §4.10 |
 | overload (несколько `fn f`) | регистрируем все сигнатуры; диспатч по сигнатуре — из `Functions.cpp` |
 | функция как значение `let fadd = add; echo fadd(1,2);` | `Value`-callable: имя функции кладётся как значение; вызов `call_callable` |
-| `lambda(v)->T : { v*2 }` | присваивание эмитим, но вызов лямбды — **ошибка** до реализации лямбда-значений в рантайме (открытый вопрос №1) |
-
-> В `all_semantic.lm` лямбда **только присваивается** (`let double = lambda…`), т.к.
-> вызов сохранённой лямбды в интерпретаторе даёт `Null`. Эмиттер не обязан её похоронить,
-> но и не может «оживить» — ставим ошибку `LAMBDA_CALL` до поддержки closure.
 
 ### 4.4 Условия
 
@@ -411,13 +406,12 @@ RPath  capture_path(Node* lhs, Context& c);  // из LHS-ноды: var / a.b / a
 | 50 | NodeArrayType | аннотация (`Array[i64]`) |
 | 51 | NodeArray | `Value(RuntimeArray(els))` |
 | 52 | NodeArrayAccess | `get_index(a, {i…})` |
-| 53 | NodeLambda | присваивание; вызов — ошибка до closure (№1) |
 | 54 | NodeNew | `makeNew(modifiers, value)` |
 | 55 | NodeTypeOf | статический `static_type` из анализатора / дюндер `__typeof__` / рантайм `typeof_dispatch` |
 | 56 | NodeSizeOf | дюндер `__sizeof__` / размер/длина |
 | 57 | NodePtr | `rt_ptr(addr, "T")` |
 | 58 | NodeVariableDeclaration | `ctx.define(name, value, mods)` |
-| 59 | NodeFunctionDeclaration | `registerFunction(name, sig, lambda)` |
+| 59 | NodeFunctionDeclaration | `registerFunction(name, sig, fn)` |
 | 60 | NodeStructDeclaration | `registerStruct(name, fields, methods, statics)` |
 | 61 | NodeEnumDeclaration | `enumEnum` + варианты |
 | 62 | NodeStructLiteral | `structLit(name, {field: expr}, generics)` |
@@ -507,10 +501,8 @@ out.exe                                     # сверяем с коммента
   дефолты заполняются на месте вызова, generic-функции — единые (Box-параметры), вызовы
   по имени — статические `lf_<name>`, `Func`-значения — `rt::Box::fn(&lf_...)` +
   `rt::call`, рекурсия — нативная C++. `Ctx` получил parent-цепочку и глобальный
-  `rt::g_ctx` (локальный Ctx на каждый вызов). Лямбды — как анонимные функции
-  (`collectLambdas`, тело-выражение → `return <expr>`). Валидировано `probe_cg_m3.lm`:
-  30/Hello, world/Hello, Lumen/shown/42/text/120/3; регрессия `all_semantic.lm` — 0
-  ошибок, эмиссия собирается (в т.ч. c лямбдой §4.3).
+  `rt::g_ctx` (локальный Ctx на каждый вызов).
+  Проверена генерация кода для `all_semantic.lm`.
 - **M4 — структуры/enum/namespace. ✓ СДЕЛАНО.** поля, `self-методы`, static/const-fn, дженерики,
   литералы, `new S {}`, private, enum, `::` (`§4.2, §4.9-4.10`). Box получил теги `T_STRUCT`/
   `T_PTR` + `shared_ptr<map<string,Box>>` для write-back поля, `shared_ptr<Box>` для `new`;
@@ -520,7 +512,7 @@ out.exe                                     # сверяем с коммента
   + аргументы + дефолты), `NodeBinaryScopeResolution` (static/ns — `resolveForCall`); в `emitExpr` —
   `NodeStructLiteral` → `Box::strct(map)`, `NodeMemberAccess` → `rt::field`, `NodeBinaryScopeResolution`
   → enum index / `fn` value, `NodeNew` → `Box::ptr`. `emitStmt` обрабатывает `NodeNamespace`
-  (prefixed defines), `NodeBinaryAssignment` + lhs `NodeMemberAccess` → `rt::putf`. Лямбды, Func и
+  (prefixed defines), `NodeBinaryAssignment` + lhs `NodeMemberAccess` → `rt::putf`. Func и
   рекурсия (M3) продолжают работать, т.к. instance-методы нативные C++ (`Ctx` по значению).
   Валидировано `probe_cg_m4.lm` → `out_m4.exe`: 10 строк (Point/translate/is_origin/origin,
   Duo::pair/new, Color, Auth); регрессия `all_semantic.lm` — 0 ошибок, полная эмиссия собирается
@@ -557,9 +549,6 @@ out.exe                                     # сверяем с коммента
 
 ## 11. Открытые вопросы
 
-1. **Лямбда-значения.** Интерпретатор хранит лямбду как `Null` (вызов невозможен).
-   До реализации closure в рантайме — эмиттер выдаёт `LAMBDA_CALL`; в `all_semantic.lm`
-   лямбда только присваивается, поэтому Milestone M3 это не блокирует.
 2. **`echo`** — транспилируется как `rt::println(expr)`, т.е. идентично `outln`;
    анализатор по-прежнему строит inlay-хинты в редакторе.
 3. **Состояние рантайма-исполнения в lumenc.** `DeepAnalizer` считает runtime-ошибки

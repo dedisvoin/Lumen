@@ -15,6 +15,7 @@ from typing import Any, Callable, List, Optional, Tuple
 
 from PyQt6.QtCore import (
     QAbstractAnimation,
+    QEvent,
     QEasingCurve,
     QModelIndex,
     QPoint,
@@ -585,6 +586,13 @@ class _ShortcutLineEdit(QLineEdit):
 
     def set_capture_callback(self, callback):
         self._on_captured = callback
+
+    def event(self, event):
+        if event.type() == QEvent.Type.ShortcutOverride:
+            # Capture key combinations before the main window runs its actions.
+            event.accept()
+            return True
+        return super().event(event)
 
     def mousePressEvent(self, event):
         super().mousePressEvent(event)

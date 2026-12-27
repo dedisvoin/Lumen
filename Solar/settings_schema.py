@@ -19,7 +19,7 @@
 
 from Solar.constants import MAX_LINE_SPACING
 
-# Действия кнопок (обрабатываются SettingsDialog)
+# Действия кнопок (обрабатываются SettingsTab)
 ACTION_RESET_ALL = "reset_all"
 ACTION_RESTART_LSP = "restart_lsp"
 
@@ -663,8 +663,7 @@ SCHEMA: list = [
                 "key": "themes.current",
                 "label": "Color theme",
                 "type": "combo",
-                "help": "Theme is applied immediately; a non-default "
-                        "selection is remembered and applied at startup.",
+                "help": "Preview a theme here. Apply changes to use it across the editor.",
             },
             {
                 "key": "themes.reset",
@@ -676,7 +675,7 @@ SCHEMA: list = [
                 "key": "themes.info",
                 "label": "",
                 "type": "info",
-                "text": "Themes are JSON files in editor/themes. You can "
+                "text": "Themes are JSON files in Solar/themes. You can "
                         "add new themes there and they will appear here.",
             },
         ],

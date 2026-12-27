@@ -53,10 +53,8 @@ class CppReadabilityTests(unittest.TestCase):
     def test_generated_code_is_readable(self):
         code = self.generate(SOURCE)
 
-        # Специализация должна быть подписана, а не названа «лямбдой».
         # (Текст в файле — корректный UTF-8; «Р»СЏРјР±РґР°» в консоли — только
         # ошибка отображения кодовой страницы.)
-        self.assertNotIn("лямбда", code)
         self.assertIn("// специализация pair:<x, y>[i64]", code)
 
         # Нет мёртвых return без отступа и дублирующихся fallback'ов.

@@ -5,7 +5,6 @@ from PyQt6.QtWidgets import QWidget
 
 from Solar.codesnap.renderer import BACKDROPS, CodeSnapRenderer
 from Solar.theme_utils import ThemeColors
-from Solar.widgets.file_icons import load_ui_icon
 
 
 class CodeSnapView(QWidget):
@@ -42,6 +41,7 @@ class CodeSnapView(QWidget):
             for y in range(12, self.height(), 20):
                 p.drawPoints([QPointF(x, y) for x in range(12, self.width(), 20)])
             if not self.renderer:
+                from Solar.widgets.file_icons import load_ui_icon
                 fg = self.theme.fg_color
                 load_ui_icon("camera", fg, 160).paint(
                     p, self.width() // 2 - 18, self.height() // 2 - 44, 36, 36)

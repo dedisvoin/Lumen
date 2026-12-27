@@ -41,7 +41,7 @@ def classify(source, enabled):
 
 class BuiltinHighlighting(unittest.TestCase):
     def test_types(self):
-        names = 'i8 i16 i32 i64 f16 f32 f64 bool char str Type Namespace Func Lambda auto Null any Array Tuple StructType TypeStruct'.split()
+        names = 'i8 i16 i32 i64 f16 f32 f64 bool char str Type Namespace Func auto Null any Array Tuple StructType TypeStruct'.split()
         source = ''.join(f'let value{i}: {name};\n' for i, name in enumerate(names))
         for enabled in (True, False):
             with self.subTest(enabled=enabled):

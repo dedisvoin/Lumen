@@ -21,6 +21,7 @@ from Solar.constants import TITLE_FONT_SIZE
 from Solar.file_finder import FileFindPopup
 from Solar.bookmark_finder import BookmarkFindPopup, collect_bookmarks
 from Solar.font_settings import ui_font_family
+from Solar.settings_dialog import SettingsTab, confirm_settings_close
 from Solar.spotlight import SpotlightController
 from Solar.tasks import TasksController
 from Solar.theme_utils import ThemeColors, apply_narrow_caption_buttons
@@ -144,7 +145,9 @@ class DetachedWindow(FramelessWindow):
 
     def _find_in_file(self):
         pane = self.tile_manager.get_active_pane()
-        if pane:
+        if pane and isinstance(pane.tabs.currentWidget(), SettingsTab):
+            pane.tabs.currentWidget().focus_search()
+        elif pane:
             pane.toggle_find_bar()
 
     def _find_next_in_file(self):
@@ -240,6 +243,9 @@ class DetachedWindow(FramelessWindow):
 
     def _get_current_editor(self):
         """Активный редактор окна (как MainWindow._get_current_editor)."""
+        pane = self.tile_manager.get_active_pane()
+        if pane and isinstance(pane.tabs.currentWidget(), SettingsTab):
+            return None
         ae = self.tile_manager.active_editor
         if ae is not None:
             try:
@@ -247,7 +253,6 @@ class DetachedWindow(FramelessWindow):
                 return ae
             except RuntimeError:
                 self.tile_manager.active_editor = None
-        pane = self.tile_manager.get_active_pane()
         if pane:
             current = pane.current_editor()
             if current is not None:
@@ -270,6 +275,10 @@ class DetachedWindow(FramelessWindow):
 
     def _save_file(self):
         """Ctrl+S: сохраняет активный редактор окна."""
+        pane = self.tile_manager.get_active_pane()
+        if pane and isinstance(pane.tabs.currentWidget(), SettingsTab):
+            pane.tabs.currentWidget().save_and_apply()
+            return
         editor = self._get_current_editor()
         if editor is None:
             return
@@ -350,7 +359,8 @@ class DetachedWindow(FramelessWindow):
         from Solar.documents import confirm_close
         from Solar.settings_apply import iter_editors
         if not getattr(self, "_close_confirmed", False):
-            if not confirm_close(self, iter_editors(self)):
+            if (not confirm_settings_close(self.tile_manager.panes())
+                    or not confirm_close(self, iter_editors(self))):
                 event.ignore()
                 return
         self._closed = True

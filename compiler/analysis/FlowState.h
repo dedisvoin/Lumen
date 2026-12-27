@@ -1,6 +1,7 @@
 #pragma once
 #include "../core/TypeSystem.cpp"
 #include <map>
+#include <set>
 
 namespace flow {
 enum class Nullness { Unknown, Null, NonNull, MaybeNull };
@@ -10,9 +11,20 @@ struct Fact {
     Nullness nulls = Nullness::Unknown;
     bool assigned = true;
     bool refined = false;
+    // Local storage roots, keyed by declaration, never by variable spelling.
+    std::set<int> owners;
+    bool otherOrigin = true;
+    bool outOfScope = false;
+    bool freshAllocation = false;
 
     bool merge(const Fact& rhs) {
         bool changed = false;
+        auto count = owners.size();
+        owners.insert(rhs.owners.begin(), rhs.owners.end());
+        changed |= owners.size() != count;
+        if (rhs.otherOrigin && !otherOrigin) { otherOrigin = true; changed = true; }
+        if (rhs.outOfScope && !outOfScope) { outOfScope = true; changed = true; }
+        if (freshAllocation && !rhs.freshAllocation) { freshAllocation = false; changed = true; }
         if (!(type == rhs.type) && !type.isAny()) {
             Type combined = rhs.type.isAny() ? Ty::Any : type | rhs.type;
             if (!(combined == type)) {

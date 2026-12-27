@@ -3543,7 +3543,7 @@ ContextObject::Modifiers saved_mods = active_mods;
                 // алиаса; чтение/запись переменной переадресуются ей (живая ссылка).
                 // Цель резолвится в контексте доступа (лексические цепочки родителя
                 // достигают глобального контекста); указатель не сохраняем, чтобы не
-                // зависеть от времени жизни call_ctx, копируемого лямбдами.
+                // зависеть от времени жизни call_ctx.
                 Node* ref_target_node = nullptr;
                 bool is_ref = active_mods.Ref;
                 if (is_ref) {
@@ -7293,7 +7293,7 @@ recv_value = execute(ma->l_node, context);
         int saved_fn_scope = current_fn_scope;
         current_fn_scope = ++fn_scope_seq;
         // значение тела: последнее выражение скоупа считается неявным return
-        // (как у lambda). Ранний «ret» по-прежнему даёт return_value;
+        // Явный ret даёт return_value;
         // для ref-функций неявный return не применяем — write-back обязан
         // идти через явный `ret <lvalue>`.
         Value body_result = new_null();

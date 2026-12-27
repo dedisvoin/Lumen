@@ -62,7 +62,6 @@ enum NodeTypes {
     NodeArrayType,
     NodeArray,
     NodeArrayAccess,
-    NodeLambda,
     NodeNew,
     NodeTypeOf,
     NodeMod,

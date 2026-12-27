@@ -42,7 +42,6 @@ SNIPPETS = {
              "    ${0}\n}"),
     "while": "while (${1:cond}) {\n    ${0}\n}",
     "do": "do {\n    ${0}\n} while (${1:cond});",
-    "lambda": "lambda(${1:args}) -> ${2:auto} { ${0} }",
     "namespace": "namespace ${1:name} {\n    ${0}\n}",
     "new": "new ${1:value}",
     "#macro": "#macro ${1:name}(${2:args}) {\n    ${0}\n}",

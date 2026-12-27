@@ -46,6 +46,45 @@ def analyze(source, *, hints=None, raw_diagnostics=None, hover_at=None):
 
 
 class FlowTests(unittest.TestCase):
+    def test_local_address_escape(self):
+        for src in (
+            'fn leak(x:i64) -> *i64 : ret &x;',
+            'fn leak() -> ref i64 : { let x=1; ref let y=x; ret y; }',
+            'fn leak() -> ref i64 : { let x=1; let p=&x; ret *p; }',
+            'struct S {let n:i64;} fn leak() -> *i64 : { let s=S{n:2}; let q=&s.n; ret q; }',
+            'fn leak() -> *i64 : { let x=1; &x }',
+            'fn leak(b:bool) -> *i64 : { let x=1; let y=2; let p=&x; if(b) p=&y; ret p; }',
+            'fn leak() -> *i64 : { let x=1; let p=&x; let q=p; ret q; }',
+        ):
+            with self.subTest(src=src):
+                self.assertEqual(analyze(src)[0].count((131, 0, 1)), 1)
+
+    def test_conditional_escape_and_scope_end(self):
+        src = ('fn maybe(b:bool) -> *i64 : { let p=new 1;\n'
+               'if(b){let x=2; p=&x;}\nlet copy=p;\nret copy; }')
+        self.assertIn((227, 3, 2), analyze(src)[0])
+        for body in ('if(true){let x=1; p=&x;}', 'while(true){let x=1; p=&x; break;}',
+                     'while(b){let x=1; p=&x; continue;}'):
+            with self.subTest(body=body):
+                source = 'fn use(b:bool) : { let p=new 1; ' + body + '\nlet q=p; echo *q; }'
+                self.assertIn((226, 1, 2), analyze(source)[0])
+
+    def test_safe_address_paths(self):
+        for src in ('fn ok(ref x:i64) -> *i64 : ret &x;',
+                    'fn ok(ref x:i64) -> ref i64 : ret x;',
+                    'fn ok(p:*i64) -> *i64 : ret p;',
+                    'fn ok() -> *i64 : { let x=1; let p=&x; ref let q=p; q=new 1; ret p; }',
+                    'fn ok() -> *i64 : { let x=1; ret new 1; ret &x; }',
+                    'fn ok() -> *i64 : { let p=new 1; if(false){let x=1; p=&x;} ret p; }',
+                    'let x=1; let p=&x; if(true){let x=2;} echo *p;',
+                    'let p=new 1; ref let q=p; if(true){let x=1; q=&x;} q=new 2; echo *p;'):
+            with self.subTest(src=src):
+                self.assertFalse([d for d in analyze(src)[0] if d[0] in (131,226,227)])
+
+    def test_delete_requires_index(self):
+        self.assertIn((124, 1, 1), analyze("let p=new 1;\ndel p;")[0])
+        self.assertFalse(analyze("let a={1,2}; del a, 1;")[0])
+
     def codes(self, src):
         return [c for c, _, _ in analyze(src)[0] if 220 <= c <= 224]
 
@@ -124,7 +163,15 @@ class FlowTests(unittest.TestCase):
     def test_cli(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / 'flow.lm'
-            src.write_text("fn get(b: bool) -> i64 : { if (b) { ret 1; } }")
-            result = subprocess.run([os.getenv("LUMENC", ROOT / "lumenc.exe"), "-f", src],
-                                    cwd=ROOT, capture_output=True, timeout=10)
-            self.assertIn(b"Not all control paths return a value", result.stdout + result.stderr)
+            for source, expected in (
+                ("fn get(b: bool) -> i64 : { if (b) { ret 1; } }", b"Not all control paths return a value"),
+                ("let p=new 1; del p;", b"[124]"),
+                ("fn leak(x:i64) -> *i64 : ret &x;", b"[131]"),
+                ("let p=new 1; while(true){let i=1; p=&i; break;} echo *p;", b"[226]"),
+                ("fn f(b:bool) -> *i64 : { let p=new 1; if(b){let x=2; p=&x;} ret p; }", b"[227]"),
+            ):
+                with self.subTest(source=source):
+                    src.write_text(source)
+                    result = subprocess.run([os.getenv("LUMENC", ROOT / "lumenc.exe"), "-f", src],
+                                            cwd=ROOT, capture_output=True, timeout=10)
+                    self.assertIn(expected, result.stdout + result.stderr)

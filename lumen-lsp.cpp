@@ -49,6 +49,9 @@ using FlowHints = std::map<unsigned long long, Type>;
 static std::map<std::string, FlowHints> g_flowHints;
 using AliasHints = std::map<unsigned long long, String>;
 static std::map<std::string, AliasHints> g_aliasHints;
+using MethodHovers = std::map<unsigned long long, std::string>;
+static std::map<std::string, MethodHovers> g_methodHovers;
+static std::string specializedMethodHover(const String&, const TypeAnalyzer::CallMatch&);
 static std::map<std::string, std::map<unsigned long long, Type>> g_localTypes; // uri -> (line<<32|index) -> full type of a local (P8) // uri -> Р С‘Р Р…Р В»Р В°Р в„–Р Р…-РЎвЂ¦Р С‘Р Р…РЎвЂљРЎвЂ№
 static std::map<std::string, std::vector<Token>> g_tokens;   // uri -> РЎвЂљР С•Р С”Р ВµР Р…РЎвЂ№ Р В»Р ВµР С”РЎРѓР ВµРЎР‚Р В°
 static std::map<std::string, Context> g_contexts;             // uri -> global_context
@@ -228,10 +231,17 @@ static void analyzeAndPublish(const string& uri, const string& text) {
     auto ta = TypeAnalyzer(tree, ec);
     StaticSymbols symbols(ta);
     AliasHints aliases;
+    MethodHovers methods;
     if (!g_noDeepAnalysis) {
         const String currentFile(path);
         std::map<std::pair<int, int>, String> labels;
         std::map<std::pair<int, int>, String> typeLabels;
+        ta.methodHover = [&](const Token& token, const String& owner, const TypeAnalyzer::CallMatch& match) {
+            const auto& pos = token.position;
+            if (pos.file_path == currentFile)
+                methods.insert_or_assign((uint64_t(uint32_t(pos.line)) << 32) | uint32_t(pos.index),
+                                         specializedMethodHover(owner, match));
+        };
         ta.aliasHint = [&](const PositionInFile& pos, const String& target) {
             if (pos.file_path == currentFile)
                 aliases.insert_or_assign((uint64_t(uint32_t(pos.line)) << 32) | uint32_t(pos.index), target);
@@ -259,6 +269,7 @@ static void analyzeAndPublish(const string& uri, const string& text) {
     }
     g_inlayHints[uri] = std::move(ta.inlay_hints);
     g_aliasHints[uri] = std::move(aliases);
+    g_methodHovers[uri] = std::move(methods);
     g_flowHints[uri] = std::move(ta.flowHints[String(path)]);
     g_localTypes[uri] = std::move(ta.local_types);
     g_tokens[uri] = std::move(tokens);
@@ -499,14 +510,12 @@ static void collectParamsInRange(const std::vector<Token>& tokens,
         const Token& tok = tokens[i];
         if (tok.type != KEYWORD) continue;
         const std::string kw = tok.value.to_utf8();
-        if (kw != "fn" && kw != "lambda") continue;
+        if (kw != "fn") continue;
 
         size_t nameTok = i + 1;
         size_t nameOff;
         if (nameTok < tokens.size() && tokens[nameTok].type == LITERAL) {
             nameOff = tokenByteOffset(tokens[nameTok], lineStarts);
-        } else if (nameTok < tokens.size() && tokens[nameTok].type == BRACE_LEFT) {
-            nameOff = tokenByteOffset(tok, lineStarts);   // lambda(...) Р В±Р ВµР В· Р С‘Р СР ВµР Р…Р С‘
         } else {
             continue;
         }
@@ -1116,7 +1125,7 @@ static JsonValue buildCompletion(const string& text, const string& uri, int lspL
         struct StaticItem { const char* name; int kind; };
         static const StaticItem kStatics[] = {
             {"if",14},{"else",14},{"for",14},{"while",14},{"let",14},{"in",14},
-            {"and",14},{"or",14},{"echo",14},{"ret",14},{"assert",14},{"lambda",14},
+            {"and",14},{"or",14},{"echo",14},{"ret",14},{"assert",14},
             {"do",14},{"is",14},{"as",14},{"struct",14},{"enum",14},{"namespace",14},{"fn",14},
             {"continue",14},{"break",14},
             {"const",KIND_MODIFIER},{"static",KIND_MODIFIER},{"global",KIND_MODIFIER},{"final",KIND_MODIFIER},{"private",KIND_MODIFIER},
@@ -1125,7 +1134,7 @@ static JsonValue buildCompletion(const string& text, const string& uri, int lspL
             {"input",14},{"exit",14},{"append",14},{"reserve",14},{"typeis",14},
             {"mod",14},{"eval",14},
             {"str",7},{"char",7},{"bool",7},{"Type",7},{"Namespace",7},{"Func",7},
-            {"Lambda",7},{"auto",7},{"Null",7},{"any",7},
+            {"auto",7},{"Null",7},{"any",7},
             {"i8",7},{"i16",7},{"i32",7},{"i64",7},{"f16",7},{"f32",7},{"f64",7},
             {"Array",7},{"Tuple",7},
             {"true",21},{"false",21},{"null",21},{"self",21},{"this",21},
@@ -1443,6 +1452,19 @@ static std::string nodeTypeText(Node* n) {
     if (n->type == NodeTypes::NodeScope)
         return nodeTypeText(static_cast<struct NodeScope*>(n)->node);
     switch (n->type) {
+        case NodeTypes::NodeFunctionType: {
+            auto* fn = static_cast<struct NodeFunctionType*>(n);
+            auto list = [](const std::vector<Node*>& nodes) {
+                std::string text;
+                for (auto* node : nodes) {
+                    if (!text.empty()) text += ", ";
+                    text += nodeTypeText(node);
+                }
+                return text;
+            };
+            return "Func[" + list(fn->generics) + "](" + list(fn->params) + ") -> " +
+                   (fn->return_type ? nodeTypeText(fn->return_type) : "any");
+        }
         case NodeTypes::NodeVariable:
             return static_cast<struct NodeVariable*>(n)->name.to_utf8();
         case NodeTypes::NodeUnaryDereference:
@@ -1557,7 +1579,7 @@ static std::string structFieldText(const StructFieldDef& fd) {
 }
 
 // Р РЋР С‘Р С–Р Р…Р В°РЎвЂљРЎС“РЎР‚Р В° Р СР ВµРЎвЂљР С•Р Т‘Р В° as-declared: `fn push[T](self, x: T)` -> Р С•РЎвЂљР С•Р В±РЎР‚Р В°Р В¶Р ВµР Р…Р С‘Р Вµ generics.
-static std::string methodSignature(const Function& f) {
+static std::string renderMethodSignature(const Function& f, const TypeAnalyzer::CallMatch* match) {
     std::string s = std::string(f.is_const ? "const fn " : "fn ") + f.name.to_utf8();
     if (!f.generics.empty()) {
         s += "[";
@@ -1579,14 +1601,22 @@ static std::string methodSignature(const Function& f) {
         for (const String& mod : pa.modifiers)
             if (mod == "ref") { s += "ref "; break; }
         std::string t = nodeTypeText(pa.type);
+        if (match && pa.type && !TypeAnalyzer::isAnyType(match->fn->params[i].type))
+            t = TypeAnalyzer::substituteGenerics(match->fn->params[i].type, match->bindings).toString().to_utf8();
         if (!t.empty()) s += pa.name.to_utf8() + ": " + t;
         else s += pa.name.to_utf8();
         if (pa.default_value) s += " = " + exprText(pa.default_value);
     }
     s += ")";
     std::string rt = nodeTypeText(f.return_type);
+    if (match && match->fn->ret_known)
+        rt = TypeAnalyzer::substituteGenerics(match->fn->ret, match->bindings).toString().to_utf8();
     if (!rt.empty()) s += " -> " + std::string(f.returns_ref ? "ref " : "") + rt;
     return s;
+}
+
+static std::string methodSignature(const Function& f) {
+    return renderMethodSignature(f, nullptr);
 }
 
 // Р—Р°РіРѕР»РѕРІРѕРє СЃС‚СЂСѓРєС‚СѓСЂС‹ as-declared: `struct[L, R] Pair` (generic-СЃРїРёСЃРѕРє РїРµСЂРµРґ РёРјРµРЅРµРј).
@@ -1768,8 +1798,6 @@ static std::string findFunctionDoc(Node* n, const std::string& name) {
             return findFunctionDoc(static_cast<struct NodeFor*>(n)->body, name);
         case NodeTypes::NodeForEach:
             return findFunctionDoc(static_cast<struct NodeForEach*>(n)->body, name);
-        case NodeTypes::NodeLambda:
-            return findFunctionDoc(static_cast<struct NodeLambda*>(n)->body, name);
         case NodeTypes::NodeReturn:
             return findFunctionDoc(static_cast<struct NodeReturn*>(n)->expr, name);
         case NodeTypes::NodeModifier:
@@ -2047,10 +2075,6 @@ static void enclosingFunctionWalk(Node* n,
             enclosingFunctionWalk(static_cast<struct NodeForEach*>(n)->body,
                                   tokens, lineStarts, off, best, bestLen);
             return;
-        case NodeTypes::NodeLambda:
-            enclosingFunctionWalk(static_cast<struct NodeLambda*>(n)->body,
-                                  tokens, lineStarts, off, best, bestLen);
-            return;
         case NodeTypes::NodeReturn:
             enclosingFunctionWalk(static_cast<struct NodeReturn*>(n)->expr,
                                   tokens, lineStarts, off, best, bestLen);
@@ -2174,7 +2198,9 @@ static bool paramHover(LmFn* fn,
         for (const GenericParam& g : fn->generics)
             if (declared == g.name.to_utf8()) { is_generic = true; break; }
         string ty;
-        if (!is_generic && matching && i < matching->reified_params.size())
+        if (declared.rfind("Func[", 0) == 0)
+            ty = declared;
+        else if (!is_generic && matching && i < matching->reified_params.size())
             ty = matching->reified_params[i].toString().to_utf8();
         if (ty.empty() || ty == "any") ty = declared;
         if (ty.empty()) ty = "any";
@@ -2221,6 +2247,15 @@ static bool genericParamHover(LmFn* fn, const string& word, std::string& md,
 
 // ---------- Hover Р С—Р С•РЎРѓРЎвЂљРЎР‚Р С•Р ВµР Р…Р С‘Р Вµ ----------
 
+static std::string specializedMethodHover(const String& owner, const TypeAnalyzer::CallMatch& match) {
+    auto* d = static_cast<struct NodeFunctionDeclaration*>(match.fn->decl);
+    Function f(d->name, d->params, d->generics, d->body, d->return_type);
+    f.returns_ref = d->returns_ref;
+    std::string md = "**" + renderMethodSignature(f, &match) + "**";
+    appendDocBlock(md, d->doc_comment.to_utf8());
+    return md + "  \n*Provided by " + owner.to_utf8() + "*";
+}
+
 static JsonValue buildHover(const string& text, const string& path, int lspLine, int lspChar,
                             const Context& ctx,
                             const std::vector<Token>& tokens,
@@ -2231,7 +2266,8 @@ static JsonValue buildHover(const string& text, const string& path, int lspLine,
                             const std::map<String, EnumSymbol>* enums = nullptr,
                             const std::map<unsigned long long, Type>* localTypes = nullptr,
                             const FlowHints* flowHints = nullptr,
-                            const AliasHints* aliases = nullptr) {
+                            const AliasHints* aliases = nullptr,
+                            const MethodHovers* methods = nullptr) {
     (void)path;
     JsonValue res = JObject();
 
@@ -2251,6 +2287,17 @@ static JsonValue buildHover(const string& text, const string& path, int lspLine,
     // Р В Р ВµР В·Р С•Р В»Р Р†Р С‘Р С Р С”Р С•Р Р…РЎвЂљР ВµР С”РЎРѓРЎвЂљ, Р Р† Р С”Р С•РЎвЂљР С•РЎР‚Р С•Р С Р С‘РЎвЂ°Р ВµР С РЎРѓР В»Р С•Р Р†Р С•. Р вЂўРЎРѓР В»Р С‘ Р С—Р ВµРЎР‚Р ВµР Т‘ РЎРѓР В»Р С•Р Р†Р С•Р С РЎРѓРЎвЂљР С•Р С‘РЎвЂљ РЎвЂ Р ВµР С—Р С•РЎвЂЎР С”Р В°
     // Р С‘Р СРЎвЂР Р… (Р Р…Р В°Р С—РЎР‚. `Math::sq`, `A::B::x`, `p.x`, `Vec::filled`), Р С—РЎвЂ№РЎвЂљР В°Р ВµР СРЎРѓРЎРЏ Р С—РЎР‚Р С•Р в„–РЎвЂљР С‘:
     // РЎРѓР Р…Р В°РЎвЂЎР В°Р В»Р В° Р С—Р С• namespace-Р С”Р С•Р Р…РЎвЂљР ВµР С”РЎРѓРЎвЂљР В°Р С, Р В·Р В°РЎвЂљР ВµР С Р С”Р В°Р С” РЎвЂЎР В»Р ВµР Р… РЎРѓРЎвЂљРЎР‚РЎС“Р С”РЎвЂљРЎС“РЎР‚РЎвЂ№ (Р С—Р С•Р В»Р Вµ/Р СР ВµРЎвЂљР С•Р Т‘).
+    if (methods && lspLine >= 0 && size_t(lspLine) < lineStarts.size()) {
+        auto key = (uint64_t(uint32_t(lspLine)) << 32) | uint32_t(wstart - lineStarts[lspLine]);
+        auto it = methods->find(key);
+        if (it != methods->end()) {
+            contents.object["kind"] = JString("markdown");
+            contents.object["value"] = JString(it->second);
+            res.object["contents"] = contents;
+            res.object["range"] = range;
+            return res;
+        }
+    }
     if (aliases && lspLine >= 0 && size_t(lspLine) < lineStarts.size()) {
         auto key = (uint64_t(uint32_t(lspLine)) << 32) | uint32_t(wstart - lineStarts[lspLine]);
         auto it = aliases->find(key);
@@ -2617,16 +2664,6 @@ static void collectParamScopes(Node* n,
             collectParamScopes(f->body, tokens, lineStarts, out);
             break;
         }
-case NodeTypes::NodeLambda: {
-            auto* l = static_cast<struct NodeLambda*>(n);
-            // Р»СЏРјР±РґР° РЅРµ РЅРµСЃС‘С‚ С‚РѕРєРµРЅРѕРІ РїРѕР»РѕР¶РµРЅРёСЏ вЂ” РїР°СЂР°РјРµС‚СЂС‹ РїСЂРёРїРёСЃС‹РІР°РµРј СЃРєРѕСѓРїСѓ
-            // РѕС…РІР°С‚С‹РІР°СЋС‰РµР№ С„СѓРЅРєС†РёРё (С€РёСЂРµ, С‡РµРј РїРѕР»РѕР¶РµРЅРѕ, РЅРѕ РЅРµ Р»РѕРјР°РµС‚ РёРјРµРЅР°
-            // С„СѓРЅРєС†РёР№, РІ РѕС‚Р»РёС‡РёРµ РѕС‚ РіР»РѕР±Р°Р»СЊРЅРѕРіРѕ РјРЅРѕР¶РµСЃС‚РІР°)
-            if (!out.empty())
-                for (auto& p : l->params) out.back().names.insert(p.name.to_utf8());
-            collectParamScopes(l->body, tokens, lineStarts, out);
-            break;
-        }
         case NodeTypes::NodeReturn:
             collectParamScopes(static_cast<struct NodeReturn*>(n)->expr, tokens, lineStarts, out);
             break;
@@ -2713,11 +2750,6 @@ static void collectSymbolNames(Node* n,
         case NodeTypes::NodeForEach: {
             auto* f = static_cast<struct NodeForEach*>(n);
             collectSymbolNames(f->body, fns, nss, types);
-            break;
-        }
-        case NodeTypes::NodeLambda: {
-            auto* l = static_cast<struct NodeLambda*>(n);
-            collectSymbolNames(l->body, fns, nss, types);
             break;
         }
         case NodeTypes::NodeModifier:
@@ -2991,10 +3023,6 @@ static void collectEnclosingFnsWalk(Node* n, const std::vector<Token>& tokens,
             collectEnclosingFnsWalk(static_cast<struct NodeForEach*>(n)->body,
                                     tokens, lineStarts, off, chain);
             return;
-        case NodeTypes::NodeLambda:
-            collectEnclosingFnsWalk(static_cast<struct NodeLambda*>(n)->body,
-                                    tokens, lineStarts, off, chain);
-            return;
         case NodeTypes::NodeStructDeclaration:
             collectEnclosingFnsWalk(static_cast<struct NodeStructDeclaration*>(n)->body,
                                     tokens, lineStarts, off, chain);
@@ -3154,7 +3182,7 @@ static bool definitionToken(const string& text, size_t pos,
             Token pt;
             if (scanParamNameToken(*it, tokens, word, pt)) { outTok = pt; return true; }
         }
-        return false;   // param Р±РµР· С‚РѕРєРµРЅР° (Р»СЏРјР±РґР°) -> РїРµСЂРµС…РѕРґР° РЅРµС‚
+        return false;   // No declaration token to navigate to.
     }
 
     // 4b) member of the enclosing struct: field/method decl name (self-jump)
@@ -3392,11 +3420,6 @@ static void buildGenericScopes(Node* n,
             buildGenericScopes(f->body, tokens, lineStarts, out);
             break;
         }
-        case NodeTypes::NodeLambda: {
-            auto* l = static_cast<struct NodeLambda*>(n);
-            buildGenericScopes(l->body, tokens, lineStarts, out);
-            break;
-        }
         case NodeTypes::NodeReturn:
             buildGenericScopes(static_cast<struct NodeReturn*>(n)->expr, tokens, lineStarts, out);
             break;
@@ -3523,7 +3546,7 @@ static JsonValue buildSemanticTokens(const std::vector<Token>& tokens,
                 if (it != nameType.end()) semType = it->second;
                 // Builtins exist even when document analysis is disabled.
                 else if (TypeAnalyzer::isBuiltinName(tok.value) ||
-                         name == "Namespace" || name == "Lambda") semType = 5;
+                         name == "Namespace") semType = 5;
             }
         }
 
@@ -4084,6 +4107,7 @@ int main() {
             g_inlayHints.erase(uri);
             g_flowHints.erase(uri);
             g_aliasHints.erase(uri);
+            g_methodHovers.erase(uri);
             g_localTypes.erase(uri);
             g_tokens.erase(uri);
             g_contexts.erase(uri);
@@ -4202,7 +4226,7 @@ int main() {
             if (ltIt != g_localTypes.end()) ltBuf = &ltIt->second;
 
             JsonValue hover = buildHover(text, pathFromUri(uri), hLine, hChar, ctx,
-                                         tokBuf, treeBuf, defBuf, macBuf, structBuf, enumBuf, ltBuf, &g_flowHints[uri], &g_aliasHints[uri]);
+                                         tokBuf, treeBuf, defBuf, macBuf, structBuf, enumBuf, ltBuf, &g_flowHints[uri], &g_aliasHints[uri], &g_methodHovers[uri]);
             if (hover.object.find("contents") == hover.object.end())
                 sendResult(id, JObject()); // null hover
             else

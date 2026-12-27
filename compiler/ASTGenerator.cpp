@@ -22,7 +22,6 @@
 #include "core/Nodes/NodeBinaryScopeResolution.cpp"
 #include "core/Nodes/NodeBinaryAssignment.cpp"
 #include "core/Nodes/NodeFunctionDeclaration.cpp"
-#include "core/Nodes/NodeLambda.cpp"
 #include "core/Nodes/NodeNew.cpp"
 #include "core/Nodes/NodeTypeOf.cpp"
 #include "core/Nodes/NodeMod.cpp"
@@ -86,7 +85,7 @@ struct ASTGenerator final {
     AbstractTreeT nodes;
     std::vector<Token> source_tokens;
 
-    // Подавление литералов структур вокруг `-> return_type` (fn/lambda): там
+    // Подавление литералов структур вокруг `-> return_type` (fn): там
     // `T { тело }` должно быть телом функции, а не литералом структуры.
     bool suppress_struct_literals = false;
 
@@ -199,8 +198,6 @@ struct ASTGenerator final {
             auto tok = walker.safeGet();
             walker.Next();
             return makeNode<struct NodeVariable>(tok.value, tok);
-        } else if (walker.Check(TokenTypes::KEYWORD, "lambda")) {
-            return parseLambda();
         } else if (walker.Check(TokenTypes::KEYWORD, "new")) {
             return parseNew();
         } else if (walker.Check(TokenTypes::KEYWORD, "typeof")) {
@@ -693,7 +690,7 @@ struct ASTGenerator final {
                 // без маркера `:` `[...]` перед `(` — это индексация с вызовом.
                 // Под suppress_struct_literals (`-> T { тело }`) `[gen]` перед
                 // фигурной скобкой — generic-инстанциация типа (Pair[SecondT, FirstT]),
-                // а `{` — тело функции/лямбды, а не литерал: скобки не откладываем.
+                // а `{` — тело функции, а не литерал: скобки не откладываем.
                 bool followed_by_call = walker.CheckType(TokenTypes::BRACE_LEFT);
                 bool followed_by_curly = walker.CheckType(TokenTypes::BRACE_LEFT_CURVE);
 
@@ -1729,61 +1726,6 @@ struct ASTGenerator final {
             reportError(SYNTAX_ERRORS::EXPECTED_STATEMENT(walker.safeGet()));
 
         return makeNode<struct NodeWhile>(condition, body, keyword);
-    }
-
-    Node* parseLambda() {
-        walker.Next(); // съедаем lambda
-
-        if (!walker.CheckType(TokenTypes::BRACE_LEFT))
-            reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), "("));
-        walker.Next();
-
-        std::vector<FuncArg> params;
-        while (!walker.CheckType(TokenTypes::BRACE_RIGHT) && !walker.isEnd()) {
-            params.push_back(parseFunctionParameter());
-            if (walker.Check(TokenTypes::OPERATOR, ","))
-                walker.Next();
-            else
-                break;
-        }
-        if (!walker.CheckType(TokenTypes::BRACE_RIGHT))
-            reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), ")"));
-        else
-            walker.Next();
-
-        Node* return_type = nullptr;
-        bool saved_suppress = suppress_struct_literals;
-        suppress_struct_literals = true;   // `-> T { тело }`: `{` — тело лямбды
-        if (walker.Check(TokenTypes::OPERATOR, "-") && !walker.isEnd() && walker.safeGet(1).value == ">") {
-            walker.Next(); walker.Next(); // съедаем ->
-            return_type = parseAnnotation();
-            if (!return_type)
-                reportError(SYNTAX_ERRORS::WAITING_TYPE_EXPRESSION(walker.safeGet()));
-        } else {
-            reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), "->"));
-        }
-        suppress_struct_literals = saved_suppress;
-
-        // `lambda(...) -> T : { выражение }` — `:` обязателен, как и у `fn`.
-        if (walker.Check(TokenTypes::OPERATOR, ":"))
-            walker.Next();
-        else
-            reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), ":"));
-
-        if (!walker.CheckType(TokenTypes::BRACE_LEFT_CURVE))
-            reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), "{"));
-        walker.Next(); // съедаем {
-
-        Node* body = parseExpression();
-        if (!body)
-            reportError(SYNTAX_ERRORS::EXPECTED_EXPRESSION(walker.safeGet()));
-
-        if (!walker.CheckType(TokenTypes::BRACE_RIGHT_CURVE))
-            reportError(SYNTAX_ERRORS::WAITING(walker.safeGet(), "}"));
-        else
-            walker.Next();
-
-        return makeNode<struct NodeLambda>(params, return_type, body);
     }
 
     Node* parseNew() {
@@ -3214,52 +3156,6 @@ void printNode(Node* node, int level, const std::vector<bool>& levelsStatus, boo
                     std::cout << Style("[nullptr]", TerminalStyle::DIM_WHITE) << "\n";
                 }
             }
-            if (n->body) {
-                printPrefix(newStatus, level + 1, true);
-                std::cout << Style("Body", TerminalStyle::CYAN) << "\n";
-                std::vector<bool> bodyStatus = newStatus;
-                bodyStatus.push_back(true);
-                printNode(n->body, level + 2, bodyStatus, true);
-            }
-            return;
-        }
-        case NodeTypes::NodeLambda: {
-            auto n = static_cast<struct NodeLambda*>(node);
-            std::cout << Style("NodeLambda", TerminalStyle::BLUE) << "\n";
-            std::vector<bool> newStatus = levelsStatus;
-            newStatus.push_back(isCurrentLast);
-
-            for (size_t i = 0; i < n->params.size(); ++i) {
-                printPrefix(newStatus, level + 1, false);
-                String modStr;
-                if (!n->params[i].modifiers.empty()) {
-                    modStr = " [";
-                    for (size_t m = 0; m < n->params[i].modifiers.size(); ++m) {
-                        if (m) modStr += ", ";
-                        modStr += n->params[i].modifiers[m];
-                    }
-                    modStr += "]";
-                }
-                std::cout << Style("FuncArg (" + n->params[i].name + ")" + modStr, TerminalStyle::YELLOW) << "\n";
-                std::vector<bool> argStatus = newStatus;
-                argStatus.push_back(false);
-                if (n->params[i].type)
-                    printNode(n->params[i].type, level + 2, argStatus, !n->params[i].default_value);
-                if (n->params[i].default_value)
-                    printNode(n->params[i].default_value, level + 2, argStatus, true);
-            }
-
-            printPrefix(newStatus, level + 1, !n->body);
-            std::cout << Style("FuncReturnType", TerminalStyle::CYAN) << "\n";
-            std::vector<bool> rtStatus = newStatus;
-            rtStatus.push_back(!n->body);
-            if (n->return_type)
-                printNode(n->return_type, level + 2, rtStatus, true);
-            else {
-                printPrefix(rtStatus, level + 2, true);
-                std::cout << Style("[nullptr]", TerminalStyle::DIM_WHITE) << "\n";
-            }
-
             if (n->body) {
                 printPrefix(newStatus, level + 1, true);
                 std::cout << Style("Body", TerminalStyle::CYAN) << "\n";

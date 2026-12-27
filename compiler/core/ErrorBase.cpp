@@ -722,8 +722,7 @@ namespace SYNTAX_ERRORS {
         return BaseError("'ret' is not allowed outside of a function", token)
             .withType(MessageType::SyntaxError)
             .withCode(42)
-            .withHint("Move the 'ret' statement inside a function body.")
-            .withHint("Lambdas return a value via a 'namespace { ... }::member' expression, not via 'ret'.");
+            .withHint("Move the 'ret' statement inside a function body.");
     }
 
     BaseError BREAK_OUTSIDE_LOOP(const Token token) noexcept {

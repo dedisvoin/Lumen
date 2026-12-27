@@ -110,8 +110,6 @@ struct ASTAnalizer {
                 return false;
             case NodeTypes::NodeNamespace:
                 return containsExit(static_cast<struct NodeNamespace*>(node)->body, in_loop, in_func);
-            case NodeTypes::NodeLambda:
-                return containsExit(static_cast<struct NodeLambda*>(node)->body, in_loop, true);
             case NodeTypes::NodeVariableDeclaration:
                 return false; // РЅРµ Р·Р°С…РѕРґРёРј РІ РІС‹СЂР°Р¶РµРЅРёСЏ РґРµРєР»Р°СЂР°С†РёР№
             case NodeTypes::NodeBinaryMultiplicative:
@@ -512,7 +510,7 @@ struct ASTAnalizer {
           Р—Р°С‚РµРј СЂРµРєСѓСЂСЃРёРІРЅРѕ РѕР±С…РѕРґСЏС‚СЃСЏ РґРѕС‡РµСЂРЅРёРµ СѓР·Р»С‹ РјРѕРґРёС„РёРєР°С‚РѕСЂР°.
 
         NodeStatementsScope / С‚РµР»Р° С„СѓРЅРєС†РёР№ (NodeFunctionDeclaration), СЃС‚СЂСѓРєС‚СѓСЂ
-          (NodeStructDeclaration), РїСЂРѕСЃС‚СЂР°РЅСЃС‚РІ РёРјС‘РЅ (NodeNamespace), Р»СЏРјР±Рґ (NodeLambda):
+          (NodeStructDeclaration), namespaces (NodeNamespace):
             РїСЂРѕСЃС‚Рѕ СЂРµРєСѓСЂСЃРёРІРЅРѕ РїРѕСЃРµС‰Р°СЋС‚СЃСЏ РІСЃРµ РІР»РѕР¶РµРЅРЅС‹Рµ СѓР·Р»С‹.
 
         NodeVariableDeclaration:
@@ -871,9 +869,6 @@ struct ASTAnalizer {
             }
             case NodeTypes::NodeArray:
                 for (auto e : static_cast<struct NodeArray*>(node)->elements) semanticVisit(e);
-                break;
-            case NodeTypes::NodeLambda:
-                semanticVisit(static_cast<struct NodeLambda*>(node)->body);
                 break;
             case NodeTypes::NodeNew: {
                 auto n = static_cast<struct NodeNew*>(node);

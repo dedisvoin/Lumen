@@ -59,7 +59,7 @@ from Solar.menu_builder import MenuBuilder
 from Solar import themed_dialogs
 from Solar.documents import confirm_close
 from Solar.session import save_session, load_session
-from Solar.settings_dialog import open_settings
+from Solar.settings_dialog import SettingsTab, confirm_settings_close, open_settings
 from Solar.settings_store import app_settings
 from Solar.settings_apply import (
     apply_settings as _apply_settings,
@@ -522,6 +522,7 @@ class MainWindow(FramelessWindow):
         # Кнопка настроек — справа, перед системными кнопками окна
         self._settings_btn = _TitleBarIconButton(self.titleBar)
         self._settings_btn.setToolTip("Settings")
+        self._settings_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._settings_btn.setIconSize(QSize(16, 16))
         tb_lay = self.titleBar.hBoxLayout
         tb_lay.insertWidget(
@@ -623,6 +624,7 @@ class MainWindow(FramelessWindow):
         # (Key_Backtab нормализуется в Ctrl+Shift+Tab).
         self._cycle_tab_action = self._make_shortcut(
             "view.cycle_tab", self._cycle_tab)
+        self._settings_action = self._make_shortcut("view.settings", self._open_settings)
         self._cycle_tab_prev_action = self._make_shortcut(
             "view.cycle_tab_prev",
             lambda: self._cycle_tab(previous=True))
@@ -1074,6 +1076,9 @@ class MainWindow(FramelessWindow):
     # ---- current editor ----
 
     def _get_current_editor(self) -> Optional[CodeEditor]:
+        pane = self.tile_manager.get_active_pane()
+        if pane and isinstance(pane.tabs.currentWidget(), SettingsTab):
+            return None
         # Проверяем, не удалён ли active_editor
         ae = self.tile_manager.active_editor
         if ae is not None:
@@ -1083,7 +1088,6 @@ class MainWindow(FramelessWindow):
             except RuntimeError:
                 self.tile_manager.active_editor = None
 
-        pane = self.tile_manager.get_active_pane()
         if pane:
             current = pane.current_editor()
             if current is not None:
@@ -1441,6 +1445,10 @@ class MainWindow(FramelessWindow):
         return load_ui_icon("path_tree", QColor(self._tree_icon_color), alpha)
 
     def _save_file(self):
+        pane = self.tile_manager.get_active_pane()
+        if pane and isinstance(pane.tabs.currentWidget(), SettingsTab):
+            pane.tabs.currentWidget().save_and_apply()
+            return
         editor = self._get_current_editor()
         if editor:
             if editor.file_path:
@@ -1530,9 +1538,12 @@ class MainWindow(FramelessWindow):
         Раньше панель закрывалась молча и несохранённые изменения терялись.
         """
         pane = self.tile_manager.get_active_pane()
+        if pane and isinstance(pane.tabs.currentWidget(), SettingsTab):
+            pane._close_tab(pane.tabs.currentIndex())
+            return
         if not pane or len(self.tile_manager._panes) <= 1:
             return
-        if not confirm_close(self, pane.get_all_editors()):
+        if not confirm_settings_close([pane]) or not confirm_close(self, pane.get_all_editors()):
             return
         self.tile_manager.close_pane(pane)
 
@@ -1559,6 +1570,11 @@ class MainWindow(FramelessWindow):
             return
         self._closing = True
         children = all_detached_windows()
+        if not confirm_settings_close(pane for host in (self, *children)
+                                      for pane in host.tile_manager.panes()):
+            self._closing = False
+            event.ignore()
+            return
         for child in children:
             if not confirm_close(child, iter_editors(child)):
                 self._closing = False
@@ -1617,7 +1633,9 @@ class MainWindow(FramelessWindow):
 
     def _find_in_file(self):
         pane = self.tile_manager.get_active_pane()
-        if pane:
+        if pane and isinstance(pane.tabs.currentWidget(), SettingsTab):
+            pane.tabs.currentWidget().focus_search()
+        elif pane:
             pane.toggle_find_bar()
 
     def _find_next_in_file(self):

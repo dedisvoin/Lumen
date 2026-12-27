@@ -10,7 +10,10 @@ class Builder {
     Types& types;
     Graph graph;
     int here = Graph::entry, nextId = 0;
-    struct Loop { int stop, step; };
+    struct Loop { int stop, step; size_t depth; };
+    struct NodeFunctionDeclaration* function = nullptr;
+    std::set<int> external;
+    std::map<int, int> borrowedRoot;
     std::vector<Loop> loops;
     std::map<int, int> aliases;
     std::vector<std::map<String, int>> names{1};
@@ -31,8 +34,12 @@ class Builder {
     }
     int declare(const String& name) { return names.back()[name] = nextId++; }
     void op(Op action) { graph.blocks[here].ops.push_back(std::move(action)); }
+    void dropFrom(size_t depth) {
+        for (size_t i = names.size(); i > depth; --i)
+            for (auto& pair : names[i-1]) op({Kind::Drop, nullptr, pair.second});
+    }
     void leave() {
-        for (auto& pair : names.back()) op({Kind::Drop, nullptr, pair.second});
+        dropFrom(names.size() - 1);
         names.pop_back();
     }
     void scoped(Node* n, bool tail = false) {
@@ -45,6 +52,41 @@ class Builder {
         here = graph.block(); // disconnected until linked from another path
     }
 
+    int storageRoot(Node* n) {
+        n = unwrap(n);
+        while (n && (n->type == NodeMemberAccess || n->type == NodeArrayAccess)) {
+            n = unwrap(n->type == NodeMemberAccess
+                ? static_cast<struct NodeMemberAccess*>(n)->l_node
+                : static_cast<struct NodeArrayAccess*>(n)->base);
+        }
+        int id = lookup(n);
+        if (borrowedRoot.count(id)) return borrowedRoot.at(id);
+        if (id < 0 || external.count(id)) return -1;
+        graph.addressTaken.emplace(id, static_cast<struct NodeVariable*>(n)->name);
+        return id;
+    }
+    Fact address(Node* n) {
+        Fact f{Ty::Any, Nullness::NonNull};
+        int id = storageRoot(n);
+        if (id >= 0) {
+            f.owners.insert(id);
+            f.otherOrigin = false;
+        }
+        return f;
+    }
+    void escape(Node* site, Node* expr) {
+        if (!function || !expr) return;
+        auto* n = unwrap(expr);
+        if (function->returns_ref && n && n->type == NodeUnaryDereference)
+            n = unwrap(static_cast<struct NodeUnaryDereference*>(n)->node);
+        else if (function->returns_ref) {
+            op({Kind::Escape, site, -1, -1, address(n)});
+            return;
+        }
+        if (n && (n->type == NodeVariable || n->type == NodeUnaryAddressOf))
+            op({Kind::Escape, site, -1, lookup(n), value(n)});
+    }
+
     // Only literal and address facts are inferred here. Never evaluate an
     // initializer or re-run overload resolution while solving the graph.
     Fact value(Node* n) {
@@ -55,7 +97,12 @@ class Builder {
         case NodeNumber: return {static_cast<struct NodeNumber*>(n)->is_integer ? Ty::i64 : Ty::f64, Nullness::NonNull};
         case NodeString: return {static_cast<struct NodeString*>(n)->is_char ? Ty::Char : Ty::Str, Nullness::NonNull};
         case NodeBool: return {Ty::Bool, Nullness::NonNull};
-        case NodeNew: case NodeUnaryAddressOf: return {Ty::Any, Nullness::NonNull};
+        case NodeNew: {
+            Fact f{Ty::Any, Nullness::NonNull};
+            f.freshAllocation = true;
+            return f;
+        }
+        case NodeUnaryAddressOf: return address(static_cast<struct NodeUnaryAddressOf*>(n)->node);
         default: return {};
         }
     }
@@ -270,21 +317,26 @@ class Builder {
             auto* d = static_cast<struct NodeVariableDeclaration*>(n);
             expression(d->value_node);
             int src = lookup(d->value_node);
+            int root = -1;
+            bool ref = false, global = false;
+            for (auto* mod = raw; mod && mod->type == NodeModifier; ) {
+                auto* m = static_cast<struct NodeModifier*>(mod);
+                ref |= m->name == "ref";
+                global |= m->name == "global";
+                mod = m->node;
+            }
+            if (ref && src < 0) root = storageRoot(d->value_node);
             auto fact = value(d->value_node);
             fact.assigned = d->value_node != nullptr;
             Type annotation = types.typeFromTypeExpr(d->type_node);
             if (!annotation.isAny() && !annotation.isAuto()) fact.type = annotation;
             int id = declare(d->name);
-            for (auto* mod = raw; mod && mod->type == NodeModifier; ) {
-                auto* m = static_cast<struct NodeModifier*>(mod);
-                if (m->name == "ref" && src >= 0) {
-                    // The alias has a lexical lifetime, but reads and writes
-                    // refer to the original cell even through a chain of refs.
-                    aliases.emplace(id, src);
-                    return;
-                }
-                mod = m->node;
+            if (global || (!function && names.size() == 1)) external.insert(id);
+            if (ref && src >= 0) {
+                aliases.emplace(id, src);
+                return;
             }
+            if (ref) borrowedRoot.emplace(id, root);
             op({Kind::Write, n, id, src, fact});
             break;
         }
@@ -328,7 +380,7 @@ class Builder {
             else condition(test, enter, done);
             here = enter;
             if (each && each->decl) op({Kind::Write, each->decl, declare(each->decl->name)});
-            loops.push_back({done, update});
+            loops.push_back({done, update, names.size()});
             scoped(body);
             loops.pop_back();
             graph.link(here, update);
@@ -342,12 +394,16 @@ class Builder {
             break;
         }
         case NodeBreak: case NodeContinue:
-            if (!loops.empty()) jump(n->type == NodeBreak ? loops.back().stop : loops.back().step);
+            if (!loops.empty()) {
+                dropFrom(loops.back().depth);
+                jump(n->type == NodeBreak ? loops.back().stop : loops.back().step);
+            }
             break;
         case NodeReturn: {
             auto* r = static_cast<struct NodeReturn*>(n);
             if (!r->expr) op({Kind::BareReturn, n});
             expression(r->expr);
+            escape(n, r->expr);
             graph.blocks[here].result = n;
             jump(Graph::returned);
             break;
@@ -393,6 +449,7 @@ class Builder {
         default:
             expression(n);
             if (tail && n->type != NodeBinaryAssignment) {
+                escape(raw, n);
                 graph.blocks[here].result = n;
                 jump(Graph::returned);
             }
@@ -403,6 +460,7 @@ class Builder {
 public:
     explicit Builder(Types& t) : types(t) {}
     Graph build(struct NodeFunctionDeclaration* fn) {
+        function = fn;
         if (fn) {
             for (auto& p : fn->params) {
                 Fact fact;
@@ -410,7 +468,10 @@ public:
                 if (fact.type.isUnion())
                     for (auto& member : fact.type.container_1)
                         if (member == Ty::Null) fact.nulls = Nullness::MaybeNull;
-                op({Kind::Write, nullptr, declare(p.name), -1, fact});
+                int id = declare(p.name);
+                if (std::find(p.modifiers.begin(), p.modifiers.end(), "ref") != p.modifiers.end())
+                    external.insert(id);
+                op({Kind::Write, nullptr, id, -1, fact});
             }
             statement(fn->body, fn->return_type && !fn->returns_ref);
         } else {

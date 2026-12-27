@@ -323,7 +323,7 @@ class EditorTests(unittest.TestCase):
     def test_line_spacing_settings(self):
         from Solar import settings_store
         from Solar.constants import MAX_LINE_SPACING
-        from Solar.settings_dialog import SettingsDialog
+        from Solar.settings_dialog import SettingsTab
         path = self.root / "settings.json"
         store = settings_store.SettingsStore(path)
         self.enterContext(patch.object(settings_store, "_app_settings", store))
@@ -336,7 +336,8 @@ class EditorTests(unittest.TestCase):
         detached = child.tile_manager.panes()[0].add_editor()
         detached.zoomIn()
         base, child_base = editor.textHeight(0), detached.textHeight(0)
-        dialog = SettingsDialog(main.theme_manager, main.current_theme, main)
+        dialog = SettingsTab(main.theme_manager, main.current_theme, main)
+        dialog._nav.setCurrentItem(dialog._nav_items["editor"])
         self.addCleanup(sip.delete, dialog)
         key = "editor.line_spacing"
         spin = next(c.spin for k, c in dialog._controls if k == key)
@@ -356,7 +357,7 @@ class EditorTests(unittest.TestCase):
         dialog._apply_btn.click()
         self.assertEqual(editor.textHeight(0), base)
         self.assertEqual(detached.textHeight(0), child_base)
-        dialog.reject()
+        dialog.hide()
         child.close()
         main.close()
 
@@ -428,14 +429,125 @@ class EditorTests(unittest.TestCase):
         self.assertEqual(store.get_str("themes.current"), "Velvet Tide")
         main.close()
 
+    def test_settings_tab_reuse_move_and_close(self):
+        from Solar import settings_store
+        from Solar.settings_dialog import open_settings
+        store = settings_store.SettingsStore(self.root / "settings.json")
+        self.enterContext(patch.object(settings_store, "_app_settings", store))
+        self.edit()
+        self.ed.setCursorPosition(0, 2)
+        with patch("Solar.python_env.list_installed_pythons") as discover:
+            tab = open_settings(self.window)
+            discover.assert_not_called()
+        self.assertEqual(list(tab._pages), ["general"])
+        self.assertIs(self.pane.tabs.currentWidget(), tab)
+        self.assertFalse(tab.isWindow())
+        self.assertIsNone(self.pane.current_editor())
+        index = self.pane.tabs.indexOf(tab)
+        self.assertEqual(self.pane.tabs.tabBar().tabData(index)["type"], "settings")
+        self.pane.tabs.setCurrentIndex(0)
+        self.assertIs(open_settings(self.window), tab)
+        self.assertEqual(self.pane.tabs.count(), index + 1)
+        tab._search.setText("line spacing")
+        self.assertEqual(tab._title.text(), "Editor")
+        self.assertEqual(tab._stack.currentWidget().verticalScrollBar().value(), 0)
+        tab._search.setText("no such setting")
+        self.assertIs(tab._stack.currentWidget(), tab._empty)
+        tab._search.clear()
+        spin = dict(tab._controls)["editor.line_spacing"].spin
+        spin.setValue(6)
+        other = self.window.tile_manager.split_pane(self.pane, "right")
+        other._move_or_copy_tab(dict(type="settings", drag_index=index, widget_id=id(tab)),
+                                self.pane.tabs.tabBar())
+        self.assertIs(other.tabs.currentWidget(), tab)
+        self.assertIs(open_settings(self.window), tab)
+        self.assertEqual(spin.value(), 6)
+        other._close_tab(other.tabs.indexOf(tab))
+        self.assertIs(other.tabs.currentWidget(), tab)  # Cancel
+        self.ask.return_value = themed_dialogs.StandardButton.Discard
+        other._close_tab(other.tabs.indexOf(tab))
+        self.assertEqual(store.get_int("editor.line_spacing"), 0)
+        self.assertEqual(self.ed.getCursorPosition(), (0, 2))
+        self.assertTrue(self.ed.isModified())
+
+    def test_settings_tab_apply_and_external_theme(self):
+        from Solar import settings_store
+        store = settings_store.SettingsStore(self.root / "settings.json")
+        self.enterContext(patch.object(settings_store, "_app_settings", store))
+        main = MainWindow()
+        self.addCleanup(sip.delete, main)
+        main.show()
+        self.app.processEvents()
+        main._settings_btn.click()
+        pane = main.tile_manager.get_active_pane()
+        tab = pane.tabs.currentWidget()
+        self.assertIsNone(main._get_current_editor())
+        tab._show_themes()
+        tab._nav.setCurrentItem(tab._nav_items["editor"])
+        controls = dict(tab._controls)
+        main.apply_theme_to_all("Apricot Paper")
+        self.assertEqual(controls["themes.current"].get_value(), "Apricot Paper")
+        self.assertFalse(tab.has_changes())
+        controls["editor.line_spacing"].set_value(7)
+        self.assertTrue(tab.has_changes())
+        main._save_file()
+        self.assertEqual(store.get_int("editor.line_spacing"), 7)
+        self.assertEqual(store.get_str("themes.current"), "Apricot Paper")
+        self.assertFalse(tab.has_changes())
+        controls["editor.line_spacing"].set_value(2)
+        tab._discard_btn.click()
+        self.assertEqual(controls["editor.line_spacing"].get_value(), 7)
+        main._close_current_pane()
+        self.assertNotEqual(pane.tabs.currentWidget(), tab)
+        main.close()
+
+    def test_settings_tab_shortcuts_and_narrow_layout(self):
+        from Solar import settings_store
+        from Solar.settings_dialog import SettingsTab
+        store = settings_store.SettingsStore(self.root / "settings.json")
+        self.enterContext(patch.object(settings_store, "_app_settings", store))
+        main = MainWindow()
+        self.addCleanup(sip.delete, main)
+        main.resize(720, 635)
+        main.show()
+        main.activateWindow()
+        self.app.processEvents()
+        pane = main.tile_manager.get_active_pane()
+        ctrl = Qt.KeyboardModifier.ControlModifier
+        QTest.keyClick(main, Qt.Key.Key_Comma, ctrl)
+        self.app.processEvents()
+        tab = pane.tabs.currentWidget()
+        self.assertIsInstance(tab, SettingsTab)
+        self.assertTrue(tab._picker.isVisible())
+        self.assertFalse(tab._nav.isVisible())
+        tab._picker.setCurrentIndex(tab._picker.findData("editor"))
+        self.assertEqual(tab._title.text(), "Editor")
+        before = tab._samples["editor"].height()
+        tab._fields["editor.line_spacing"].set_value(4)
+        self.assertEqual(tab._samples["editor"].height(), before + 8)
+        QTest.keyClick(main, Qt.Key.Key_S, ctrl)
+        self.assertEqual(store.get_int("editor.line_spacing"), 4)
+        tab._picker.setCurrentIndex(tab._picker.findData("shortcuts"))
+        field = tab._fields["shortcuts.file.new"]._edit
+        field.setFocus()
+        QTest.keyClick(field, Qt.Key.Key_S, ctrl)
+        self.assertEqual(field.text(), "Ctrl+S")
+        self.assertTrue(tab.has_changes())
+        self.assertFalse(main.close())  # Decline to lose a settings draft.
+        tab._discard_btn.click()
+        QTest.keyClick(main, Qt.Key.Key_W, ctrl)
+        self.assertIsNot(pane.tabs.currentWidget(), tab)
+        main.close()
+
     def test_settings_theme_popup_and_cancel(self):
         from Solar import settings_store
-        from Solar.settings_dialog import SettingsDialog
+        from Solar.settings_dialog import SettingsTab
         store = settings_store.SettingsStore(self.root / "settings.json")
         self.enterContext(patch.object(settings_store, "_app_settings", store))
         manager = ThemeManager(str(solar_path("themes")))
         original = manager.current_theme
-        dialog = SettingsDialog(manager, original)
+        dialog = SettingsTab(manager, original)
+        dialog._show_themes()
         self.addCleanup(sip.delete, dialog)
         combo = next(c.combo for key, c in dialog._controls if key == "themes.current")
         stack = dialog._stack
@@ -458,7 +570,7 @@ class EditorTests(unittest.TestCase):
         combo.setCurrentText("Apricot Paper")
         self.assertFalse(popup.isVisible())
         self.assertEqual(dialog._theme_preview._current_theme, "Apricot Paper")
-        dialog.reject()
+        dialog._discard_btn.click()
         self.assertEqual(manager.current_theme, original)
         self.assertFalse(store.get_str("themes.current"))
 

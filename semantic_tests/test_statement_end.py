@@ -57,7 +57,7 @@ class StatementEnd(unittest.TestCase):
                     "fn f() : {} f();", "fn f() -> i64 : { 42 }",
                     "if (true) { 10 } else { 20 }",
                     "let x = if (true) { 10 } else { 20 };",
-                    "let x = lambda() -> i64 : { 1 };"):
+                    "fn one() -> i64 : ret 1; let x = one;"):
             with self.subTest(src=src):
                 self.assertFalse([d for d in analyze(src)[0] if d[2] == 1])
 

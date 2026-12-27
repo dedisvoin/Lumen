@@ -36,7 +36,6 @@
 #include "core/Nodes/NodeAppend.cpp"
 #include "core/Nodes/NodeReserve.cpp"
 #include "core/Nodes/NodeEvalBlock.cpp"
-#include "core/Nodes/NodeLambda.cpp"
 
 
 #include "core/ErrorBase.cpp"
@@ -80,7 +79,7 @@ struct CodeGenUnit {
     std::map<String, std::vector<FnSig>> instanceRegistry;
     std::map<String, std::vector<String>> enumMap;
     std::map<String, Node*> nsVars;
-    std::map<Node*, FnSig> lambdaMap;
+    std::map<Node*, FnSig> genericFnWrappers;
     std::vector<String> curParms;
     std::vector<String> curRefs;
     std::vector<String> refVars;
@@ -92,7 +91,6 @@ struct CodeGenUnit {
 
     bool inFn = false;
     bool curReturnsRef = false;
-    int lambdaSeq = 0;
     int gspecSeq = 0;
     int foreachSeq = 0;
     int capSeq = 0;
@@ -1076,12 +1074,6 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                 if (r.empty()) return "/* TBD call */ rt::Box::null()";
                 return r;
             }
-            case NodeTypes::NodeLambda: {
-                auto it = lambdaMap.find(node);
-                if (it == lambdaMap.end()) return "rt::Box::null()";
-                return "rt::Box::fn(&" + it->second.cpp + ", "
-                     + quote(functionSignature(it->second.node)) + ")";
-            }
             case NodeTypes::NodeGenericFnValue: {
                 auto* gv = static_cast<struct NodeGenericFnValue*>(node);
                 Node* base = gv->callee;
@@ -1094,8 +1086,8 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                         gv, static_cast<struct NodeVariable*>(base)->name);
                     if (!structType.empty()) return structType;
                 }
-                auto it = lambdaMap.find(node);
-                if (it == lambdaMap.end()) return "rt::Box::null()";
+                auto it = genericFnWrappers.find(node);
+                if (it == genericFnWrappers.end()) return "rt::Box::null()";
                 return "rt::Box::fn(&" + it->second.cpp + ", "
                      + quote(functionSignature(it->second.node)) + ")";
             }
@@ -1403,7 +1395,7 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                 s += "\n    } else {";
                 s += "\n        " + eb;
                 s += "\n    }";
-                // Обе ветки уже возвращают значение — выход из лямбды после if недостижим.
+                // Обе ветки уже возвращают значение — выход после if недостижим.
                 if (!endsWithReturn(tb) || !endsWithReturn(eb)) s += "\n    return rt::Box::null();";
                 s += "\n}()";
                 return s;
@@ -1825,7 +1817,6 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
             case NodeTypes::NodeMod:
             case NodeTypes::NodeCast:
             case NodeTypes::NodeFunctionCall:
-            case NodeTypes::NodeLambda:
             case NodeTypes::NodeGenericFnValue:
             case NodeTypes::NodeIf:
             case NodeTypes::NodeScope:
@@ -2529,7 +2520,6 @@ case NodeTypes::NodeStructDeclaration:
             case NodeTypes::NodeArrayType: return "ArrayType";
             case NodeTypes::NodeArray: return "Array";
             case NodeTypes::NodeArrayAccess: return "ArrayAccess";
-            case NodeTypes::NodeLambda: return "Lambda";
             case NodeTypes::NodeGenericFnValue: return "GenericFnValue";
             case NodeTypes::NodeNew: return "New";
             case NodeTypes::NodeTypeOf: return "TypeOf";
@@ -3117,8 +3107,7 @@ case NodeTypes::NodeStructDeclaration:
             String al = args.empty() ? gh : (gh.empty() ? args : args + ", " + gh);
             return sig->cpp + "(rt::Ctx(&rt::g_ctx), std::vector<rt::Box>{" + al + "})";
         }
-        // Динамический вызов значения (объект-литерал {Test{a:10}()}, лямбда
-        // как выражение): rt::call сам находит __call__ по типу значения.
+        // Dynamic calls use rt::call to look up __call__.
         String args = argVectorText(n->args);
         return "rt::call(" + emitExpr(callee) + ", " + envVar()
              + ", std::vector<rt::Box>{" + args + "})";
@@ -3242,33 +3231,6 @@ case NodeTypes::NodeStructDeclaration:
         return s;
     }
 
-    // лямбда РєР°Рє Р°РЅРѕРЅРёРјРЅР°СЏ С„СѓРЅРєС†РёСЏ (С„РёРєСЃРёСЂРѕРІР°РЅРЅС‹Р№, РЅРѕ СѓРЅРёРєР°Р»СЊРЅС‹Р№ cpp-РёРјСЏ)
-    struct NodeFunctionDeclaration* makeLambdaAsFunction(struct NodeLambda* n, const String& cpp) {
-        String name = cpp;   // РёРјСЏ РЅРµ РєРѕРЅС„Р»РёРєС‚СѓРµС‚: СЂРµРіРёСЃС‚СЂ СЃ лямбдаРјРё РѕС‚РґРµР»СЊРЅС‹Р№
-        struct NodeFunctionDeclaration* f = new struct NodeFunctionDeclaration(name, {}, n->params, n->return_type, n->body);
-        (void)cpp;
-        return f;
-    }
-
-    // Р»СЏРјР±РґС‹ РІСЃС‚СЂРµС‡Р°СЋС‚СЃСЏ РїРѕ СЃРёРЅС‚Р°РєСЃРёСЃСѓ С‚РѕР»СЊРєРѕ РєР°Рє РёРЅРёС†РёР°Р»РёР·Р°С‚РѕСЂС‹ `let x = lambda ...`
-    // (Р·РЅР°С‡РёС‚, РІ value_node РїРµСЂРµРјРµРЅРЅС‹С…). Р РµРіРёСЃС‚СЂРёСЂСѓРµРј Р·Р°СЂР°РЅРµРµ, РґРѕ РїСЂРѕС…РѕРґР° РѕРїСЂРµРґРµР»РµРЅРёР№.
-    void collectLambdas() {
-        for (auto* node : tree) {
-            Node* n = node;
-            while (n && n->type == NodeTypes::NodeModifier)
-                n = static_cast<struct NodeModifier*>(n)->node;
-            if (!n || n->type != NodeTypes::NodeVariableDeclaration) continue;
-            Node* v = static_cast<struct NodeVariableDeclaration*>(n)->value_node;
-            while (v && v->type == NodeTypes::NodeScope)
-                v = static_cast<struct NodeScope*>(v)->node;
-            if (v && v->type == NodeTypes::NodeLambda) {
-                String cpp = "lf_lambda_" + String(std::to_string(lambdaSeq++));
-                struct NodeFunctionDeclaration* f = makeLambdaAsFunction(static_cast<struct NodeLambda*>(v), cpp);
-                lambdaMap[v] = FnSig{f, cpp};
-            }
-        }
-    }
-
     // СЂРµРіРёСЃС‚СЂРёСЂСѓРµРј С„СѓРЅРєС†РёРё (РїСЂРµРїР°СЃСЃ): top-level, static-РјРµС‚РѕРґС‹ СЃС‚СЂСѓРєС‚СѓСЂ, С„СѓРЅРєС†РёРё namespace,
     // Р° С‚Р°РєР¶Рµ instance-РјРµС‚РѕРґС‹ РІ instanceRegistry, enum'С‹ РІ enumMap, ns-РїРµСЂРµРјРµРЅРЅС‹Рµ РІ nsVars
     // Подстановка generic-имён в дереве типа: T -> i64, Array[T] -> Array[i64].
@@ -3320,10 +3282,10 @@ case NodeTypes::NodeStructDeclaration:
     }
 
     // `id:[i64]` в value-позиции: синтезируем функцию-обёртку с конкретными
-    // типами и телом `ret id:[i64](x);`, кладём её в lambdaMap — generate()
+    // типами и телом `ret id:[i64](x);`, кладём её в genericFnWrappers — generate()
     // сам эмитит forward declaration и definition.
     void registerGenericFnValue(struct NodeGenericFnValue* gv) {
-        if (lambdaMap.count(gv)) return;
+        if (genericFnWrappers.count(gv)) return;
         Node* base = gv->callee;
         while (base && base->type == NodeTypes::NodeScope)
             base = static_cast<struct NodeScope*>(base)->node;
@@ -3385,7 +3347,7 @@ case NodeTypes::NodeStructDeclaration:
             label += declaredTypeName(gv->generics[i]);
         }
         label += "]";
-        lambdaMap[gv] = FnSig{wrapper, cpp, "", "", label};
+        genericFnWrappers[gv] = FnSig{wrapper, cpp, "", "", label};
     }
 
     // Дочерние узлы выражений: помимо «STRUCTURED» узлов (вызов, return, echo…)
@@ -3461,13 +3423,6 @@ case NodeTypes::NodeStructDeclaration:
                 children.push_back(s->type_expr);
                 for (auto* g : s->generics) children.push_back(g);
                 for (auto& in : s->inits) children.push_back(in.value);
-                break;
-            }
-            case NodeTypes::NodeLambda: {
-                auto* l = static_cast<struct NodeLambda*>(node);
-                for (auto& p : l->params) { children.push_back(p.type); children.push_back(p.default_value); }
-                children.push_back(l->return_type);
-                children.push_back(l->body);
                 break;
             }
             case NodeTypes::NodeIf: {
@@ -3989,7 +3944,7 @@ case NodeTypes::NodeStructDeclaration:
         String body;
         if (fn->body && fn->body->type == NodeTypes::NodeStatementsScope) {
             if (fn->return_type && !fn->returns_ref)
-                body = branchValue(fn->body, true);   // неявный return последнего выражения (как у lambda)
+                body = branchValue(fn->body, true);   // неявный return последнего выражения
             else
                 body = emitStmt(fn->body);
         }
@@ -4116,7 +4071,6 @@ case NodeTypes::NodeStructDeclaration:
             if (emitted_includes.insert(inc).second)
                 code += "#include \"" + inc + "\"\n";
         collectFunctions();
-        collectLambdas();
         collectGenericFnValues();
         // РіР»РѕР±Р°Р»СЊРЅС‹Р№ РєРѕРЅС‚РµРєСЃС‚ (СЂРѕРґРёС‚РµР»СЊ РІСЃРµС… call-РєРѕРЅС‚РµРєСЃС‚РѕРІ)
         code += "\nnamespace rt { Ctx g_ctx; } // глобальный контекст программы (родитель всех call-контекстов)\n";
@@ -4126,7 +4080,7 @@ case NodeTypes::NodeStructDeclaration:
             for (auto& sig : kv.second)
                 code += (sig.node && sig.node->is_extern ? String() : String("static "))
                       + "rt::Box " + sig.cpp + "(rt::Ctx, const std::vector<rt::Box>&);\n";
-        for (auto& kv : lambdaMap)
+        for (auto& kv : genericFnWrappers)
             code += "static rt::Box " + kv.second.cpp + "(rt::Ctx, const std::vector<rt::Box>&);\n";
         for (auto& kv : instanceRegistry)
             for (auto& sig : kv.second)
@@ -4139,8 +4093,8 @@ for (auto& kv : fnRegistry)
                 code += emitFn(sig.node, sig.cpp, sig.ns);
                 code += "\n";
             }
-        for (auto& kv : lambdaMap) {
-            code += "// " + (kv.second.label.empty() ? String("лямбда") : kv.second.label) + "\n";
+        for (auto& kv : genericFnWrappers) {
+            code += "// " + kv.second.label + "\n";
             code += emitFn(kv.second.node, kv.second.cpp);
             code += "\n";
         }
@@ -4221,7 +4175,7 @@ for (auto& kv : fnRegistry)
 
     // Сводка для строки "Emitting C++": число функций и объём кода.
     String emitStats() const {
-        return String(std::to_string(fnRegistry.size() + lambdaMap.size() + instanceRegistry.size()))
+        return String(std::to_string(fnRegistry.size() + genericFnWrappers.size() + instanceRegistry.size()))
              + String(" fn, ") + String(std::to_string(codeBytes)) + String(" bytes");
     }
 };

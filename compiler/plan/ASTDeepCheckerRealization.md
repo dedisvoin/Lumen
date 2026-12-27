@@ -113,7 +113,6 @@ static Node* unwrapModifier(Node* n) {
 - `NodeStatementsScope{ std::vector<Node*> nodes; }` — блок `{ }`
 - `NodeScope{ Node* node; }` — скобочное выражение `( )`
 - `NodeFor{ Node* init; Node* check; Node* update; Node* body; Token token; }`
-- `NodeLambda{ std::vector<FuncArg> params; Node* body; }`
 - `NodeFunctionCall{ Node* callee; std::vector<Node*> args; std::vector<Node*> generics; }`
 - `AbstractTreeT = std::vector<Node*>`
 
@@ -239,7 +238,7 @@ struct ASTDeepChecker {
                 break;
             }
 
-            // ===== блоки / циклы / лямбды =====
+            // ===== блоки / циклы =====
             case NodeTypes::NodeStatementsScope: {
                 auto n = static_cast<struct NodeStatementsScope*>(node);
                 scopes.push_back({});
@@ -253,15 +252,6 @@ struct ASTDeepChecker {
                 deepVisit(n->init);                       // let в init виден в теле
                 deepVisit(n->check);
                 deepVisit(n->update);
-                deepVisit(n->body);
-                scopes.pop_back();
-                break;
-            }
-            case NodeTypes::NodeLambda: {
-                auto n = static_cast<struct NodeLambda*>(node);
-                scopes.push_back({});
-                for (auto& p : n->params)
-                    declareLocal(p.name, SymbolKind::Parameter, Token());   // FuncArg не хранит токен
                 deepVisit(n->body);
                 scopes.pop_back();
                 break;
@@ -443,7 +433,7 @@ struct ASTDeepChecker {
 ## 4. Замечания по полям (почему именно так)
 
 - **`FuncArg` не имеет токена.** Для параметров позиция ошибки — `best-effort`:
-  используется `n->args_open_token` функции (или `Token()` для лямбды).
+  используется `n->args_open_token` функции.
   Дубликат имени параметра (`fn f(a, a)`) всё равно ловится по имени.
   Точный токен параметра — задача M3 (добавить `Token` в `FuncArg`).
 - **Глобальный `let` не дублируется.** `collectGlobal` кладёт все верхнеуровневые
@@ -518,7 +508,7 @@ error_container.viewError();
 - [ ] Добавлены фабрики `UNDECLARED_NAME`(100) и `REDECLARATION`(101) в `ErrorBase.cpp`.
 - [ ] Добавлены `Symbol`/`SymbolKind`/`unwrapModifier` и `#include <set>`.
 - [ ] `ASTDeepChecker` реализует `collectGlobal` + `deepVisit` + `resolve` + `declareLocal`.
-- [ ] Блоки/функции/структуры/пространства имён/for/lambda корректно push/pop область.
+- [ ] Блоки/функции/структуры/пространства имён/for корректно push/pop область.
 - [ ] `NodeVariable` даёт 100; локальный дубль имени даёт 101; глобальный дубль — одна 101.
 - [ ] `::` и `.` не вызывают ложных 100; примитивы в `builtins`.
 - [ ] Вызов `deep_checker()` добавлен в `lumenc.cpp` после `semantic_analizer();`.
@@ -615,8 +605,8 @@ error_container.viewError();
      по мере встречи. Поэтому `let a = b; let b = 1;` даст **100** на `b` (на момент
      `a` `b` ещё не объявлена), а `let b = 1; let a = b;` — чисто. Внутри одной
      области прямых ссылок вперёд **нет** (в отличие от глобальной, где есть).
-3. **Блок `{ }`, `for`, `struct`, `namespace`, `lambda`:** `push` → рекурсия в детей
-   → `pop`. Для `lambda`/`fn` параметры регистрируются внутри свежей области.
+3. **Блок `{ }`, `for`, `struct`, `namespace`:** `push` → рекурсия в детей
+   → `pop`. Для `fn` параметры регистрируются внутри свежей области.
    `NodeScope ( expr )` область **не** создаёт — просто спуск в `node`.
 4. **Использование имени** `NodeVariable`:
    - `resolve(name)`; если `nullptr` и имя не в `builtins` → **100** `UNDECLARED_NAME`.

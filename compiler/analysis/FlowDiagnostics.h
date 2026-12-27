@@ -2,6 +2,16 @@
 #include "../core/ErrorBase.cpp"
 
 namespace flow {
+inline BaseError expiredAddress(const Token& token) {
+    return BaseError("Pointer may refer to a variable outside its scope", token)
+        .withType(MessageType::Warning).withCode(226).asWarning()
+        .withHint("Keep the owner in scope until the last dereference.");
+}
+inline BaseError possibleEscape(const Token& token) {
+    return BaseError("Returned address may refer to local storage", token)
+        .withType(MessageType::Warning).withCode(227).asWarning()
+        .withHint("Return a value or an address that outlives the function on every path.");
+}
 inline BaseError unreachable(const Token& token) {
     return BaseError("Unreachable code", token).withType(MessageType::Warning)
         .withCode(220).asWarning().withHint("No control-flow path reaches this statement.");

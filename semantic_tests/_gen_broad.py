@@ -40,7 +40,6 @@ let a: Array[P] = {P{x:1}, P{x:2}};
 echo a[1].x;
 ''')
 
-# 29 functions as values not supported? skip lambda; but Func type assign from fn? tested maybe.
 w('29_function_values/assign_named_fn.lm', '''
 // @name: assign named function to Func
 // @run: -r

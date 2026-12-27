@@ -35,7 +35,6 @@ namespace Literals {
         "Func",
         "Tuple",
         "Array",
-        "lambda",
         "assert",
         "as",
         "exit",

@@ -19,6 +19,7 @@ from PyQt6.QtWidgets import (
 from Solar.widgets.code_editor import CodeEditor
 from Solar.widgets.terminal import TerminalWidget
 from Solar.codesnap.tab import CodeSnapTab
+from Solar.settings_dialog import SettingsTab
 from Solar.widgets.diagnostics_widget import DiagnosticsWidget
 from Solar.widgets.symbols_widget import SymbolsWidget
 from Solar.widgets.lsp_servers_widget import LspServersWidget
@@ -104,6 +105,8 @@ class DraggableTabBar(QTabBar):
             return load_ui_icon("Symbols", fg)
         if isinstance(widget, LspServersWidget):
             return load_ui_icon("lsp", fg)
+        if isinstance(widget, SettingsTab):
+            return load_ui_icon("settings", fg)
         editor = self._tab_editor(index)
         if editor is not None:
             return file_icon_for_path(editor.file_path, fg)
@@ -189,7 +192,7 @@ class DraggableTabBar(QTabBar):
             elif isinstance(widget, SymbolsWidget):
                 # Вкладка символов — такая же эфемерная, переносится живьём
                 tab_data["widget_id"] = id(widget)
-            elif isinstance(widget, (LspServersWidget, CodeSnapTab)):
+            elif isinstance(widget, (LspServersWidget, CodeSnapTab, SettingsTab)):
                 # Служебная вкладка переносится живьём.
                 tab_data["widget_id"] = id(widget)
         tab_data["title"] = tab_text

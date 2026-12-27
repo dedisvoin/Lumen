@@ -17,6 +17,7 @@ from PyQt6.QtWidgets import (
 
 from Solar.documents import confirm_close, path_key
 from Solar.codesnap.tab import CodeSnapTab
+from Solar.settings_dialog import SettingsTab
 from Solar.widgets.code_editor import CodeEditor
 from Solar.widgets.breadcrumbs import BreadcrumbsBar
 from Solar.widgets.diagnostics_widget import DiagnosticsWidget
@@ -150,7 +151,7 @@ class EditorPane(QWidget):
             elif isinstance(widget, DiagnosticsWidget):
                 # Активная панель определяется по фокусу (get_active_pane)
                 widget.setFocus()
-            elif isinstance(widget, SymbolsWidget):
+            elif isinstance(widget, (SymbolsWidget, SettingsTab)):
                 widget.setFocus()
 
     # --- поиск по файлу ---
@@ -464,6 +465,8 @@ class EditorPane(QWidget):
         # При drag&drop-перемещении таба контент уже скопирован в новый таб,
         # поэтому диалог сохранения для исходного не показываем
         suppress_prompt = getattr(tab_bar, "_suppress_prompt", False)
+        if isinstance(widget, SettingsTab) and not suppress_prompt and not widget.confirm_close():
+            return
         if (isinstance(widget, CodeEditor) and widget.isModified()
                 and not suppress_prompt):
             if not confirm_close(self, [widget]):
@@ -834,7 +837,7 @@ class EditorPane(QWidget):
         return self._add_tab_widget(widget, "LSP Servers",
                                     {"type": "lsp_servers"})
 
-    def _take_codesnap_widget(self, data: dict, source):
+    def _take_tool_widget(self, data: dict, source, expected_type):
         from PyQt6.QtWidgets import QTabBar, QTabWidget
         if not isinstance(source, QTabBar):
             return None
@@ -845,17 +848,11 @@ class EditorPane(QWidget):
         if not (0 <= idx < tab_widget.count()):
             return None
         widget = tab_widget.widget(idx)
-        if not isinstance(widget, CodeSnapTab):
+        if not isinstance(widget, expected_type):
             return None
         if data.get("widget_id") is not None and id(widget) != data["widget_id"]:
             return None
         tab_widget.removeTab(idx)
-        bar = tab_widget.tabBar()
-        if bar is not None:
-            try:
-                bar._codesnap_handed_off = True
-            except Exception:
-                pass
         return widget
 
     def _accept_codesnap_widget_live(self, widget, data: dict):
@@ -900,8 +897,14 @@ class EditorPane(QWidget):
                 return self._add_lsp_servers_widget(widget)
             return
 
+        if data.get("type") == "settings":
+            widget = self._take_tool_widget(data, source, SettingsTab)
+            if widget is not None:
+                return self._add_tab_widget(widget, "Settings", {"type": "settings"})
+            return
+
         if data.get("type") == "codesnap":
-            widget = self._take_codesnap_widget(data, source)
+            widget = self._take_tool_widget(data, source, CodeSnapTab)
             if widget is not None:
                 res = self._accept_codesnap_widget_live(widget, data)
                 if res is not None:
@@ -989,7 +992,7 @@ class EditorPane(QWidget):
              if show else f"border-{side}: 0px solid {tc.border}")
             for side, show in sides
         )
-        self.tabs.setStyleSheet(f"""
+        style = f"""
             QTabWidget {{
                 background: {tc.bg};
             }}
@@ -998,7 +1001,9 @@ class EditorPane(QWidget):
                 background: transparent;
                 margin-top: -1px;
             }}
-        """)
+        """
+        if self.tabs.styleSheet() != style:
+            self.tabs.setStyleSheet(style)
 
     def refresh_borders(self):
         """Пересчитывает рамки после изменения дерева панелей (split/close)."""
@@ -1030,7 +1035,7 @@ class EditorPane(QWidget):
                 widget.apply_theme(theme_name)
             elif isinstance(widget, SymbolsWidget):
                 widget.apply_theme(theme_name)
-            elif isinstance(widget, (LspServersWidget, CodeSnapTab)):
+            elif isinstance(widget, (LspServersWidget, CodeSnapTab, SettingsTab)):
                 widget.apply_theme(theme_name)
 
     def activate_editor(self, editor: CodeEditor) -> bool:

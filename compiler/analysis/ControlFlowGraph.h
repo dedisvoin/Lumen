@@ -4,7 +4,7 @@
 #include <set>
 
 namespace flow {
-enum class Kind { Statement, Read, Deref, Write, Invalidate, Forget, Drop, BareReturn };
+enum class Kind { Statement, Read, Deref, Write, Invalidate, Forget, Drop, BareReturn, Escape };
 struct Op {
     Kind kind;
     Node* node;
@@ -25,6 +25,7 @@ struct Block {
 };
 struct Graph {
     std::set<int> reassigned;
+    std::map<int, String> addressTaken;
     static constexpr int entry = 0, fallthrough = 1, returned = 2, terminated = 3;
     std::vector<Block> blocks = std::vector<Block>(4);
     int block() {

@@ -50,7 +50,7 @@ p.get(0); v._data; Vec[i64]::filled(4);      // .-авто-разыменова�
 
 ## Состояние M1-M4 (прогресс)
 - M1: `TypeType::STRUCT` + `int_args`/`arg_mask`, `Type::StructType(name,targs,vargs,mask)`, `isStruct()/==/>>/toString`; `RuntimeStruct` + `new_struct`; `formatValue` → `(Vec[i64, 8] { _data: {...}, len: 3 })`.
-- M2: `parseStruct` принимает `[GenericParam, ...]`; `NodeStructLiteral` (type_expr, generics, inits, шорткат `{ x }`, хвостовая запятая); дизамбигуация `[` по `(`/`{`; подавление литералов вокруг `-> return_type` (флаг `suppress_struct_literals` в fn/lambda).
+- M2: `parseStruct` принимает `[GenericParam, ...]`; `NodeStructLiteral` (type_expr, generics, inits, шорткат `{ x }`, хвостовая запятая); дизамбигуация `[` по `(`/`{`; подавление литералов вокруг `-> return_type` (флаг `suppress_struct_literals` в fn).
 - M3 (DeepAnalizer): реестр `structs` (StructSymbol: fields + методы FunctionContainer + decl_context); `buildStructInstance` (связывание targs/vargs/mask); `materializeStruct` (дефолты в bind-контексте, литералы в контексте вызывающего, adopt `{}`, strict); литeral/инстанс-тип/`let w: Vec[i64,-1] = ...`; member get (auto-deref)/assign; индекс-запись поля `self._data[i]`; методы с self-write-back; static через `::`; вложенные структуры. Автоприрост динамических массивов по `arr[len]==size` убран: запись по индексу за пределами существующих элементов — всегда `ARRAY_INDEX_OUT_OF_RANGE` (в т.ч. в `SetIndexRec`).
 - M4 (валидация) — сделано:
   - `PRIVATE_FIELD` (115): чтение/запись приватного поля вне тела структуры (трек через `active_struct`, выставляемый вокруг тела метода и статика, включая `::`-методы).

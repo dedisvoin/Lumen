@@ -13,7 +13,6 @@ from Solar import themed_dialogs
 from Solar.codesnap.renderer import BACKDROPS
 from Solar.codesnap.view import CodeSnapView
 from Solar.theme_utils import ThemeColors, _wcag_contrast
-from Solar.widgets.file_icons import load_ui_icon
 
 
 class CodeSnapTab(QWidget):
@@ -109,6 +108,7 @@ class CodeSnapTab(QWidget):
             self.dimensions.clear()
 
     def apply_theme(self, theme_name: str):
+        from Solar.widgets.file_icons import load_ui_icon
         self.theme_name = theme_name
         tc = ThemeColors.from_theme_manager(self.theme_manager, theme_name)
         self.preview.theme = tc
