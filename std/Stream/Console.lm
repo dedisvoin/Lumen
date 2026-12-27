@@ -20,7 +20,7 @@ fn __out__(ref self) -> str | char {
 }
  ?*/
     fn print(args: Array[auto], sep: str | char = ", ", end: str | char = "") -> Null  : {
-        strict let size_: i32 = sizeof(args) as i32;
+        strict let size_: i64 = sizeof(args);
         for (let i: i64 = 0; i < size_; i++;) {
             out args[i];
             if (i != size_ - 1) out sep;

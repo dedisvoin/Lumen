@@ -11,6 +11,82 @@ from semantic_tests.test_flow_analysis import ROOT, analyze
 
 
 class CallAnalysis(unittest.TestCase):
+    def test_unresolved_names(self):
+        for src in ['echo missing;', 'let x=missing+1;', 'missing=1;',
+                    'fn f() : { echo missing; }', 'if(true) { let local=1; } echo local;',
+                    'echo later; let later=1;', 'echo missing.value;', 'echo Nope::method();',
+                    'fn f(n:i64) : {} f(missing);']:
+            with self.subTest(src=src):
+                self.check(src, 73)
+        self.check('let x=10; echo x.missing;', 111)
+        self.check('let x=10; x.missing();', 111)
+        self.check('echo missing();', 92)
+        self.check('namespace M { let x=1; } echo M::y;', 87)
+        self.check('enum Color { Red } echo Color::Misspelled;', 122)
+        self.check('let n=1; strict let x:n=2;', 75)
+        self.check('let Small=i8; strict let x:Small=1;', 76)
+        self.check('struct S { fn bad(ref self) : { echo missing; } }', 73)
+        self.check('echo sizeof(missing);', 73)
+        self.check('fn f(x:i64=missing) : {}', 73)
+        self.check('struct S {} echo S::missing;', 112)
+        self.check('let obj=namespace {let x=missing;};', 73)
+        self.check('let T=i64; fn f(x:T) : {echo x;} f("s");', 93)
+        self.check('let n=1; echo n::x;', 166)
+
+    def test_unresolved_type_names(self):
+        for src in ['strict let x:Misspelled=1;', 'let x:Array:[Missing];',
+                    'fn f(x:Missing) : {}', 'fn f() -> Missing : ret 1;',
+                    'struct S { let value:Missing; }', 'echo 1 as Missing;',
+                    'let x=Missing{};', 'struct[T] S {let x:T;} let a=S:[Missing]{x:1};']:
+            with self.subTest(src=src):
+                self.check(src, 229)
+
+    def test_name_error_recovery(self):
+        raw, hints = [], []
+        src = 'let x:auto = missing.value;\nstrict let y:i64=x;\necho alsoMissing;'
+        diagnostics, _ = analyze(src, raw_diagnostics=raw, hints=hints)
+        self.assertEqual([d for d in diagnostics if d[2] == 1], [(73, 0, 1), (73, 2, 1)])
+        self.assertEqual(raw[0]['range']['start'], dict(line=0, character=13))
+        self.assertIn('missing', raw[0]['message'])
+        self.assertFalse(hints)
+        obj = 'struct S{let a:i64;} let s=S{a:1}; '
+        for src, code in [('fn f(x:i64) -> i64 : ret x; let y=f(missing());', 92),
+                          (obj + 'let y=s.bad;', 109), (obj + 'let y=s.bad();', 112),
+                          ('let a=Array:[i64]{1}; let y=a+missing;', 73)]:
+            with self.subTest(src=src):
+                diagnostics, hover = analyze(src + '\necho y;')
+                self.assertEqual(diagnostics, [(code, 0, 1)])
+                self.assertIn('let y: unresolved', hover[1])
+        self.check('struct S {fn f(ref self) : {missing();}}', 92)
+
+    def test_explicit_any_vs_unresolved(self):
+        hints = []
+        diagnostics, hover = analyze('fn id(x:any) -> any : ret x; let y:auto=id(1);\necho y;',
+                                     hints=hints)
+        self.assertFalse(diagnostics)
+        self.assertIn('let y: any', hover[1])
+        self.assertIn(' > any', [h['label'] for h in hints])
+        hints = []
+        diagnostics, hover = analyze('fn f() -> auto : ret f(); let v:auto=f();\necho v;', hints=hints)
+        self.assertFalse(diagnostics)
+        self.assertIn('let v: unknown', hover[1])
+        self.assertFalse(hints)
+        diagnostics, hover = analyze('let x=missing;\necho x;')
+        self.assertEqual(diagnostics, [(73, 0, 1)])
+        self.assertIn('let x: unresolved', hover[1])
+
+    def test_lexical_names(self):
+        for src in ['fn f(x:any) : { echo x.value; x.run(); }',
+                    'fn f[T](x:T) -> T : ret x; echo f(1);',
+                    'fn f() -> i64 : ret g(); fn g() -> i64 : ret 1;',
+                    'let x=1; if(true) { let x="s"; echo x; } strict let n:i64=x;',
+                    'namespace M { let x=1; } echo M::x;',
+                    'enum Color { Red, Blue } echo Color::Red;',
+                    'let N=i64; strict let x:N=1;',
+                    'struct A { let b:B; } struct B {let n:i64;}']:
+            with self.subTest(src=src):
+                self.check(src)
+
     box = ('struct[T] Box { let value:T; fn get(ref self) -> T : ret self.value; '
            'fn set(ref self, x:T) : { self.value = x; } '
            'static fn make(x:T) -> Box:[T] : ret Box:[T]{value:x}; }\n')
@@ -31,7 +107,8 @@ class CallAnalysis(unittest.TestCase):
 
     def test_generic_struct_alias_and_defaults(self):
         self.check(self.box + 'let B=Box:[i64]; let bad=B{value:"bad"};', 83)
-        self.check(self.box + 'let b=Box:[f64]{value:4};')
+        self.check(self.box + 'let b=Box:[f64]{value:4};', 83)
+        self.check(self.box + 'let b=Box:[f64]{value:4 as f64};')
         self.check('struct[N:i64,T=str] S { let x:T; } let s=S:[2]{x:1};', 83)
         self.check(self.box + 'let b=Box:[i64]{oops:1};', 109)
         self.check(self.box + 'let b=Box:[str]{value:"a"}; echo b.oops;', 109)

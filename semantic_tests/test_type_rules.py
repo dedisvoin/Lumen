@@ -57,7 +57,7 @@ class Rules(unittest.TestCase):
     def test_reject(self):
         for src, code in [
             ('struct S { strict let x: i8; } let s = S{x: 128};', 76),
-            ('struct S { strict let x: i8; } let s = S{x: 1}; s.x = 128;', 76),
+            ('struct S { strict let x: i8; } let s = S{x: 1 as i8}; s.x = 128;', 76),
             ('strict let a: Array:[i64] = {1}; a[0] = "bad";', 83),
             ('strict let n: i64 = "s";', 76),
             ('strict let n: auto;', 78),
@@ -81,39 +81,109 @@ class Rules(unittest.TestCase):
                 self.assertIn(f'[{code}]', self.cli(src, '-r'))
                 self.assertIn(f'[{code}]', self.cli(src, '-c', '-o', self.src.with_suffix('.cpp')))
 
-    def test_widening(self):
-        self.both('strict let a: i8 = -128; a = 127; strict let b: i16 = a; '
-                  'strict let c: i32 = b; strict let d: i64 = c; strict let e: f64 = c; '
-                  'let h = 2.5 as f16; strict let f: f32 = h; strict let g: f64 = f; '
+    def test_explicit_numeric_only(self):
+        vec = 'struct[T] Vec2 { strict let x:T; strict let y:T; } '
+        cases = [
+            (vec + 'let v=Vec2:[i8]{x:10,y:20};', 76),
+            ('strict let n:i8 = (-1);', 76),
+            ('strict let n:i64 = 10 as i8;', 76),
+            ('strict let n:f64 = 1 as i32;', 76),
+            ('strict let n:f64 = 1.0 as f32;', 76),
+            ('strict let n:i8 | f64 = 1;', 76),
+            ('strict let n:?i16 = 1;', 76),
+            ('strict let n:i8 = 1 as i8; n=2;', 83),
+            ('strict let n:i8 = 1 as i8; let p=&n; *p=2;', 83),
+            ('strict let n:i8 = 1 as i8; ref let r=n; r=2;', 83),
+            ('strict let n:i8 = 1 as i8; n+=2;', 228),
+            ('let a=Array:[i8]{1};', 187),
+            ('let a=Tuple:[i8]{1};', 83),
+            ('fn f(x:i8) : { echo x; } f(1);', 93),
+            ('fn f() -> i64 : ret 1 as i8; echo f();', 98),
+        ]
+        cases += [('echo (1 as i8) ' + op + ' 2;', 228)
+                  for op in ['+', '-', '*', '/', '%', '==', '!=', '<', '>', '<=', '>=',
+                             '&', '|', '^', '<<', '>>']]
+        cases += [('echo 1 == 1.0;', 228), ('echo 1.0 + (1.0 as f32);', 228)]
+        for src, code in cases:
+            with self.subTest(src=src):
+                self.assertIn((code, 0, 1), analyze(src)[0])
+                for flags in [('-r',), ('-c', '-o', self.src.with_suffix('.cpp'))]:
+                    output = self.cli(src, *flags)
+                    self.assertIn(f'[{code}]', output)
+                    if code == 228:
+                        self.assertIn(' as ', output)
+        self.both(vec + 'let v=Vec2:[i8]{x:10 as i8,y:20 as i8}; '
+                  'echo typeof(v.x); echo v.x + v.y; echo (v.x as i64) == 10; '
+                  'strict let n:i8 | i64 = 1; echo typeof(n);', ['i8', '30', 'true', 'i64'])
+
+    def test_numeric_type_matrix(self):
+        types = 'i8 i16 i32 i64 f16 f32 f64'.split()
+        pairs = [(a, b) for a in types for b in types]
+        for pattern, code in [
+                ('strict let v{i}:{b} = 1 as {a};', 76),
+                ('echo (1 as {a}) + (1 as {b});', 228),
+                ('echo (1 as {a}) == (1 as {b});', 228),
+                ('echo ((1 as {a}) as {b}) == (1 as {b});', None)]:
+            with self.subTest(pattern=pattern):
+                source = '\n'.join(pattern.format(i=i, a=a, b=b) for i, (a, b) in enumerate(pairs))
+                expected = [(code, i, 1) for i, (a, b) in enumerate(pairs) if code and a != b]
+                self.assertCountEqual(analyze(source)[0], expected)
+
+    def test_explicit_widening(self):
+        self.both('strict let a: i8 = (-128) as i8; a = 127 as i8; strict let b: i16 = a as i16; '
+                  'strict let c: i32 = b as i32; strict let d: i64 = c as i64; strict let e: f64 = c as f64; '
+                  'let h = 2.5 as f16; strict let f: f32 = h as f32; strict let g: f64 = f as f64; '
                   'echo typeof(a); echo typeof(b); echo typeof(c); echo typeof(d); '
                   'echo typeof(e); echo typeof(f); echo typeof(g); echo d;',
                   ['i8', 'i16', 'i32', 'i64', 'f64', 'f32', 'f64', '127'])
 
+    def test_numeric_identity(self):
+        self.both('strict let a:i8=1 as i8; a++; echo typeof(a); echo a; '
+                  'let b=2.0 as f32; --b; echo typeof(b); '
+                  'let big = 1 << 54; echo big == (big + 1); echo big < (big + 1); '
+                  'echo (big + 1) & 1; echo typeof(Tuple:[i8]{a}[0]);',
+                  ['i8', '2', 'f32', 'false', 'true', '1', 'i8'])
+
+    def test_numeric_runtime_guards(self):
+        for src in [
+            'fn f(x:any,y:any) -> auto : ret x+y; echo f(1,2.0);',
+            'fn f(x:any,y:any) -> auto : ret x==y; echo f(1,2.0);',
+            'struct[T] Box { strict let x:T; } fn f(x:any) : { let b=Box:[i8]{x:x}; echo b.x; } f(1);',
+        ]:
+            with self.subTest(src=src):
+                self.assertIn('ExecutableError', self.cli(src, '-r'))
+                log = self.cli(src, '-build', '-o', self.exe)
+                self.assertTrue(self.exe.exists(), log[:800])
+                p = subprocess.run([self.exe], capture_output=True, timeout=10)
+                self.exe.unlink()
+                self.assertNotEqual(p.returncode, 0, p.stdout)
+                self.assertIn(b'as', p.stderr)
+
     def test_params_and_returns(self):
-        self.both('fn up(x: i32) -> i64 : { echo typeof(x); ret x; } '
-                  'let v = 12 as i16; let w = up(v); echo typeof(w);', ['i32','i64'])
+        self.both('fn up(x: i32) -> i64 : { echo typeof(x); ret x as i64; } '
+                  'let v = 12 as i16; let w = up(v as i32); echo typeof(w);', ['i32','i64'])
 
     def test_const_pointer(self):
         self.both('let x = 1; const let p = &x; *p = 2; echo x;', ['2'])
 
     def test_storage(self):
-        self.both('strict let a: i8 = 0; ref let b = a; b = 12; let p = &a; *p = -2; '
+        self.both('strict let a: i8 = 0 as i8; ref let b = a; b = 12 as i8; let p = &a; *p = (-2) as i8; '
                   'let copy = a; copy = "ok"; echo typeof(a); echo a; echo copy;',
                   ['i8', '-2', 'ok'])
 
     def test_fields(self):
-        self.both('struct S { strict let x: i8; } let s = S{x: 1}; s.x = 2; echo typeof(s.x); echo s.x;',
+        self.both('struct S { strict let x: i8; } let s = S{x: 1 as i8}; s.x = 2 as i8; echo typeof(s.x); echo s.x;',
                   ['i8', '2'])
 
     def test_suffix(self):
         self.both('strict let x: i64? = null; x = 1; x = null; echo typeof(x);', ['Null'])
 
     def test_literal_argument(self):
-        self.both('fn f(x: i8) -> i16 : { echo typeof(x); ret x; } echo typeof(f(42));',
+        self.both('fn f(x: i8) -> i16 : { echo typeof(x); ret x as i16; } echo typeof(f(42 as i8));',
                   ['i8', 'i16'])
 
     def test_array_write(self):
-        self.both('strict let a: Array:[i8] = {1 as i8}; a[0] = 12; echo typeof(a[0]);', ['i8'])
+        self.both('strict let a: Array:[i8] = {1 as i8}; a[0] = 12 as i8; echo typeof(a[0]);', ['i8'])
 
     def test_annotation_identity(self):
         self.both('let a: auto = null; a = 1; let b: any = i64; echo typeis(a); echo typeis(b);',

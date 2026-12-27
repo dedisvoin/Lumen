@@ -10,18 +10,7 @@ inline int intWidth(std::string_view t) {
 inline int precision(std::string_view t) {
     return t=="f16" ? 11 : t=="f32" ? 24 : t=="f64" ? 53 : 0;
 }
-inline bool numeric(std::string_view from, std::string_view to, bool literal=false, long long value=0) {
-    int a = intWidth(from), b = intWidth(to);
-    if (a && b) {
-        if (a <= b) return true;
-        const long long bound = 1LL << (b-1);
-        return literal && value >= -bound && value < bound;
-    }
-    int mantissa = precision(to);
-    if (!mantissa) return false;
-    if (a) return a-1 <= mantissa;
-    return precision(from) && precision(from) <= mantissa;
-}
+
 }
 #endif
 
@@ -190,7 +179,6 @@ struct Box {
     std::string  ftype;   // P2-14: сигнатура функции-значения для typeof()
     struct Contract { std::string type; bool immutable; };
     std::shared_ptr<const Contract> contract;
-    bool integer_literal = false;
     std::string  dtype;   // объявленный тип аргумента, принесённый в ref-параметр (typeis)
     std::string  rtype;   // реифицированное имя generic-структуры ("Number[f64]") для typeof;
                           // tname остаётся базовым ("Number") для object(...), дюндеров и static-полей
@@ -256,11 +244,14 @@ struct Box {
             v.strict_fields = std::make_shared<std::set<std::string>>(std::move(strict));
         return v;
     }
+    static void check_numeric_fields(std::map<std::string, Box>& fields,
+                                     const std::map<std::string, std::string>& declared);
     static Box strct(const std::string& name, std::map<std::string, Box> f,
                      std::map<std::string, std::string> fd = {},
                      const std::string& rtype = "") {
         Box v; v.t = T_STRUCT; v.tname = name;
         v.rtype = rtype;
+        if (!fd.empty()) check_numeric_fields(f, fd);
         v.sm = std::make_shared<std::map<std::string, Box>>(std::move(f));
         if (!fd.empty()) v.fdecl = std::make_shared<std::map<std::string, std::string>>(std::move(fd));
         return v;
@@ -399,7 +390,6 @@ static inline Box value_copy(const Box& src, int depth) {
 static inline Box value_copy(Box&& src, int depth) {
     if (!depth) {
         src.contract.reset();
-        src.integer_literal = false;
     }
     if (depth > kMaxAliasDepth) return std::move(src);
     if (src.t == Box::T_STRUCT) {
@@ -768,30 +758,11 @@ static inline Box input(const Box& prompt) {
 }
 
 
-static inline int rank_i(Box::Tag t) {
-    switch (t) {
-        case Box::T_i8: return 1;
-        case Box::T_i16: return 2;
-        case Box::T_i32: return 3;
-        case Box::T_i64: return 4;
-        default: return 0;
-    }
-}
-static inline int rank_f(Box::Tag t) {
-    switch (t) {
-        case Box::T_f16: return 1;
-        case Box::T_f32: return 2;
-        case Box::T_f64: return 3;
-        default: return 0;
-    }
-}
-static inline Box::Tag result_t(const Box& l, const Box& r) {
-    bool af = is_f(l), bf = is_f(r);
-    if (af || bf) {
-        if (af && bf) return rank_f(l.t) >= rank_f(r.t) ? l.t : r.t;
-        return af ? l.t : r.t;
-    }
-    return rank_i(l.t) >= rank_i(r.t) ? l.t : r.t;
+static inline std::string tyname(const Box& v);
+static inline void require_same_numbers(const Box& l, const Box& r) {
+    if (l.t != r.t && is_num(l) && is_num(r))
+        rt_fatal("Numeric operands must have the same type, found " + tyname(l) +
+                 " and " + tyname(r) + ". Convert explicitly with 'as'.");
 }
 
 // Зеркало DeepAnalizer::binaryMath для подмножества M0.
@@ -849,7 +820,8 @@ static inline Box bin(char op, const Box& l, const Box& r) {
         return ptr_at(p.addr + step);
     }
     if (!is_num(l) || !is_num(r)) return Box::null();
-    Box::Tag rt_ = result_t(l, r);
+    require_same_numbers(l, r);
+    Box::Tag rt_ = l.t;
     bool isf = (rt_ == Box::T_f16 || rt_ == Box::T_f32 || rt_ == Box::T_f64);
     if (isf) {
         double a = num(l), b = num(r), res = 0;
@@ -1024,11 +996,11 @@ static inline bool type_name_eq(const std::string& a, const std::string& b) {
 
 // Сравнения — зеркало бинарных ==/!=/</>/<=/>=. op: 'e' ==, 'n' !=, '<', '>', 'L' <=, 'G' >=.
 static inline Box cmp(char op, const Box& l, const Box& r) {
+    require_same_numbers(l, r);
     if (op == 'e' || op == 'n') {
         bool eq = false;
         if (is_num(l) && is_num(r)) {
-            // числовое равенство с приведением: 1 == 1.0 -> true (согласовано с порядком <)
-            eq = (num(l) == num(r));
+            eq = is_int_t(l) ? l.i == r.i : l.f == r.f;
         } else if (l.t == r.t) {
             switch (l.t) {
                 case Box::T_NULL: eq = true; break;
@@ -1049,14 +1021,17 @@ static inline Box cmp(char op, const Box& l, const Box& r) {
     }
     // порядковые — только числа. Строки порядково НЕ сравниваются (только == / !=),
     // как и в интерпретаторе: `"a" < "b"` — ошибка BINARY_COMPARE_INVALID_TYPE.
-    bool res = false;
-    if (is_num(l) && is_num(r)) {
-        double a = num(l), b = num(r);
-        if (op == '<' || op == 'L') res = a < b;
-        else if (op == '>' || op == 'G') res = a > b;
-        if ((op == 'L' || op == 'G') && a == b) res = true;
-    }
-    return Box::boo(res);
+    if (!is_num(l) || !is_num(r)) return Box::boo(false);
+    auto compare = [op](auto a, auto b) {
+        switch (op) {
+            case '<': return a < b;
+            case '>': return a > b;
+            case 'L': return a <= b;
+            case 'G': return a >= b;
+            default: return false;
+        }
+    };
+    return Box::boo(is_int_t(l) ? compare(l.i, r.i) : compare(l.f, r.f));
 }
 
 // Логические && || — единый bool-контекст: bool | number!=0 | struct __bool__().
@@ -1677,6 +1652,13 @@ static inline Box op_dispatch(char op, Ctx& ctx, Box l, Box r) {
 
 // Инициализация полей по порядку важна для cout << i++ << i++.
 struct ShiftOperands { Box left, right; };
+
+static inline Box step(char op, Ctx& ctx, Box value) {
+    value = derefval(value);
+    Box one = is_f(value) ? make_f(value.t, 1.0)
+            : is_int_t(value) ? make_i(value.t, 1) : Box::i64(1);
+    return op_dispatch(op, ctx, std::move(value), std::move(one));
+}
 static inline Box shift_left(Ctx& ctx, ShiftOperands operands) {
     return op_dispatch('l', ctx, std::move(operands.left), std::move(operands.right));
 }
@@ -1799,6 +1781,7 @@ static inline Box strct_typed(const Box& ty, std::map<std::string, Box> f,
             }
         }
     }
+    if (d.fdecl) Box::check_numeric_fields(f, *d.fdecl);
     Box v; v.t = Box::T_STRUCT; v.tname = nm;
     v.sm = std::make_shared<std::map<std::string, Box>>(std::move(f));
     if (d.fdecl) v.fdecl = d.fdecl;
@@ -1895,12 +1878,7 @@ static inline bool cast_primitive_name(const std::string& tn) {
 // если у структуры есть метод (зеркало DeepAnalizer NodeCast). Неизвестная
 // динамическая цель (generic-параметр вроде "T"/"P") — тождество, как возврат lv
 // интерпретатором после INVALID_CAST.
-static inline Box literal_arg(Box v) {
-    v.integer_literal = true;
-    return v;
-}
-
-static inline Box checked(Box v, const std::string& type, bool literal = false) {
+static inline Box checked(Box v, const std::string& type) {
     if (type.empty() || type == "any" || type == "auto") return v;
     if (type.rfind("Array[", 0) == 0 && type.back() == ']') {
         if (v.t != Box::T_ARR) rt_fatal("Type mismatch: expected " + type + ", got " + tyname(v));
@@ -1925,14 +1903,39 @@ static inline Box checked(Box v, const std::string& type, bool literal = false) 
     // Generic names and structural types are resolved by the frontend.
     for (const auto& arm : arms)
         if (!cast_primitive_name(arm) && arm != "Null") return v;
-    for (const auto& arm : arms)
-        if (lumen_rules::numeric(actual, arm, literal, v.i)) return cast(v, arm);
-    rt_fatal("Type mismatch: expected " + type + ", got " + actual);
+    rt_fatal("Type mismatch: expected " + type + ", got " + actual + ". Convert explicitly with 'as'.");
 }
 
-static inline Box bind_value(Box v, std::string type, bool immutable, bool literal) {
+// Preserve reference elements while checking their current numeric value.
+static inline Box checked_element(Box v, const std::string& expected) {
+    if (v.t == Box::T_REF || v.t == Box::T_REFI) {
+        Box item = derefval(v);
+        if (is_num(item)) checked(std::move(item), expected);
+    } else if (is_num(v)) {
+        return checked(std::move(v), expected);
+    }
+    return v;
+}
+
+// A generic field contract may still contain "T" until the instance is built.
+inline void Box::check_numeric_fields(std::map<std::string, Box>& fields,
+                                      const std::map<std::string, std::string>& declared) {
+    for (const auto& [name, type] : declared) {
+        if (!lumen_rules::intWidth(type) && !lumen_rules::precision(type)) continue;
+        auto it = fields.find(name);
+        if (it == fields.end()) continue;
+        auto& value = it->second;
+        if (is_num(value) && tyname(value) != type)
+            rt_fatal("Type mismatch for field '" + name + "': expected " + type +
+                     ", got " + tyname(value) + ". Convert explicitly with 'as'.");
+        if (value.contract && !value.contract->type.empty())
+            value.contract = std::make_shared<Contract>(Contract{type, value.contract->immutable});
+    }
+}
+
+static inline Box bind_value(Box v, std::string type, bool immutable) {
     if (type == "auto") type = tyname(v);
-    v = checked(std::move(v), type, literal);
+    v = checked(std::move(v), type);
     v.contract = std::make_shared<Box::Contract>(Box::Contract{std::move(type), immutable});
     return v;
 }
@@ -2058,7 +2061,6 @@ static inline Box assign_dispatch(Ctx& ctx, Box& v, Box val);
 // живую ячейку по ссылке: элементы массива/кортежа меняются в-месте, а не в копии.
 static inline Box setindex_dispatch(Ctx& ctx, Box& v, Box idx, Box val) {
     // Значение на границе: ссылки разворачиваются, структуры/массивы копируются.
-    bool literal = val.integer_literal;
     val = value_of(std::move(val));
     Box* target = lvalue_cell(v);
     if (target->t == Box::T_STRUCT) {
@@ -2087,10 +2089,8 @@ static inline Box setindex_dispatch(Ctx& ctx, Box& v, Box idx, Box val) {
             }
             // элемент — живой алиас (ref-массив: `{a_ref, b_ref}`): запись идёт
             // сквозь ссылку в общую ячейку, алиас в массиве сохраняется.
-            val.integer_literal = literal;
             if (Box* c = ref_target_cell(cell)) return assign_dispatch(ctx, *c, std::move(val));
             if (cell.contract) return assign_dispatch(ctx, cell, std::move(val));
-            val.integer_literal = false;
             cell = std::move(val);
         }
     }
@@ -2136,11 +2136,10 @@ static inline Box setindex_chain(Ctx& ctx, Box&& base, const std::vector<Box>& i
 static inline Box assign_dispatch(Ctx& ctx, Box& v, Box val) {
     // Значение на границе: верхняя ссылка разворачивается, структуры/массивы
     // копируются, вложенные ref-поля остаются алиасами.
-    bool literal = val.integer_literal;
     val = value_of(std::move(val));
     if (v.contract) {
         if (v.contract->immutable) rt_fatal("Cannot reassign const binding");
-        val = checked(std::move(val), v.contract->type, literal);
+        val = checked(std::move(val), v.contract->type);
         val.contract = v.contract;
     }
     Box* target = &v;

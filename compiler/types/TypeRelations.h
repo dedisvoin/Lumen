@@ -2,7 +2,7 @@
 #include "TypeNormalization.h"
 
 namespace lumen_rules {
-enum class Match { Exact, Convertible, RuntimeCheck, Incompatible };
+enum class Match { Exact, RuntimeCheck, Incompatible };
 
 // Compatibility is directional. Mutable views must not change the
 // representation of the underlying storage.
@@ -34,18 +34,9 @@ inline Match relation(const Type& src, const Type& dst, Node* expr = nullptr, bo
         }
         return best;
     }
-    if (!byRef && canConvert(src, dst, expr)) return Match::Convertible;
     return Match::Incompatible;
 }
-inline bool adapt(Value& v, const Type& dst, Node* expr=nullptr, bool byRef=false) {
-    auto m = relation(v.T, dst, expr, byRef);
-    if (m == Match::Incompatible) return false;
-    if (m == Match::Convertible) {
-        if (dst.isUnion()) {
-            for (auto& member : dst.container_1)
-                if (canConvert(v.T, member, expr)) { v = converted(v, member); break; }
-        } else v = converted(v, dst);
-    }
-    return true;
+inline bool adapt(const Value& v, const Type& dst, Node* expr=nullptr, bool byRef=false) {
+    return relation(v.T, dst, expr, byRef) != Match::Incompatible;
 }
 }

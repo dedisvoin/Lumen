@@ -5,7 +5,7 @@
 
 namespace flow {
 inline bool permitsNull(const Type& type) {
-    if (type.isAny() || type.isAuto() || type == Ty::Null) return true;
+    if (lumen_rules::unknown(type) || type == Ty::Null) return true;
     if (type.isUnion())
         for (auto& t : type.container_1) if (permitsNull(t)) return true;
     return false;
@@ -13,7 +13,7 @@ inline bool permitsNull(const Type& type) {
 
 inline void restrictEdge(State& state, const Edge& edge) {
     auto it = state.vars.find(edge.id);
-    if (it == state.vars.end() || edge.tested.isAny() || edge.tested.isAuto()) return;
+    if (it == state.vars.end() || lumen_rules::unknown(edge.tested)) return;
     Fact& f = it->second;
     if (edge.tested == Ty::Null) {
         if ((edge.equal && f.nulls == Nullness::NonNull) ||
@@ -48,7 +48,8 @@ class Solver {
     std::set<Node*> reported;
 
     static void invalidate(Fact& f) {
-        f.type = Ty::Any;
+        // Consecutive calls can invalidate the same fact many times.
+        if (f.type != Ty::Unknown) f.type = Ty::Unknown;
         f.nulls = Nullness::Unknown;
         f.refined = false;
         f.owners.clear();
@@ -107,8 +108,8 @@ class Solver {
                 auto* v = static_cast<struct NodeVariable*>(op.node);
                 if (!fact.assigned && reported.insert(v).second)
                     types.error_container.addError(unassigned(v->token));
-                bool changedType = graph.reassigned.count(op.id) && !fact.type.isAny()
-                    && !fact.type.isAuto() && !(fact.type == Ty::Null);
+                bool changedType = graph.reassigned.count(op.id) && !lumen_rules::unknown(fact.type)
+                    && !(fact.type == Ty::Null);
                 if (fact.refined || fact.type.isUnion() || changedType) {
                     types.flowTypes.insert_or_assign(v, fact.type);
                     auto& pos = v->token.position;

@@ -1,5 +1,5 @@
 #pragma once
-#include "../core/TypeSystem.cpp"
+#include "../types/TypeNormalization.h"
 #include <map>
 #include <set>
 
@@ -7,7 +7,7 @@ namespace flow {
 enum class Nullness { Unknown, Null, NonNull, MaybeNull };
 
 struct Fact {
-    Type type = Ty::Any;
+    Type type = Ty::Unknown;
     Nullness nulls = Nullness::Unknown;
     bool assigned = true;
     bool refined = false;
@@ -25,8 +25,8 @@ struct Fact {
         if (rhs.otherOrigin && !otherOrigin) { otherOrigin = true; changed = true; }
         if (rhs.outOfScope && !outOfScope) { outOfScope = true; changed = true; }
         if (freshAllocation && !rhs.freshAllocation) { freshAllocation = false; changed = true; }
-        if (!(type == rhs.type) && !type.isAny()) {
-            Type combined = rhs.type.isAny() ? Ty::Any : type | rhs.type;
+        if (type != rhs.type && type != Ty::Unknown) {
+            Type combined = lumen_rules::pending(rhs.type) ? Ty::Unknown : type | rhs.type;
             if (!(combined == type)) {
                 type = std::move(combined);
                 changed = true;

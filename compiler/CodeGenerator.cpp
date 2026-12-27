@@ -748,8 +748,8 @@ struct CodeGenUnit {
         String read = "rt::derefval(" + emitExpr(op) + ")";
         String opChar = is_inc ? String("+") : String("-");
         auto delta = [&](const String& cur) {
-            return String("rt::op_dispatch('") + opChar + "', " + envVar() + ", " + cur
-                 + ", rt::Box::i64(1))";
+            return String("rt::step('") + opChar + "', " + envVar() + ", " + cur
+                 + ")";
         };
         if (!want_value) {
             String store = emitIncDecStore(op, delta(read));
@@ -961,36 +961,6 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
         return emitExpr(el);
     }
 
-    // Числовой литерал (`NodeNumber`) — возможно, под оболочкой скопа.
-    static bool isNumericLiteralNode(Node* n) {
-        while (n && n->type == NodeTypes::NodeScope)
-            n = static_cast<struct NodeScope*>(n)->node;
-        return n && n->type == NodeTypes::NodeNumber;
-    }
-
-    static bool isFloatLiteral(Node* n) {
-        while (n && n->type == NodeTypes::NodeScope)
-            n = static_cast<struct NodeScope*>(n)->node;
-        return n && n->type == NodeTypes::NodeNumber
-            && !static_cast<struct NodeNumber*>(n)->is_integer;
-    }
-
-    // Тег rt::Box для числового имени типа (`i32` -> "T_i32"); "" если не число.
-    static String numericTagOf(Node* t) {
-        while (t && t->type == NodeTypes::NodeScope)
-            t = static_cast<struct NodeScope*>(t)->node;
-        if (!t || t->type != NodeTypes::NodeVariable) return "";
-        const String& nm = static_cast<struct NodeVariable*>(t)->name;
-        if (nm == "i8")  return "Box::T_i8";
-        if (nm == "i16") return "Box::T_i16";
-        if (nm == "i32") return "Box::T_i32";
-        if (nm == "i64") return "Box::T_i64";
-        if (nm == "f16") return "Box::T_f16";
-        if (nm == "f32") return "Box::T_f32";
-        if (nm == "f64") return "Box::T_f64";
-        return "";
-    }
-
     String emitExpr(Node* node) {
         if (!node) return "rt::Box::null()";
         if (dbg) std::cout << "         " << Style("+ ", TerminalStyle::BRIGHT_GREEN) << "[cg::expr] " << nodeName(node->type) << std::endl;
@@ -1190,9 +1160,9 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                 Node* operand = n->node;
                 while (operand && operand->type == NodeTypes::NodeScope)
                     operand = static_cast<struct NodeScope*>(operand)->node;
-                String delta = String("rt::op_dispatch('") + (is_inc ? "+" : "-")
+                String delta = String("rt::step('") + (is_inc ? "+" : "-")
                              + String("', ") + envVar() + ", "
-                             + emitExpr(operand) + ", rt::Box::i64(1))";
+                             + emitExpr(operand) + ")";
                 if (operand && operand->type == NodeTypes::NodeVariable) {
                     String nm = static_cast<struct NodeVariable*>(operand)->name;
                     String cell;
@@ -1201,8 +1171,8 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                     bool is_ref = (isRefVar(nm) || isCurRef(nm));
                     String read = is_ref ? ("rt::derefval(" + cell + ")") : cell;
                     String op = is_inc ? String("+") : String("-");
-                    String delta = "rt::op_dispatch('" + op + "', " + envVar()
-                                 + ", " + read + ", rt::Box::i64(1))";
+                    String delta = "rt::step('" + op + "', " + envVar()
+                                 + ", " + read + ")";
                     String write;
                     if (is_ref)
                         write = "rt::setref_dispatch(" + envVar() + ", " + cell + ", " + delta + ")";
@@ -1553,7 +1523,7 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                                 for (auto& entry : structFieldTypes[tn])
                                     if (entry.first == field) type = declaredTypeName(entry.second);
                             val = "rt::bind_value(rt::value_of(" + val + "), " + quote(type)
-                                + (flags & modBit("const") ? ", true" : ", false") + literalFlag(n->inits[i].value) + ")";
+                                + (flags & modBit("const") ? ", true" : ", false") + ")";
                         }
                     }
                     s += "{ " + quote(n->inits[i].name) + ", " + val + " }";
@@ -1701,14 +1671,8 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                 for (size_t i = 0; i < n->items.size(); ++i) {
                     if (i) s += ", ";
                     String el = emitArrayElement(n->items[i]);
-                    if (i < n->types.size()) {
-                        String lit_tag = numericTagOf(n->types[i]);
-                        if (!lit_tag.empty() && isNumericLiteralNode(n->items[i])
-                            && isFloatLiteral(n->items[i]))
-                            el = "rt::make_f(rt::" + lit_tag + ", " + el + ".f)";
-                        else if (!lit_tag.empty() && isNumericLiteralNode(n->items[i]))
-                            el = "rt::make_i(rt::" + lit_tag + ", (long long)(" + el + ").i)";
-                    }
+                    if (i < n->types.size())
+                        el = "rt::checked_element(" + el + ", " + quote(declaredTypeName(n->types[i])) + ")";
                     s += el;
                 }
                 s += "})";
@@ -1721,20 +1685,12 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                 // `Array[T, N]{}` — пустой массив (длина 0), элементы не создаются.
                 if (n->items.empty())
                     return "rt::Box::arr(std::vector<rt::Box>{})";
-                // Числовой литерал на месте элемента приводится к объявленному
-                // типу контейнера: `Array[i32, 3]{1, 2, 3}` хранит i32, а не i64
-                // (иначе тип контейнера врал бы относительно содержимого).
-                String lit_tag = numericTagOf(n->element_type);
+                String elemType = quote(declaredTypeName(n->element_type));
                 String s = "rt::Box::arr(std::vector<rt::Box>{";
                 for (size_t i = 0; i < n->items.size(); ++i) {
                     if (i) s += ", ";
                     String el = emitArrayElement(n->items[i]);
-                    if (!lit_tag.empty() && isNumericLiteralNode(n->items[i])
-                        && isFloatLiteral(n->items[i]))
-                        el = "rt::make_f(rt::" + lit_tag + ", " + el + ".f)";
-                    else if (!lit_tag.empty() && isNumericLiteralNode(n->items[i]))
-                        el = "rt::make_i(rt::" + lit_tag + ", (long long)(" + el + ").i)";
-                    s += el;
+                    s += "rt::checked_element(" + el + ", " + elemType + ")";
                 }
                 s += "})";
                 return s;
@@ -2069,7 +2025,7 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                 else s += "rt::Box::null()";
                 if (strict || immutable) {
                     String target = strict ? (n->type_node ? declaredTypeName(n->type_node) : String("auto")) : String();
-                    s += ", " + quote(target) + (immutable ? ", true" : ", false") + literalFlag(n->value_node) + ")";
+                    s += ", " + quote(target) + (immutable ? ", true" : ", false") + ")";
                 }
                 s += "); // объявление переменной " + n->name;
                 if (dbg) envDefineCount++;
@@ -2096,8 +2052,6 @@ CodeGenUnit(AbstractTreeT tree, bool dbg = false,
                         add = static_cast<struct NodeBinaryAdditive*>(rw);
                 }
                 String rhs = emitExpr(n->r_node);
-                long long literal;
-                if (lumen_rules::integerLiteral(n->r_node, literal)) rhs = "rt::literal_arg(" + rhs + ")";
                 if (l && l->type == NodeTypes::NodeVariable) {
                     String nm = static_cast<struct NodeVariable*>(l)->name;
                     if (isCurRef(nm))
@@ -2421,9 +2375,9 @@ case NodeTypes::NodeStructDeclaration:
                 Node* operand = n->node;
                 while (operand && operand->type == NodeTypes::NodeScope)
                     operand = static_cast<struct NodeScope*>(operand)->node;
-                String delta = String("rt::op_dispatch('") + (is_inc ? "+" : "-")
+                String delta = String("rt::step('") + (is_inc ? "+" : "-")
                              + String("', ") + envVar() + ", "
-                             + emitExpr(operand) + ", rt::Box::i64(1))";
+                             + emitExpr(operand) + ")";
                 if (operand && operand->type == NodeTypes::NodeVariable) {
                     String nm = static_cast<struct NodeVariable*>(operand)->name;
                     if (isCurRef(nm))
@@ -2546,15 +2500,10 @@ case NodeTypes::NodeStructDeclaration:
 
     // C++-РІС‹СЂР°Р¶РµРЅРёРµ, РґР°СЋС‰РµРµ СЃС‚СЂРѕРєРѕРІРѕРµ РёРјСЏ С‚РёРїР° (РґР»СЏ СЂРµРёС„Р°Р№ С‚РёРїР° РєР°Рє Р·РЅР°С‡РµРЅРёСЏ).
     // P2-14: имя объявленного типа как строка Lumen (для сигнатуры typeof(fn)).
-    static String literalFlag(Node* expr) {
-        long long ignored;
-        return lumen_rules::integerLiteral(expr, ignored) ? ", true" : ", false";
-    }
-
     String returnValue(Node* expr) {
         String val = "rt::value_of(" + emitExpr(expr) + ")";
         if (!curFnDecl || !curFnDecl->return_type || curReturnsRef) return val;
-        return "rt::checked(" + val + ", " + quote(declaredTypeName(curFnDecl->return_type)) + literalFlag(expr) + ")";
+        return "rt::checked(" + val + ", " + quote(declaredTypeName(curFnDecl->return_type)) + ")";
     }
 
     static String declaredTypeName(Node* t) {
@@ -2713,10 +2662,7 @@ case NodeTypes::NodeStructDeclaration:
     // невызванной функции) и отвечает «в принципе подходит ли», а не «точное ли
     // совпадение». Неизвестные/составные теги считаются кандидатом с низким
     // приоритетом; точное совпадение по-прежнему выигрывает по скорингу.
-    bool argCompatible(const String& at, const String& pt, Node* origin, bool ref) const {
-        long long value = 0;
-        bool literal = lumen_rules::integerLiteral(origin, value);
-        if (!ref && lumen_rules::numeric(at.to_utf8(), pt.to_utf8(), literal, value)) return true;
+    bool argCompatible(const String& at, const String& pt) const {
         if (pt == "generic") return true;
         if (at == "unknown" || pt == "unknown") return true;
         if (at == pt) return true;
@@ -2772,7 +2718,7 @@ case NodeTypes::NodeStructDeclaration:
                 if (ai < 0) continue;
                 String pt = paramTag(fn->params[j], fn);
                 String at = exprTag(callArgValueNode(args[ai]));
-                if (!argCompatible(at, pt, callArgValueNode(args[ai]), argIsRef(fn->params[j]))) { ok = false; break; }
+                if (!argCompatible(at, pt)) { ok = false; break; }
                 score += (pt == "generic") ? 1 : 3;
                 if (at == pt) score += 2;
             }
@@ -2812,7 +2758,7 @@ case NodeTypes::NodeStructDeclaration:
                 if (ai < 0 || ai == 0) continue;   // дефолт / ресивер
                 String pt = paramTag(fn->params[j], fn);
                 String at = exprTag(callArgValueNode(args[ai - 1]));
-                if (!argCompatible(at, pt, callArgValueNode(args[ai - 1]), argIsRef(fn->params[j]))) { ok = false; break; }
+                if (!argCompatible(at, pt)) { ok = false; break; }
                 score += (pt == "generic") ? 1 : 3;
                 if (at == pt) score += 2;
             }
@@ -3222,10 +3168,7 @@ case NodeTypes::NodeStructDeclaration:
                     continue;
                 }
             }
-            long long value;
             String val = emitExpr(callArgValueNode(filled[i]));
-            if (fn && !want_ref && lumen_rules::integerLiteral(callArgValueNode(filled[i]), value))
-                val = "rt::literal_arg(" + val + ")";
             s += val;
         }
         return s;
@@ -3877,7 +3820,7 @@ case NodeTypes::NodeStructDeclaration:
                      + fn->params[i].name + "));";
                 if (fn->params[i].type)
                     s += "\n    " + fn->params[i].name + " = rt::checked(std::move(" + fn->params[i].name
-                       + "), " + quote(declaredTypeName(fn->params[i].type)) + ", args_[" + String(std::to_string(i)) + "].integer_literal);";
+                       + "), " + quote(declaredTypeName(fn->params[i].type)) + ");";
             }
         }
         // РїСЂРёРІСЏР·РєРё generic-РїР°СЂР°РјРµС‚СЂРѕРІ (`as T` РІРЅСѓС‚СЂРё generic-РјРµС‚РѕРґРѕРІ): РєРѕРЅРєСЂРµС‚РЅС‹Р№ С‚РёРї

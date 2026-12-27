@@ -46,6 +46,11 @@ static JsonValue JArray()                  { JsonValue v; v.type = JsonValue::Ty
 static std::map<std::string, std::string> g_docs; // uri -> Р С—Р С•Р В»Р Р…РЎвЂ№Р в„– РЎвЂљР ВµР С”РЎРѓРЎвЂљ
 static std::map<std::string, std::vector<InlayHintData>> g_inlayHints;
 using FlowHints = std::map<unsigned long long, Type>;
+static std::string editorType(const Type& type) {
+    if (type == Ty::Error) return "unresolved";
+    if (lumen_rules::containsPending(type)) return "unknown";
+    return type.toString().to_utf8();
+}
 static std::map<std::string, FlowHints> g_flowHints;
 using AliasHints = std::map<unsigned long long, String>;
 static std::map<std::string, AliasHints> g_aliasHints;
@@ -899,7 +904,7 @@ static JsonValue buildCompletion(const string& text, const string& uri, int lspL
             else if (co.value.T == Ty::Type_)
                 addItem(name, KIND_TYPE, "type");
             else
-                addItem(name, KIND_VARIABLE, mods + co.value.T.toString().to_utf8());
+                addItem(name, KIND_VARIABLE, mods + editorType(co.value.T));
         }
     };
 
@@ -1392,7 +1397,8 @@ static std::string funcSignature(const Function& f) {
         s += pa.name.to_utf8();
         if (i < f.reified_params.size()) {
             const Type& pt = f.reified_params[i];
-            s += ": " + (pt.isAny() ? string("any") : pt.toString().to_utf8());
+            s += ": " + (lumen_rules::containsPending(pt) && pa.type
+                ? nodeTypeText(pa.type) : editorType(pt));
         } else {
             s += ": any";
         }
@@ -1401,8 +1407,8 @@ static std::string funcSignature(const Function& f) {
     if (f.return_type) {
         s += " -> ";
         if (f.returns_ref) s += "ref ";
-        s += f.reified_ret.isAny()
-            ? string("any") : f.reified_ret.toString().to_utf8();
+        s += lumen_rules::containsPending(f.reified_ret)
+            ? nodeTypeText(f.return_type) : editorType(f.reified_ret);
     }
     return s;
 }
@@ -1970,7 +1976,7 @@ static bool contextHover(const Context& ctx, const string& word,
         // РЎвЂћР С•РЎР‚Р СР В°РЎвЂљ Р С—Р ВµРЎР‚Р ВµР СР ВµР Р…Р Р…Р С•Р в„– Р Р†РЎРѓР ВµР С–Р Т‘Р В° Р С•Р Т‘Р С‘Р Р… Р С‘ РЎвЂљР С•РЎвЂљ Р В¶Р Вµ: <Р СР С•Р Т‘Р С‘РЎвЂћР С‘Р С”Р В°РЎвЂљР С•РЎР‚РЎвЂ№> let <Р С‘Р СРЎРЏ>: <РЎвЂљР С‘Р С—> РІР‚вЂќ
         // РЎвЂљР С‘Р С— Р В±Р ВµРЎР‚РЎвЂРЎвЂљРЎРѓРЎРЏ Р С‘Р В· value, Р Т‘Р В°Р В¶Р Вµ Р ВµРЎРѓР В»Р С‘ РЎРЊРЎвЂљР С• РЎвЂљР С‘Р С—-Р В·Р Р…Р В°РЎвЂЎР ВµР Р…Р С‘Р Вµ (`let a: auto = i32; -> Type`)
         md += std::string("**") + mods + "let " + word + ": " +
-              co.value.T.toString().to_utf8() + "**";
+              editorType(co.value.T) + "**";
         appendDocBlock(md, co.doc_comment.to_utf8());
     }
     contents.object["kind"] = JString("markdown");
@@ -3769,7 +3775,7 @@ static std::string hoverDeclText(const String& name,
         if (m.Private) mods += "private ";
     }
     return mods + "let " + name.to_utf8() + ": " +
-           co.value.T.toString().to_utf8();
+           editorType(co.value.T);
 }
 
 // РС‰РµРј РёРјСЏ РІРѕ РІСЃРµС… namespace-РєРѕРЅС‚РµРєСЃС‚Р°С… РјРѕРґСѓР»СЏ (РєР°Рє hover, С€Р°Рі 3)

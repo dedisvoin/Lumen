@@ -712,33 +712,18 @@ struct ASTDeepAnalyzer {
     ASTDeepAnalyzer(AbstractTreeT ast, ErrorContainer& error_container) :
     ast(ast), error_container(error_container) {}
 
-    // Р РµР·СѓР»СЊС‚РёСЂСѓСЋС‰РёР№ (Р±РѕР»РµРµ СѓР·РєРёР№ РёР· РґРІСѓС…) С‚РёРї СЃРѕРіР»Р°СЃРЅРѕ РїСЂР°РІРёР»Р°Рј РїРѕРІС‹С€РµРЅРёСЏ:
-    //   int+int     -> С€РёСЂРµ РёР· РґРІСѓС…   (i8<i16<i32<i64)
-    //   float+float -> С€РёСЂРµ float      (f32<f64)
-    //   int+float   -> С‚РёРї float
-    Type resultTypeOf(const Type& a, const Type& b) const {
-        auto intRank = [](const Type& t) -> int {
-            if (t == Ty::i8)  return 1;
-            if (t == Ty::i16) return 2;
-            if (t == Ty::i32) return 3;
-            if (t == Ty::i64) return 4;
-            return 0;
-        };
-        auto fltRank = [](const Type& t) -> int {
-            if (t == Ty::f16) return 1;
-            if (t == Ty::f32) return 2;
-            if (t == Ty::f64) return 3;
-            return 0;
-        };
-        bool af = (a == Ty::f16 || a == Ty::f32 || a == Ty::f64);
-        bool bf = (b == Ty::f16 || b == Ty::f32 || b == Ty::f64);
-        if (af || bf) {
-            if (af && bf) return (fltRank(a) >= fltRank(b)) ? a : b;
-            return af ? a : b;   // int + float -> С‚РёРї float
-        }
-        return (intRank(a) >= intRank(b)) ? a : b;
+    template<class Compare>
+    static bool compareNumbers(const Value& l, const Value& r, Compare compare) {
+        if (isIntegerType(l.T))
+            return compare(getNumberFromType<int64_t>(l), getNumberFromType<int64_t>(r));
+        return compare(getNumberFromType<double>(l), getNumberFromType<double>(r));
     }
 
+    bool rejectMixedNumbers(const Value& l, const Value& r, const Token& start, const Token& end) {
+        if (!lumen_rules::mixedNumbers(l.T, r.T)) return false;
+        error_container.addError(DEEP_ERRORS::MIXED_NUMBERS(start, end, l.T.toString(), r.T.toString()));
+        return true;
+    }
 
     bool isZeroValue(const Value& v) const {
         if (v.T == Ty::i8  || v.T == Ty::i16 || v.T == Ty::i32 || v.T == Ty::i64 ||
@@ -969,7 +954,8 @@ struct ASTDeepAnalyzer {
             error_container.addError(DEEP_ERRORS::UNSUPPORTED_OPERATOR(start, end, String(static_cast<char32_t>(op)), l.T.toString(), r.T.toString()));
             return new_null();
         }
-        Type resultT = resultTypeOf(l.T, r.T);
+        if (rejectMixedNumbers(l, r, start, end)) return new_null();
+        const Type& resultT = l.T;
         bool isFloat = (resultT == Ty::f16 || resultT == Ty::f32 || resultT == Ty::f64);
 
         if (isFloat) {
@@ -1559,9 +1545,11 @@ struct ASTDeepAnalyzer {
                     error_container.addError(DEEP_ERRORS::STRICT_TYPE_MISMATCH(
                         bad_tok, ft.toString(), fv.T.toString()));
                 }
-                else if (!arrayAnnotationOk(ft, fv.T)) {
+                else if ((!sym.generics.empty() && lumen_rules::mixedNumbers(ft, fv.T)) ||
+                         !arrayAnnotationOk(ft, fv.T)) {
                     error_container.addError(DEEP_ERRORS::ASSIGNMENT_TYPE_MISMATCH(
-                        fd.token, fd.name, ft.toString(), fv.T.toString()));
+                        pit != provided.end() ? pit->second->token : fd.token,
+                        fd.name, ft.toString(), fv.T.toString()));
                 }
             }
             fields.emplace(fd.name, fv);
@@ -2260,32 +2248,10 @@ struct ASTDeepAnalyzer {
         }
     }
 
-    // Числовой литерал на месте элемента `Array[T, N]{…}`: `1` — это i64, но
-    // контейнер объявлен `Array[i32, 3]`, и литерал должен занять место i32
-    // (как в `let x: i32 = 5`). Без этой адаптации `Array[i32, 3]{1, 2, 3}`
-    // давал error[187], а хранил i64 внутри `Array[i32, 3]`.
     static bool isNumericLiteralNode(Node* n) {
         while (n && n->type == NodeTypes::NodeScope)
             n = static_cast<struct NodeScope*>(n)->node;
         return n && n->type == NodeTypes::NodeNumber;
-    }
-
-    static Value adaptNumericLiteral(const Value& v, const Type& target) {
-        if (v.T == target) return v;
-        if (isIntegerType(v.T) && isIntegerType(target)) {
-            long long x = getNumberFromType<long long>(v);
-            if (target == Ty::i8)  return new_i8(static_cast<int8_t>(x));
-            if (target == Ty::i16) return new_i16(static_cast<int16_t>(x));
-            if (target == Ty::i32) return new_i32(static_cast<int32_t>(x));
-            if (target == Ty::i64) return new_i64(x);
-        }
-        if (isNumberType(v.T) && isFloatType(target)) {
-            double d = getNumberFromType<double>(v);
-            if (target == Ty::f16) return new_f16(d);
-            if (target == Ty::f32) return new_f32(static_cast<float>(d));
-            if (target == Ty::f64) return new_f64(d);
-        }
-        return v;
     }
 
     Type commonElementType(const Type& a, const Type& b) {
@@ -4078,13 +4044,10 @@ ContextObject::Modifiers saved_mods = active_mods;
                 for (size_t i = 0; i < items.size() && i < tuple_t.container_1.size(); ++i) {
                     const Type& expected = tuple_t.container_1[i];
                     if (expected.is_auto || expected.is_any) continue;
-                    if (isNumericLiteralNode(tt->items[i]) && isNumberType(expected))
-                        items[i] = adaptNumericLiteral(items[i], expected);
-                    if (!(expected >> items[i].T)) {
-                        // reuse strict/assignment-style mismatch for element
-                        error_container.addError(DEEP_ERRORS::STRICT_TYPE_MISMATCH(
-                            tt->open_token, expected.toString(), items[i].T.toString()));
-                    }
+                    if (!lumen_rules::matches(expected, items[i].T))
+                        error_container.addError(DEEP_ERRORS::ASSIGNMENT_TYPE_MISMATCH(
+                            tt->open_token, String("_tuple[" + std::to_string(i) + "]"),
+                            expected.toString(), items[i].T.toString()));
                 }
                 return Value(tuple_t, RuntimeArray(items));
             }
@@ -4122,9 +4085,7 @@ ContextObject::Modifiers saved_mods = active_mods;
                     // выводится как в `{…}`: `Array[i64, 3]{1, "a"}` — ошибка.
                     for (size_t i = 0; i < items.size(); ++i) {
                         if (elem_decl.is_auto || elem_decl.is_any) continue;
-                        if (isNumericLiteralNode(at_node->items[i]) && isNumberType(elem_decl))
-                            items[i] = adaptNumericLiteral(items[i], elem_decl);
-                        if (!(elem_decl >> items[i].T)) {
+                        if (!lumen_rules::matches(elem_decl, items[i].T)) {
                             error_container.addError(DEEP_ERRORS::ARRAY_CTOR_ELEMENT_MISMATCH(
                                 at_node->open_token, elem_decl.toString(), items[i].T.toString()));
                         }
@@ -4445,7 +4406,7 @@ case NodeTypes::NodeUnaryPlus: {
                 Value r = execute(div_node->r_node, context);
                 Value dund = new_null();
                 if (tryDunder("__truediv__", l, {r}, context, div_node->start, div_node->end, dund)) return dund;
-                if (isZeroValue(r)) {
+                if (isZeroValue(r) && !lumen_rules::mixedNumbers(l.T, r.T)) {
                     error_container.addError(DEEP_ERRORS::DIVISION_BY_ZERO(div_node->start, div_node->end));
                     return new_null();
                 }
@@ -4458,7 +4419,7 @@ case NodeTypes::NodeUnaryPlus: {
                 Value r = execute(rem_node->r_node, context);
                 Value dund = new_null();
                 if (tryDunder("__mod__", l, {r}, context, rem_node->start, rem_node->end, dund)) return dund;
-                if (isZeroValue(r)) {
+                if (isZeroValue(r) && !lumen_rules::mixedNumbers(l.T, r.T)) {
                     error_container.addError(DEEP_ERRORS::MODULO_BY_ZERO(rem_node->start, rem_node->end));
                     return new_null();
                 }
@@ -4552,12 +4513,17 @@ case NodeTypes::NodeUnaryPlus: {
                     tok = static_cast<struct NodeUnaryPostfixDecrement*>(node)->token;
                 }
                 Value old = execute(operand, context);
-                Node* delta = new struct NodeNumber(1);
-                Node* rhs = is_inc
-                    ? static_cast<Node*>(new struct NodeBinaryAdditive(operand, delta, tok, tok))
-                    : static_cast<Node*>(new struct NodeBinarySubtraction(operand, delta, tok, tok));
-                Node* assign = new struct NodeBinaryAssignment(operand, rhs, tok, tok);
-                execute(assign, context);
+                // ++ and -- use a unit of the operand's own type.
+                struct NodeNumber one(1);
+                struct NodeVariable typeName(old.T.name, tok);
+                struct NodeCast typedOne(&one, &typeName, tok);
+                Node* delta = &one;
+                if (isNumberType(old.T) && old.T != Ty::i64) delta = &typedOne;
+                struct NodeBinaryAdditive plus(operand, delta, tok, tok);
+                struct NodeBinarySubtraction minus(operand, delta, tok, tok);
+                struct NodeBinaryAssignment assign(operand, is_inc ? static_cast<Node*>(&plus)
+                                                                  : static_cast<Node*>(&minus), tok, tok);
+                execute(&assign, context);
                 // префиксный ++/-- возвращает НОВОЕ значение операнда
                 return is_prefix ? execute(operand, context) : old;
             }
@@ -4589,18 +4555,16 @@ case NodeTypes::NodeUnaryPlus: {
                 auto binary_node = static_cast<struct NodeBinaryEqual*>(node);
                 Value left = execute(binary_node->l_node, context);
                 Value right = execute(binary_node->r_node, context);
+                if (rejectMixedNumbers(left, right, binary_node->start, binary_node->end))
+                    return new_null();
                 Value dund = new_null();
                 if (tryDunder("__eq__", left, {right}, context, binary_node->start, binary_node->end, dund)) return dund;
-
-                // Числовое равенство с приведением: 1 == 1.0 -> true (согласовано с порядком <).
-                if (isNumberType(left.T) && isNumberType(right.T))
-                    return new_bool(getNumberFromType<>(left) == getNumberFromType<>(right));
 
                 if (left.T != right.T)
                     return new_bool(false);
 
                 if (isNumberType(left.T))
-                    return new_bool(getNumberFromType<>(left) == getNumberFromType<>(right));
+                    return new_bool(compareNumbers(left, right, [](auto a, auto b) { return a == b; }));
                 if (left.T == Ty::Bool)
                     return new_bool(left.get<bool>() == right.get<bool>());
                 if (left.T == Ty::Str)
@@ -4623,17 +4587,15 @@ case NodeTypes::NodeUnaryPlus: {
                 auto binary_node = static_cast<struct NodeBinaryNotEqual*>(node);
                 Value left = execute(binary_node->l_node, context);
                 Value right = execute(binary_node->r_node, context);
+                if (rejectMixedNumbers(left, right, binary_node->start, binary_node->end))
+                    return new_null();
                 Value dund = new_null();
                 if (tryDunder("__ne__", left, {right}, context, binary_node->start, binary_node->end, dund)) return dund;
-
-                // Числовое неравенство с приведением: 1 != 1.0 -> false.
-                if (isNumberType(left.T) && isNumberType(right.T))
-                    return new_bool(getNumberFromType<>(left) != getNumberFromType<>(right));
 
                 if (left.T != right.T)
                     return new_bool(true);
                 if (isNumberType(left.T))
-                    return new_bool(getNumberFromType<>(left) != getNumberFromType<>(right));
+                    return new_bool(compareNumbers(left, right, [](auto a, auto b) { return a != b; }));
                 if (left.T == Ty::Bool)
                     return new_bool(left.get<bool>() != right.get<bool>());
                 if (left.T == Ty::Str)
@@ -4656,6 +4618,8 @@ case NodeTypes::NodeUnaryPlus: {
                 auto binary_node = static_cast<struct NodeBinaryLess*>(node);
                 Value left = execute(binary_node->l_node, context);
                 Value right = execute(binary_node->r_node, context);
+                if (rejectMixedNumbers(left, right, binary_node->start, binary_node->end))
+                    return new_null();
 
                 Value dund = new_null();
                 if (tryDunder("__lt__", left, {right}, context, binary_node->start, binary_node->end, dund)) return dund;
@@ -4664,7 +4628,7 @@ case NodeTypes::NodeUnaryPlus: {
                         error_container.addError(DEEP_ERRORS::BINARY_COMPARE_INVALID_TYPE(binary_node->start, binary_node->end, left.T.toString(), right.T.toString(), "<"));
                         return new_bool(false);
                     }
-                    return new_bool(getNumberFromType<>(left) < getNumberFromType<>(right));
+                    return new_bool(compareNumbers(left, right, [](auto a, auto b) { return a < b; }));
                 } else if (left.T.isEnum()) {
                     return new_bool(left.get<long long>() < right.get<long long>());
                 } else {
@@ -4677,6 +4641,8 @@ case NodeTypes::NodeUnaryPlus: {
                 auto binary_node = static_cast<struct NodeBinaryGreater*>(node);
                 Value left = execute(binary_node->l_node, context);
                 Value right = execute(binary_node->r_node, context);
+                if (rejectMixedNumbers(left, right, binary_node->start, binary_node->end))
+                    return new_null();
 
                 Value dund = new_null();
                 if (tryDunder("__gt__", left, {right}, context, binary_node->start, binary_node->end, dund)) return dund;
@@ -4685,7 +4651,7 @@ case NodeTypes::NodeUnaryPlus: {
                         error_container.addError(DEEP_ERRORS::BINARY_COMPARE_INVALID_TYPE(binary_node->start, binary_node->end, left.T.toString(), right.T.toString(), ">"));
                         return new_bool(false);
                     }
-                    return new_bool(getNumberFromType<>(left) > getNumberFromType<>(right));
+                    return new_bool(compareNumbers(left, right, [](auto a, auto b) { return a > b; }));
                 } else if (left.T.isEnum()) {
                     return new_bool(left.get<long long>() > right.get<long long>());
                 } else {
@@ -4698,6 +4664,8 @@ case NodeTypes::NodeUnaryPlus: {
                 auto binary_node = static_cast<struct NodeBinaryLessEqual*>(node);
                 Value left = execute(binary_node->l_node, context);
                 Value right = execute(binary_node->r_node, context);
+                if (rejectMixedNumbers(left, right, binary_node->start, binary_node->end))
+                    return new_null();
 
                 Value dund = new_null();
                 if (tryDunder("__le__", left, {right}, context, binary_node->start, binary_node->end, dund)) return dund;
@@ -4706,7 +4674,7 @@ case NodeTypes::NodeUnaryPlus: {
                         error_container.addError(DEEP_ERRORS::BINARY_COMPARE_INVALID_TYPE(binary_node->start, binary_node->end, left.T.toString(), right.T.toString(), "<="));
                         return new_bool(false);
                     }
-                    return new_bool(getNumberFromType<>(left) <= getNumberFromType<>(right));
+                    return new_bool(compareNumbers(left, right, [](auto a, auto b) { return a <= b; }));
                 } else if (left.T.isEnum()) {
                     return new_bool(left.get<long long>() <= right.get<long long>());
                 } else {
@@ -4719,6 +4687,8 @@ case NodeTypes::NodeUnaryPlus: {
                 auto binary_node = static_cast<struct NodeBinaryGreaterEqual*>(node);
                 Value left = execute(binary_node->l_node, context);
                 Value right = execute(binary_node->r_node, context);
+                if (rejectMixedNumbers(left, right, binary_node->start, binary_node->end))
+                    return new_null();
 
                 Value dund = new_null();
                 if (tryDunder("__ge__", left, {right}, context, binary_node->start, binary_node->end, dund)) return dund;
@@ -4727,7 +4697,7 @@ case NodeTypes::NodeUnaryPlus: {
                         error_container.addError(DEEP_ERRORS::BINARY_COMPARE_INVALID_TYPE(binary_node->start, binary_node->end, left.T.toString(), right.T.toString(), ">="));
                         return new_bool(false);
                     }
-                    return new_bool(getNumberFromType<>(left) >= getNumberFromType<>(right));
+                    return new_bool(compareNumbers(left, right, [](auto a, auto b) { return a >= b; }));
                 } else if (left.T.isEnum()) {
                     return new_bool(left.get<long long>() >= right.get<long long>());
                 } else {
@@ -4817,6 +4787,8 @@ case NodeTypes::NodeUnaryPlus: {
                 auto binary_node = static_cast<struct NodeBinaryBitwiseOr*>(node);
                 Value left = execute(binary_node->l_node, context);
                 Value right = execute(binary_node->r_node, context);
+                if (rejectMixedNumbers(left, right, binary_node->start, binary_node->end))
+                    return new_null();
                 Value dund = new_null();
                 if (tryDunder("__or__", left, {right}, context, binary_node->start, binary_node->end, dund)) return dund;
 
@@ -4829,9 +4801,9 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                 } else if (left.T == Ty::Null && right.T == Ty::Null) {
                     return new_type(Ty::Null);
                 } else if (isIntegerType(left.T) && isIntegerType(right.T)) {
-                    Type rt = resultTypeOf(left.T, right.T);
-                    int64_t res = static_cast<int64_t>(getNumberFromType<>(left)) |
-                                  static_cast<int64_t>(getNumberFromType<>(right));
+                    const Type& rt = left.T;
+                    int64_t res = getNumberFromType<int64_t>(left) |
+                                  getNumberFromType<int64_t>(right);
                     if (rt == Ty::i8)  return new_i8(static_cast<int8_t>(res));
                     if (rt == Ty::i16) return new_i16(static_cast<int16_t>(res));
                     if (rt == Ty::i32) return new_i32(static_cast<int32_t>(res));
@@ -4846,12 +4818,14 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                 auto binary_node = static_cast<struct NodeBinaryBitwiseAnd*>(node);
                 Value left = execute(binary_node->l_node, context);
                 Value right = execute(binary_node->r_node, context);
+                if (rejectMixedNumbers(left, right, binary_node->start, binary_node->end))
+                    return new_null();
                 Value dund = new_null();
                 if (tryDunder("__and__", left, {right}, context, binary_node->start, binary_node->end, dund)) return dund;
                 if (isIntegerType(left.T) && isIntegerType(right.T)) {
-                    int64_t res = static_cast<int64_t>(getNumberFromType<>(left)) &
-                                  static_cast<int64_t>(getNumberFromType<>(right));
-                    Type rt = resultTypeOf(left.T, right.T);
+                    int64_t res = getNumberFromType<int64_t>(left) &
+                                  getNumberFromType<int64_t>(right);
+                    const Type& rt = left.T;
                     if (rt == Ty::i8)  return new_i8(static_cast<int8_t>(res));
                     if (rt == Ty::i16) return new_i16(static_cast<int16_t>(res));
                     if (rt == Ty::i32) return new_i32(static_cast<int32_t>(res));
@@ -4866,12 +4840,14 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                 auto binary_node = static_cast<struct NodeBinaryBitwiseXor*>(node);
                 Value left = execute(binary_node->l_node, context);
                 Value right = execute(binary_node->r_node, context);
+                if (rejectMixedNumbers(left, right, binary_node->start, binary_node->end))
+                    return new_null();
                 Value dund = new_null();
                 if (tryDunder("__xor__", left, {right}, context, binary_node->start, binary_node->end, dund)) return dund;
                 if (isIntegerType(left.T) && isIntegerType(right.T)) {
-                    int64_t res = static_cast<int64_t>(getNumberFromType<>(left)) ^
-                                  static_cast<int64_t>(getNumberFromType<>(right));
-                    Type rt = resultTypeOf(left.T, right.T);
+                    int64_t res = getNumberFromType<int64_t>(left) ^
+                                  getNumberFromType<int64_t>(right);
+                    const Type& rt = left.T;
                     if (rt == Ty::i8)  return new_i8(static_cast<int8_t>(res));
                     if (rt == Ty::i16) return new_i16(static_cast<int16_t>(res));
                     if (rt == Ty::i32) return new_i32(static_cast<int32_t>(res));
@@ -4886,14 +4862,16 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                 auto binary_node = static_cast<struct NodeBinaryShiftLeft*>(node);
                 Value left = execute(binary_node->l_node, context);
                 Value right = execute(binary_node->r_node, context);
+                if (rejectMixedNumbers(left, right, binary_node->start, binary_node->end))
+                    return new_null();
                 Value dund = new_null();
                 if (tryDunder("__lshift__", left, {right}, context, binary_node->start, binary_node->end, dund)) return dund;
                 if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                     return new_bool(left.get<Type>() << right.get<Type>());
                 } else if (isIntegerType(left.T) && isIntegerType(right.T)) {
-                    int64_t res = static_cast<int64_t>(getNumberFromType<>(left)) <<
-                                  static_cast<int64_t>(getNumberFromType<>(right));
-                    Type rt = resultTypeOf(left.T, right.T);
+                    int64_t res = getNumberFromType<int64_t>(left) <<
+                                  getNumberFromType<int64_t>(right);
+                    const Type& rt = left.T;
                     if (rt == Ty::i8)  return new_i8(static_cast<int8_t>(res));
                     if (rt == Ty::i16) return new_i16(static_cast<int16_t>(res));
                     if (rt == Ty::i32) return new_i32(static_cast<int32_t>(res));
@@ -4908,14 +4886,16 @@ if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                 auto binary_node = static_cast<struct NodeBinaryShiftRight*>(node);
                 Value left = execute(binary_node->l_node, context);
                 Value right = execute(binary_node->r_node, context);
+                if (rejectMixedNumbers(left, right, binary_node->start, binary_node->end))
+                    return new_null();
                 Value dund = new_null();
                 if (tryDunder("__rshift__", left, {right}, context, binary_node->start, binary_node->end, dund)) return dund;
                 if (left.T == Ty::Type_ && right.T == Ty::Type_) {
                     return new_bool(left.get<Type>() >> right.get<Type>());
                 } else if (isIntegerType(left.T) && isIntegerType(right.T)) {
-                    int64_t res = static_cast<int64_t>(getNumberFromType<>(left)) >>
-                                  static_cast<int64_t>(getNumberFromType<>(right));
-                    Type rt = resultTypeOf(left.T, right.T);
+                    int64_t res = getNumberFromType<int64_t>(left) >>
+                                  getNumberFromType<int64_t>(right);
+                    const Type& rt = left.T;
                     if (rt == Ty::i8)  return new_i8(static_cast<int8_t>(res));
                     if (rt == Ty::i16) return new_i16(static_cast<int16_t>(res));
                     if (rt == Ty::i32) return new_i32(static_cast<int32_t>(res));

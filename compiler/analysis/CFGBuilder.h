@@ -66,7 +66,7 @@ class Builder {
         return id;
     }
     Fact address(Node* n) {
-        Fact f{Ty::Any, Nullness::NonNull};
+        Fact f{Ty::Unknown, Nullness::NonNull};
         int id = storageRoot(n);
         if (id >= 0) {
             f.owners.insert(id);
@@ -98,7 +98,7 @@ class Builder {
         case NodeString: return {static_cast<struct NodeString*>(n)->is_char ? Ty::Char : Ty::Str, Nullness::NonNull};
         case NodeBool: return {Ty::Bool, Nullness::NonNull};
         case NodeNew: {
-            Fact f{Ty::Any, Nullness::NonNull};
+            Fact f{Ty::Unknown, Nullness::NonNull};
             f.freshAllocation = true;
             return f;
         }
@@ -329,7 +329,8 @@ class Builder {
             auto fact = value(d->value_node);
             fact.assigned = d->value_node != nullptr;
             Type annotation = types.typeFromTypeExpr(d->type_node);
-            if (!annotation.isAny() && !annotation.isAuto()) fact.type = annotation;
+            if (!lumen_rules::unknown(annotation) && !lumen_rules::containsPending(annotation))
+                fact.type = annotation;
             int id = declare(d->name);
             if (global || (!function && names.size() == 1)) external.insert(id);
             if (ref && src >= 0) {
@@ -465,6 +466,7 @@ public:
             for (auto& p : fn->params) {
                 Fact fact;
                 fact.type = types.typeFromTypeExpr(p.type);
+                if (lumen_rules::containsPending(fact.type)) fact.type = Ty::Unknown;
                 if (fact.type.isUnion())
                     for (auto& member : fact.type.container_1)
                         if (member == Ty::Null) fact.nulls = Nullness::MaybeNull;

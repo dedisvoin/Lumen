@@ -26,7 +26,7 @@ struct[T] Number {
     }
 
     fn __add__(ref self: Integer | Float, ref other: Integer | Float) -> Integer | Float : {
-        let r = self._n + other._n;
+        let r = (self._n as f64) + (other._n as f64);
         ret Number(r);
     }
     fn __as__(ref self: Integer | Float, type: Type) -> Integer | Float : {

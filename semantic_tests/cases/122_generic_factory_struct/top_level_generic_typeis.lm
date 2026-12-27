@@ -9,7 +9,7 @@ struct[T] B {
     let val: T;
 }
 let b1 = B:[i64]{val: 7};
-let b2 = B:[f64]{val: 4};
+let b2 = B:[f64]{val: 4 as f64};
 echo b1.val;
 echo typeis(b1.val);
 echo b2.val;

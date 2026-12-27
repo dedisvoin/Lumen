@@ -998,6 +998,15 @@ namespace DEEP_ERRORS {
             .withHint("The right-hand operand of the '%' operator must not be zero.");
     }
 
+    BaseError MIXED_NUMBERS(const Token& start, const Token& end,
+                            const String& left, const String& right) noexcept {
+        return BaseError(String("Numeric operands must have the same type, found '") +
+                         left + "' and '" + right + "'", start, end)
+            .withType(MessageType::ExecutableError)
+            .withCode(228)
+            .withHint(String("Convert one operand explicitly, e.g. (lhs as ") + right + ").");
+    }
+
     BaseError UNSUPPORTED_OPERATOR(const Token& token_start, const Token& token_end,
                                   const String& op, const String& lhs, const String& rhs) noexcept {
         String msg = "Unsupported operator '";
@@ -1038,7 +1047,14 @@ namespace DEEP_ERRORS {
               .withHint("Dereference explicitly, e.g. '(*p)." + field + "'.");
       }
 
-      BaseError UNDEFINED_VARIABLE(const Token& token, const String& name) noexcept {
+    BaseError UNDEFINED_TYPE(const Token& token, const String& name) noexcept {
+        return BaseError(String("Undefined type '") + name + "'", token)
+            .withType(MessageType::ExecutableError)
+            .withCode(229)
+            .withHint("Declare the type or check the spelling of its name.");
+    }
+
+    BaseError UNDEFINED_VARIABLE(const Token& token, const String& name) noexcept {
         String msg = "Undefined variable '";
         msg += name; msg += "'";
         return BaseError(msg, token)
@@ -1100,7 +1116,7 @@ namespace DEEP_ERRORS {
         return BaseError(msg, token)
             .withType(MessageType::ExecutableError)
             .withCode(76)
-            .withHint("Use a compatible value or an explicit cast to the declared type.");
+            .withHint("Use a matching type or convert explicitly with 'as'.");
     }
 
     BaseError STRICT_ANY_POINTLESS(const Token& token) noexcept {
