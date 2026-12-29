@@ -10,4 +10,4 @@
 #set I = #get_counter(I) + 10;
 I
 }
-echo m();
+echo #m();

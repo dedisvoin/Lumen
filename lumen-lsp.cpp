@@ -22,8 +22,6 @@
 #include "compiler/Preprocessor.cpp"
 #include "compiler/ASTGenerator.cpp"
 #include "compiler/SemanticAnalizer.cpp"
-#include "compiler/Symbols.h"
-#include "compiler/TypeAnalyzer.cpp"
 #include "compiler/StaticSymbols.h"
 #include "compiler/utils/File.cpp"
 
@@ -59,7 +57,7 @@ static std::map<std::string, MethodHovers> g_methodHovers;
 static std::string specializedMethodHover(const String&, const TypeAnalyzer::CallMatch&);
 static std::map<std::string, std::map<unsigned long long, Type>> g_localTypes; // uri -> (line<<32|index) -> full type of a local (P8) // uri -> Р С‘Р Р…Р В»Р В°Р в„–Р Р…-РЎвЂ¦Р С‘Р Р…РЎвЂљРЎвЂ№
 static std::map<std::string, std::vector<Token>> g_tokens;   // uri -> РЎвЂљР С•Р С”Р ВµР Р…РЎвЂ№ Р В»Р ВµР С”РЎРѓР ВµРЎР‚Р В°
-static std::map<std::string, Context> g_contexts;             // uri -> global_context
+static std::map<std::string, SymbolScope> g_contexts;             // uri -> global_context
 static std::map<std::string, ASTGenerator::Storage> g_nodeStorage;
 static std::map<std::string, std::vector<Node*>> g_trees;     // uri -> AST
 static std::map<std::string, std::vector<Define>> g_defines;  // uri -> #define Р Т‘Р С‘РЎР‚Р ВµР С”РЎвЂљР С‘Р Р†РЎвЂ№
@@ -376,6 +374,8 @@ static void sendInitializeResult(const JsonValue& id) {
             tokenTypesArr.array.push_back(JString(name));
         legend.object["tokenTypes"] = tokenTypesArr;
         legend.object["tokenModifiers"] = JArray();
+        legend.object["tokenModifiers"].array.push_back(JString("documentation"));
+        legend.object["tokenModifiers"].array.push_back(JString("warning"));
         semanticTokensProvider.object["legend"] = legend;
         semanticTokensProvider.object["full"] = JObject();
     }
@@ -838,6 +838,46 @@ static std::string funcSignature(const Function& f);
 static Type reifyMethodReturn(const StructSymbol& sym, const Function& f, const Type& inst,
                               const std::map<String, StructSymbol>& structs);
 
+static string macroSignature(const Macro& m) {
+    string signature = "#macro " + m.name_token.value.to_utf8() + "(";
+    for (const auto& a : m.args_tokens) {
+        if (signature.back() != '(') signature += ", ";
+        signature += a.token.value.to_utf8();
+        if (a.is_variadic()) signature += "...";
+        if (a.variadic_count > 0) signature += std::to_string(a.variadic_count);
+    }
+    return signature + ")";
+}
+
+static bool isForeachDirective(const std::vector<Token>& tokens, size_t i) {
+    return tokens[i].value == "foreach" && i + 3 < tokens.size()
+        && tokens[i + 3].type == LITERAL && tokens[i + 3].value == "in";
+}
+
+// Match only #calls and the identifier immediately following #macro.
+static const Macro* macroAt(const std::vector<Token>& tokens, const std::vector<Macro>& macros,
+                            const std::vector<size_t>& starts, size_t offset, const string& word) {
+    if (macros.empty() || word.empty()) return nullptr;
+    const bool call = word.front() == '#';
+    const auto name = call ? word.substr(1) : word;
+    const auto m = std::find_if(macros.begin(), macros.end(), [&](const Macro& entry) {
+        return entry.name_token.value.to_utf8() == name;
+    });
+    if (m == macros.end()) return nullptr;
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        const auto& t = tokens[i];
+        if ((size_t)t.position.line >= starts.size() ||
+            starts[t.position.line] + t.position.index != offset) continue;
+        if (call) {
+            if (t.type != DIRECTIVE || isForeachDirective(tokens, i)) return nullptr;
+        } else if (!i || tokens[i-1].type != DIRECTIVE || tokens[i-1].value != "macro") {
+            return nullptr;
+        }
+        return &*m;
+    }
+    return nullptr;
+}
+
 static JsonValue buildCompletion(const string& text, const string& uri, int lspLine, int lspChar) {
     JsonValue items = JArray();
     if (!g_tokens.count(uri)) return items;
@@ -871,7 +911,7 @@ static JsonValue buildCompletion(const string& text, const string& uri, int lspL
         return true;
     };
 
-    auto modsString = [](const ContextObject::Modifiers& m) {
+    auto modsString = [](const SymbolModifiers& m) {
         string s;
         if (m.Const)   s += "const ";
         if (m.Strict)  s += "strict ";
@@ -882,29 +922,29 @@ static JsonValue buildCompletion(const string& text, const string& uri, int lspL
         return s;
     };
 
-    auto addContextObjects = [&](Context& ctx,
+    auto addContextObjects = [&](SymbolScope& ctx,
                                  const std::map<std::string, LocalCandidate>* locals = nullptr) {
         for (auto& kv : ctx.variables) {
             const string& name = kv.first.to_utf8();
             if (!matchPrefix(name)) continue;
             if (locals && locals->count(name)) continue;  // Р В»Р С•Р С”Р В°Р В»РЎРЉР Р…Р В°РЎРЏ Р С—Р ВµРЎР‚Р ВµР СР ВµР Р…Р Р…Р В°РЎРЏ Р С—Р ВµРЎР‚Р ВµР С”РЎР‚РЎвЂ№Р Р†Р В°Р ВµРЎвЂљ
-            ContextObject& co = kv.second;
+            EditorSymbol& co = kv.second;
             string mods = modsString(co.modifiers);
-            if (co.value.T.isCallable()) {
+            if (co.type.isCallable()) {
                 std::string detail;
                 try {
-                    FunctionContainer& fc = co.value.get_ref<FunctionContainer>();
+                    FunctionContainer& fc = co.overloads;
                     if (!fc.functions.empty()) detail = funcSignature(fc.functions[0]);
                 } catch (...) {}
-                if (detail.empty()) detail = co.value.T.toString().to_utf8();
+                if (detail.empty()) detail = co.type.toString().to_utf8();
                 addItem(name, KIND_FUNCTION, mods + detail);
             }
-            else if (co.value.T == Ty::Namespace)
+            else if (co.type == Ty::Namespace)
                 addItem(name, KIND_MODULE, mods + "namespace");
-            else if (co.value.T == Ty::Type_)
+            else if (co.type == Ty::Type_)
                 addItem(name, KIND_TYPE, "type");
             else
-                addItem(name, KIND_VARIABLE, mods + editorType(co.value.T));
+                addItem(name, KIND_VARIABLE, mods + editorType(co.type));
         }
     };
 
@@ -917,7 +957,7 @@ static JsonValue buildCompletion(const string& text, const string& uri, int lspL
         collectParamsInRange(tokens, lineStarts, pos, locals);
         collectLetVars(tokens, lineStarts, pos, locals);
 
-        Context* ctx = &global;
+        SymbolScope* ctx = &global;
         const StructSymbol* curSym = nullptr;
         const EnumSymbol* curEnum = nullptr;
         bool structMode = false;
@@ -950,21 +990,21 @@ static JsonValue buildCompletion(const string& text, const string& uri, int lspL
             String key(nm.c_str());
             auto vit = ctx->variables.find(key);
             if (vit != ctx->variables.end()) {
-                ContextObject& obj = vit->second;
-                if (obj.value.T == Ty::Namespace) { ctx = &obj.value.get_ref<Namespace>().context; continue; }
+                EditorSymbol& obj = vit->second;
+                if (obj.members) { ctx = obj.members.get(); continue; }
                 auto byName = [&structs](const String& n) -> const StructSymbol* {
                     auto sit = structs.find(n);
                     return sit == structs.end() ? nullptr : &sit->second;
                 };
-                if (obj.value.T == Ty::Type_ && obj.is_type_decl && obj.value.get<Type>().isStruct()) {
-                    inst = obj.value.get<Type>();
+                if (obj.type == Ty::Type_ && obj.is_type_decl && obj.typeTarget.isStruct()) {
+                    inst = obj.typeTarget;
                     curSym = byName(inst.name);
                     if (curSym) { structMode = true; continue; }
-                } else if (obj.value.T == Ty::Type_ && obj.is_type_decl && obj.value.get<Type>().isEnum()) {
-                    auto eit = enums.find(obj.value.get<Type>().name);
+                } else if (obj.type == Ty::Type_ && obj.is_type_decl && obj.typeTarget.isEnum()) {
+                    auto eit = enums.find(obj.typeTarget.name);
                     if (eit != enums.end()) { curEnum = &eit->second; enumMode = true; continue; }
-                } else if (obj.value.T.isStruct()) {
-                    inst = obj.value.T;
+                } else if (obj.type.isStruct()) {
+                    inst = obj.type;
                     curSym = byName(inst.name);
                     if (curSym) { structMode = true; continue; }
                 }
@@ -972,7 +1012,6 @@ static JsonValue buildCompletion(const string& text, const string& uri, int lspL
             }
             auto lit = locals.find(nm);
             if (lit != locals.end()) {
-                // P8: РїРѕР»РЅС‹Р№ СЂРµРёС„РёС†РёСЂРѕРІР°РЅРЅС‹Р№ С‚РёРї Р»РѕРєР°Р»СЊРЅРѕР№ РёР· DeepAnalizer
                 auto ltt = local_types.find(lit->second.declKey);
                 if (ltt != local_types.end()) {
                     inst = ltt->second;
@@ -993,9 +1032,9 @@ static JsonValue buildCompletion(const string& text, const string& uri, int lspL
                 std::string nm = kv.first.to_utf8();
                 if (!matchPrefix(nm)) continue;
                 std::string detail = curEnum->name.to_utf8() + "::" + nm;
-                const ContextObject& vco = kv.second;
-                if (vco.value.raw().type() == typeid(long long))
-                    detail += " = " + std::to_string(std::any_cast<long long>(vco.value.raw()));
+                const EditorSymbol& vco = kv.second;
+                if (vco.ordinal.has_value())
+                    detail += " = " + std::to_string(*vco.ordinal);
                 addItem(nm, KIND_ENUM_MEMBER, detail);
             }
         } else if (ok && structMode && curSym) {
@@ -1112,15 +1151,8 @@ static JsonValue buildCompletion(const string& text, const string& uri, int lspL
                     "#define  " + name + " = " + joinTokens(d.tokens));
         }
         for (const auto& m : g_macros.at(uri)) {
-            const string name = m.name_token.value.to_utf8();
-            if (!matchPrefix(name) || global.has_variable(String(name)))
-                continue;
-            string args;
-            for (const auto& a : m.args_tokens) {
-                if (!args.empty()) args += ", ";
-                args += a.token.value.to_utf8();
-            }
-            addItem(name, KIND_MACRO, "#macro " + name + "(" + args + ")");
+            const string label = "#" + m.name_token.value.to_utf8();
+            if (matchPrefix(label)) addItem(label, KIND_MACRO, macroSignature(m));
         }
     }
 
@@ -1652,9 +1684,9 @@ static std::string enumDocBody(const EnumSymbol& sym) {
         if (first) { s += " "; first = false; }
         else s += ", ";
         s += kv.first.to_utf8();
-        const ContextObject& vco = kv.second;
-        if (vco.value.raw().type() == typeid(long long))
-            s += " = " + std::to_string(std::any_cast<long long>(vco.value.raw()));
+        const EditorSymbol& vco = kv.second;
+        if (vco.ordinal.has_value())
+            s += " = " + std::to_string(*vco.ordinal);
     }
     s += " }**";
     return s;
@@ -1668,9 +1700,9 @@ static std::string enumPlainHeader(const EnumSymbol& sym) {
         if (!first) s += ", ";
         first = false;
         s += kv.first.to_utf8();
-        const ContextObject& vco = kv.second;
-        if (vco.value.raw().type() == typeid(long long))
-            s += " = " + std::to_string(std::any_cast<long long>(vco.value.raw()));
+        const EditorSymbol& vco = kv.second;
+        if (vco.ordinal.has_value())
+            s += " = " + std::to_string(*vco.ordinal);
     }
     s += " }";
     return s;
@@ -1678,16 +1710,16 @@ static std::string enumPlainHeader(const EnumSymbol& sym) {
 
 // Р Р°Р·СЂРµС€Р°РµС‚ owner-С†РµРїРѕС‡РєСѓ РїРµСЂРµРґ РєСѓСЂСЃРѕСЂРѕРј РєР°Рє enum: `Types::a`. РћРґРЅРѕСѓСЂРѕРІРЅРµРІР°СЏ С†РµРїРѕС‡РєР°:
 // РїРµСЂРІС‹Р№ СЃРµРіРјРµРЅС‚ вЂ” РёРјСЏ С‚РёРїР°-enum РІ РєРѕРЅС‚РµРєСЃС‚Рµ, РѕСЃС‚Р°Р»СЊРЅС‹Рµ СЃРµРіРјРµРЅС‚С‹ РЅРµ РёСЃРїРѕР»СЊР·СѓСЋС‚СЃСЏ.
-static const EnumSymbol* resolveEnumOwner(const Context& ctx,
+static const EnumSymbol* resolveEnumOwner(const SymbolScope& ctx,
                                           const std::map<String, EnumSymbol>* reg,
                                           const std::vector<string>& owner) {
     if (!reg || owner.empty()) return nullptr;
-    const ContextObject* root = nullptr;
+    const EditorSymbol* root = nullptr;
     auto it = ctx.variables.find(String(owner[0]));
     if (it != ctx.variables.end()) root = &it->second;
     if (!root) return nullptr;
-    if (!(root->value.T == Ty::Type_ && root->is_type_decl)) return nullptr;
-    const Type tt = root->value.get<Type>();
+    if (!(root->type == Ty::Type_ && root->is_type_decl)) return nullptr;
+    const Type tt = root->typeTarget;
     if (!tt.isEnum()) return nullptr;
     auto eit = reg->find(tt.name);
     return eit == reg->end() ? nullptr : &eit->second;
@@ -1696,7 +1728,7 @@ static const EnumSymbol* resolveEnumOwner(const Context& ctx,
 // Р В Р ВµР В·Р С•Р В»Р Р†Р С‘РЎвЂљ owner-РЎвЂ Р ВµР С—Р С•РЎвЂЎР С”РЎС“ Р С—Р ВµРЎР‚Р ВµР Т‘ Р С”РЎС“РЎР‚РЎРѓР С•РЎР‚Р С•Р С Р С”Р В°Р С” РЎРѓРЎвЂљРЎР‚РЎС“Р С”РЎвЂљРЎС“РЎР‚РЎС“: Р С—Р ВµРЎР‚Р Р†РЎвЂ№Р в„– РЎРѓР ВµР С–Р СР ВµР Р…РЎвЂљ РІР‚вЂќ Р С‘Р СРЎРЏ
 // РЎРѓРЎвЂљРЎР‚РЎС“Р С”РЎвЂљРЎС“РЎР‚РЎвЂ№-РЎвЂљР С‘Р С—Р В° (`Vec::...`) Р С‘Р В»Р С‘ Р С—Р ВµРЎР‚Р ВµР СР ВµР Р…Р Р…Р В°РЎРЏ РЎРѓРЎвЂљРЎР‚РЎС“Р С”РЎвЂљРЎС“РЎР‚Р Р…Р С•Р С–Р С• РЎвЂљР С‘Р С—Р В° (`p.x`), Р Т‘Р В°Р В»Р ВµР Вµ Р С—Р С•
 // Р С—Р С•Р В»РЎРЏР С РЎРѓРЎвЂљРЎР‚РЎС“Р С”РЎвЂљРЎС“РЎР‚Р Р…Р С•Р С–Р С• РЎвЂљР С‘Р С—Р В° (`r.b.y`). Р вЂ™Р С•Р В·Р Р†РЎР‚Р В°РЎвЂ°Р В°Р ВµРЎвЂљ РЎРѓР С‘Р СР Р†Р С•Р В» Р С—Р С•РЎРѓР В»Р ВµР Т‘Р Р…Р ВµР в„– РЎРѓРЎвЂљРЎР‚РЎС“Р С”РЎвЂљРЎС“РЎР‚РЎвЂ№.
-static const StructSymbol* resolveStructOwner(const Context& ctx,
+static const StructSymbol* resolveStructOwner(const SymbolScope& ctx,
                                               const std::map<std::string, LocalCandidate>* locals,
                                               const std::vector<string>& owner,
                                               const std::vector<bool>* callFlags,
@@ -1714,19 +1746,18 @@ static const StructSymbol* resolveStructOwner(const Context& ctx,
     Type inst = Ty::Any;
     auto it = ctx.variables.find(String(owner[0]));
     if (it != ctx.variables.end()) {
-        const ContextObject& co = it->second;
-        if (co.value.T == Ty::Type_ && co.is_type_decl && co.value.get<Type>().isStruct()) {
-            inst = co.value.get<Type>();
+        const EditorSymbol& co = it->second;
+        if (co.type == Ty::Type_ && co.is_type_decl && co.typeTarget.isStruct()) {
+            inst = co.typeTarget;
             first = byName(inst.name);
-        } else if (co.value.T.isStruct()) {
-            inst = co.value.T;
+        } else if (co.type.isStruct()) {
+            inst = co.type;
             first = byName(inst.name);
         }
     }
     if (!first && locals) {
         auto lit = locals->find(owner[0]);
         if (lit != locals->end() && !lit->second.detail.empty()) {
-            // P8: РїРѕР»РЅС‹Р№ СЂРµРёС„РёС†РёСЂРѕРІР°РЅРЅС‹Р№ С‚РёРї Р»РѕРєР°Р»СЊРЅРѕР№ РёР· DeepAnalizer (declare-node
             // hint) вЂ” РІРјРµСЃС‚Рѕ РёРјРµРЅРё СЃС‚СЂСѓРєС‚СѓСЂС‹ Р±РµР· С‚РёРїРѕРІС‹С… Р°СЂРіСѓРјРµРЅС‚РѕРІ.
             if (localTypes) {
                 auto ltt = localTypes->find(lit->second.declKey);
@@ -1913,7 +1944,7 @@ static std::string findStructDocInTree(const std::vector<Node*>& tree, const std
     return "";
 }
 
-static bool contextHover(const Context& ctx, const string& word,
+static bool contextHover(const SymbolScope& ctx, const string& word,
                          const std::map<String, StructSymbol>* structs,
                          JsonValue& contents, JsonValue& range,
                          const std::string& doc = "",
@@ -1922,26 +1953,26 @@ static bool contextHover(const Context& ctx, const string& word,
     auto it = ctx.variables.find(String(word));
     if (it == ctx.variables.end())
         return false; // СЃР»РѕРІР° РЅРµС‚ РІ РєРѕРЅС‚РµРєСЃС‚Рµ вЂ” РёС‰РµРј РґР°Р»СЊС€Рµ (#define/#macro/namespace)
-    const ContextObject& co = it->second;
+    const EditorSymbol& co = it->second;
     std::string md;
     // Р В¤РЎС“Р Р…Р С”РЎвЂ Р С‘РЎРЏ (Р Р†Р С•Р В·Р СР С•Р В¶Р Р…Р С•, Р С—Р ВµРЎР‚Р ВµР С–РЎР‚РЎС“Р В·Р С”Р С‘): Р С”Р С•Р Р…РЎвЂљР ВµР в„–Р Р…Р ВµРЎР‚ Р Р† value РЎРѓР С•Р Т‘Р ВµРЎР‚Р В¶Р С‘РЎвЂљ Р Т‘Р ВµР С”Р В»Р В°РЎР‚Р В°РЎвЂ Р С‘Р С‘
     // РЎРѓ Р С—Р В°РЎР‚Р В°Р СР ВµРЎвЂљРЎР‚Р В°Р СР С‘/Р Т‘Р В¶Р ВµР Р…Р ВµРЎР‚Р С‘Р С”Р В°Р СР С‘/РЎвЂљР С‘Р С—Р С•Р С Р Р†Р С•Р В·Р Р†РЎР‚Р В°РЎвЂљР В°. Р С›Р Т‘Р Р…Р В° РЎвЂћРЎС“Р Р…Р С”РЎвЂ Р С‘РЎРЏ РІР‚вЂќ CALLABLE-РЎвЂљР С‘Р С—,
     // Р С—Р ВµРЎР‚Р ВµР С–РЎР‚РЎС“Р В·Р С”Р С‘ РІР‚вЂќ UNION РЎРѓР С‘Р С–Р Р…Р В°РЎвЂљРЎС“РЎР‚.
-    bool isFunc = co.value.T.isCallable();
-    if (!isFunc && co.value.T.isUnion()) {
-        const std::vector<Type>& arms = co.value.T.container_1;
+    bool isFunc = co.type.isCallable();
+    if (!isFunc && co.type.isUnion()) {
+        const std::vector<Type>& arms = co.type.container_1;
         isFunc = !arms.empty();
         for (const Type& a : arms)
             if (!a.isCallable()) { isFunc = false; break; }
     }
     const FunctionContainer* fc =
-        isFunc ? std::any_cast<const FunctionContainer>(&co.value.raw()) : nullptr;
+        isFunc ? &co.overloads : nullptr;
     if (fc) {
         appendOverloadDocs(md, *fc, &funcSignature);
-    } else if (co.value.T == Ty::Namespace) {
+    } else if (co.type == Ty::Namespace) {
         md += std::string("**namespace ") + word + "**";
     } else if (co.is_type_decl) {
-        const Type tt = co.value.get<Type>();
+        const Type tt = co.typeTarget;
         if (structs && tt.isStruct()) {
             auto sit = structs->find(String(word));
             if (sit != structs->end())
@@ -1960,7 +1991,7 @@ static bool contextHover(const Context& ctx, const string& word,
         }
     } else {
         std::string mods;
-        const ContextObject::Modifiers m = co.modifiers;
+        const SymbolModifiers m = co.modifiers;
         // Р С—Р С•РЎР‚РЎРЏР Т‘Р С•Р С” Р СР С•Р Т‘Р С‘РЎвЂћР С‘Р С”Р В°РЎвЂљР С•РЎР‚Р С•Р Р† Р С‘Р В· Р С•Р В±РЎР‰РЎРЏР Р†Р В»Р ВµР Р…Р С‘РЎРЏ (`final strict let pi РІР‚В¦`); Р ВµРЎРѓР В»Р С‘
         // Р В°Р Р…Р В°Р В»Р С‘Р В·Р В°РЎвЂљР С•РЎР‚ Р ВµР С–Р С• Р Р…Р Вµ РЎРѓР С•РЎвЂ¦РЎР‚Р В°Р Р…Р С‘Р В», РЎРѓР С•Р В±Р С‘РЎР‚Р В°Р ВµР С Р С—Р С• РЎвЂћР В»Р В°Р С–Р В°Р С Р Р† Р С”Р В°Р Р…Р С•Р Р…Р С‘РЎвЂЎР ВµРЎРѓР С”Р С•Р С Р С—Р С•РЎР‚РЎРЏР Т‘Р С”Р Вµ
         if (!m.order.empty()) {
@@ -1976,7 +2007,7 @@ static bool contextHover(const Context& ctx, const string& word,
         // РЎвЂћР С•РЎР‚Р СР В°РЎвЂљ Р С—Р ВµРЎР‚Р ВµР СР ВµР Р…Р Р…Р С•Р в„– Р Р†РЎРѓР ВµР С–Р Т‘Р В° Р С•Р Т‘Р С‘Р Р… Р С‘ РЎвЂљР С•РЎвЂљ Р В¶Р Вµ: <Р СР С•Р Т‘Р С‘РЎвЂћР С‘Р С”Р В°РЎвЂљР С•РЎР‚РЎвЂ№> let <Р С‘Р СРЎРЏ>: <РЎвЂљР С‘Р С—> РІР‚вЂќ
         // РЎвЂљР С‘Р С— Р В±Р ВµРЎР‚РЎвЂРЎвЂљРЎРѓРЎРЏ Р С‘Р В· value, Р Т‘Р В°Р В¶Р Вµ Р ВµРЎРѓР В»Р С‘ РЎРЊРЎвЂљР С• РЎвЂљР С‘Р С—-Р В·Р Р…Р В°РЎвЂЎР ВµР Р…Р С‘Р Вµ (`let a: auto = i32; -> Type`)
         md += std::string("**") + mods + "let " + word + ": " +
-              editorType(co.value.T) + "**";
+              editorType(co.type) + "**";
         appendDocBlock(md, co.doc_comment.to_utf8());
     }
     contents.object["kind"] = JString("markdown");
@@ -2158,34 +2189,34 @@ static bool findEnclosingStruct(const std::vector<Token>& tokens,
 
 // Р В¤РЎС“Р Р…Р С”РЎвЂ Р С‘РЎРЏ Р С‘Р В· Р С”Р С•Р Р…РЎвЂљР ВµР в„–Р Р…Р ВµРЎР‚Р В°, РЎРѓР С•Р С•РЎвЂљР Р†Р ВµРЎвЂљРЎРѓРЎвЂљР Р†РЎС“РЎР‹РЎвЂ°Р В°РЎРЏ Р Т‘Р ВµР С”Р В»Р В°РЎР‚Р В°РЎвЂ Р С‘Р С‘ (Р С—Р С• РЎвЂЎР С‘РЎРѓР В»РЎС“ Р В°РЎР‚Р С–РЎС“Р СР ВµР Р…РЎвЂљР С•Р Р†).
 static const FunctionContainer* findFunctionContainer(const string& name,
-                                                      const Context& searchCtx,
-                                                      const Context& moduleCtx) {
+                                                      const SymbolScope& searchCtx,
+                                                      const SymbolScope& moduleCtx) {
     auto it = searchCtx.variables.find(String(name));
-    const Context* owner = &searchCtx;
+    const SymbolScope* owner = &searchCtx;
     if (it == searchCtx.variables.end())
         for (const auto& kv : moduleCtx.variables) {
-            if (kv.second.value.T != Ty::Namespace) continue;
-            const Context& nsCtx =
-                std::any_cast<const Namespace&>(kv.second.value.raw()).context;
+            if (!kv.second.members) continue;
+            const SymbolScope& nsCtx =
+                *kv.second.members;
             auto nit = nsCtx.variables.find(String(name));
             if (nit != nsCtx.variables.end()) { it = nit; owner = &nsCtx; break; }
         }
     if (it == owner->variables.end()) return nullptr;
-    const ContextObject& co = it->second;
-    bool isFunc = co.value.T.isCallable();
-    if (!isFunc && co.value.T.isUnion()) {
-        const std::vector<Type>& arms = co.value.T.container_1;
+    const EditorSymbol& co = it->second;
+    bool isFunc = co.type.isCallable();
+    if (!isFunc && co.type.isUnion()) {
+        const std::vector<Type>& arms = co.type.container_1;
         isFunc = !arms.empty();
         for (const Type& a : arms)
             if (!a.isCallable()) { isFunc = false; break; }
     }
-    return isFunc ? std::any_cast<const FunctionContainer>(&co.value.raw()) : nullptr;
+    return isFunc ? &co.overloads : nullptr;
 }
 
 // Р СџР В°РЎР‚Р В°Р СР ВµРЎвЂљРЎР‚ РЎвЂћРЎС“Р Р…Р С”РЎвЂ Р С‘Р С‘ (Р С•Р В±Р В»Р В°РЎРѓРЎвЂљРЎРЉ Р Р†Р С‘Р Т‘Р С‘Р СР С•РЎРѓРЎвЂљР С‘ РЎвЂљР ВµР В»Р В°) Р В·Р В°РЎвЂљР ВµР Р…РЎРЏР ВµРЎвЂљ Р С•Р Т‘Р Р…Р С•Р С‘Р СРЎвЂР Р…Р Р…РЎС“РЎР‹ Р С–Р В»Р С•Р В±Р В°Р В»РЎРЉР Р…РЎС“РЎР‹
 // Р С—Р ВµРЎР‚Р ВµР СР ВµР Р…Р Р…РЎС“РЎР‹: hover Р С—Р С• Р С—Р В°РЎР‚Р В°Р СР ВµРЎвЂљРЎР‚РЎС“/Р С–Р В»Р С•Р В±Р В°Р В» Р Р…Р Вµ Р Т‘Р С•Р В»Р В¶Р ВµР Р… Р Р†Р С•Р В·Р Р†РЎР‚Р В°РЎвЂ°Р В°РЎвЂљРЎРЉ Р С–Р В»Р С•Р В±Р В°Р В».
 static bool paramHover(LmFn* fn,
-                       const Context& searchCtx, const Context& moduleCtx,
+                       const SymbolScope& searchCtx, const SymbolScope& moduleCtx,
                        const string& word, std::string& md) {
     if (!fn) return false;
     const FunctionContainer* fc = findFunctionContainer(fn->name.to_utf8(), searchCtx, moduleCtx);
@@ -2263,7 +2294,7 @@ static std::string specializedMethodHover(const String& owner, const TypeAnalyze
 }
 
 static JsonValue buildHover(const string& text, const string& path, int lspLine, int lspChar,
-                            const Context& ctx,
+                            const SymbolScope& ctx,
                             const std::vector<Token>& tokens,
                             const std::vector<Node*>& tree,
                             const std::vector<Define>& defines,
@@ -2293,6 +2324,13 @@ static JsonValue buildHover(const string& text, const string& path, int lspLine,
     // Р В Р ВµР В·Р С•Р В»Р Р†Р С‘Р С Р С”Р С•Р Р…РЎвЂљР ВµР С”РЎРѓРЎвЂљ, Р Р† Р С”Р С•РЎвЂљР С•РЎР‚Р С•Р С Р С‘РЎвЂ°Р ВµР С РЎРѓР В»Р С•Р Р†Р С•. Р вЂўРЎРѓР В»Р С‘ Р С—Р ВµРЎР‚Р ВµР Т‘ РЎРѓР В»Р С•Р Р†Р С•Р С РЎРѓРЎвЂљР С•Р С‘РЎвЂљ РЎвЂ Р ВµР С—Р С•РЎвЂЎР С”Р В°
     // Р С‘Р СРЎвЂР Р… (Р Р…Р В°Р С—РЎР‚. `Math::sq`, `A::B::x`, `p.x`, `Vec::filled`), Р С—РЎвЂ№РЎвЂљР В°Р ВµР СРЎРѓРЎРЏ Р С—РЎР‚Р С•Р в„–РЎвЂљР С‘:
     // РЎРѓР Р…Р В°РЎвЂЎР В°Р В»Р В° Р С—Р С• namespace-Р С”Р С•Р Р…РЎвЂљР ВµР С”РЎРѓРЎвЂљР В°Р С, Р В·Р В°РЎвЂљР ВµР С Р С”Р В°Р С” РЎвЂЎР В»Р ВµР Р… РЎРѓРЎвЂљРЎР‚РЎС“Р С”РЎвЂљРЎС“РЎР‚РЎвЂ№ (Р С—Р С•Р В»Р Вµ/Р СР ВµРЎвЂљР С•Р Т‘).
+    if (const Macro* m = macroAt(tokens, macros, lineStarts, wstart, word)) {
+        contents.object["value"] = JString("**" + macroSignature(*m) + "**");
+        contents.object["kind"] = JString("markdown");
+        res.object["contents"] = contents;
+        res.object["range"] = range;
+        return res;
+    }
     if (methods && lspLine >= 0 && size_t(lspLine) < lineStarts.size()) {
         auto key = (uint64_t(uint32_t(lspLine)) << 32) | uint32_t(wstart - lineStarts[lspLine]);
         auto it = methods->find(key);
@@ -2320,19 +2358,19 @@ static JsonValue buildHover(const string& text, const string& path, int lspLine,
             }
         }
     }
-    const Context* searchCtx = &ctx;
+    const SymbolScope* searchCtx = &ctx;
     std::vector<string> owner;
     string prefix;
     std::vector<bool> callFlags;
     bool structHovered = false;
     if (memberAccessContext(text, pos, owner, prefix, nullptr, &callFlags) && !owner.empty()) {
-        const Context* cur = &ctx;
+        const SymbolScope* cur = &ctx;
         bool ok = true;
         for (const auto& nm : owner) {
             auto it = cur->variables.find(String(nm));
             if (it == cur->variables.end() ||
-                it->second.value.T != Ty::Namespace) { ok = false; break; }
-            cur = &std::any_cast<const Namespace&>(it->second.value.raw()).context;
+                !it->second.members) { ok = false; break; }
+            cur = it->second.members.get();
         }
         if (ok) searchCtx = cur;
 else {
@@ -2341,10 +2379,10 @@ else {
             if (esym) {
                 auto vit = esym->enum_context.variables.find(String(word));
                 if (vit != esym->enum_context.variables.end()) {
-                    const ContextObject& vco = vit->second;
+                    const EditorSymbol& vco = vit->second;
                     std::string md2 = "**" + esym->name.to_utf8() + "::" + word + "**";
-                    if (vco.value.raw().type() == typeid(long long))
-                        md2 += " = " + std::to_string(std::any_cast<long long>(vco.value.raw()));
+                    if (vco.ordinal.has_value())
+                        md2 += " = " + std::to_string(*vco.ordinal);
                     md2 += "  \n*enum " + esym->name.to_utf8() + "*";
                     contents.object["value"] = JString(md2);
                     contents.object["kind"] = JString("markdown");
@@ -2494,30 +2532,16 @@ else {
             found = true;
             break;
         }
-        if (!found) {
-            for (const auto& m : macros) {
-                if (m.name_token.value.to_utf8() != word) continue;
-                string args;
-                for (const auto& a : m.args_tokens) {
-                    if (!args.empty()) args += ", ";
-                    args += a.token.value.to_utf8();
-                }
-                contents.object["value"] = JString(
-                    "**#macro " + word + "(" + args + ")**");
-                contents.object["kind"] = JString("markdown");
-                found = true;
-                break;
-            }
-        }
+
     }
     // 3. Р вЂўРЎРѓР В»Р С‘ Р Р…Р Вµ Р Р…Р В°РЎв‚¬Р В»Р С‘ Р Р† Р С–Р В»Р С•Р В±Р В°Р В»РЎРЉР Р…Р С•Р С Р С”Р С•Р Р…РЎвЂљР ВµР С”РЎРѓРЎвЂљР Вµ Р С‘ Р Р…Р ВµРЎвЂљ РЎРЏР Р†Р Р…Р С•Р в„– РЎвЂ Р ВµР С—Р С•РЎвЂЎР С”Р С‘ '::',
     //    Р С‘РЎвЂ°Р ВµР С РЎРѓР В»Р С•Р Р†Р С• Р Р†Р Р…РЎС“РЎвЂљРЎР‚Р С‘ Р Р†РЎРѓР ВµРЎвЂ¦ namespace-Р С”Р С•Р Р…РЎвЂљР ВµР С”РЎРѓРЎвЂљР С•Р Р† (hover Р Р…Р В° Р С•Р В±РЎР‰РЎРЏР Р†Р В»Р ВµР Р…Р С‘Р Вµ
     //    РЎвЂћРЎС“Р Р…Р С”РЎвЂ Р С‘Р С‘/Р С—Р ВµРЎР‚Р ВµР СР ВµР Р…Р Р…Р С•Р в„– Р Р†Р Р…РЎС“РЎвЂљРЎР‚Р С‘ namespace).
     if (!found && owner.empty()) {
         for (const auto& kv : ctx.variables) {
-            if (kv.second.value.T != Ty::Namespace) continue;
-            const Context& nsCtx =
-                std::any_cast<const Namespace&>(kv.second.value.raw()).context;
+            if (!kv.second.members) continue;
+            const SymbolScope& nsCtx =
+                *kv.second.members;
             if (contextHover(nsCtx, word, structs, contents, range,
                              findFunctionDocInTree(tree, word),
                              findStructDocInTree(tree, word), enums)) { found = true; break; }
@@ -3047,7 +3071,7 @@ static void collectEnclosingFnsWalk(Node* n, const std::vector<Token>& tokens,
 
 // Resolves the word under cursor to a definition token (may live in another file).
 static bool definitionToken(const string& text, size_t pos,
-                            const Context& ctx,
+                            const SymbolScope& ctx,
                             const std::vector<Token>& tokens,
                             const std::vector<Node*>& tree,
                             const std::vector<size_t>& lineStarts,
@@ -3057,12 +3081,14 @@ static bool definitionToken(const string& text, size_t pos,
                             const std::map<String, EnumSymbol>* enums,
                             const string& curPath, Token& outTok,
                             const std::map<unsigned long long, Type>* localTypes = nullptr) {
-    size_t wordStart = pos;
-    while (wordStart > 0 && isIdentChar(text[wordStart - 1])) wordStart--;
-    size_t wordEnd = pos;
-    while (wordEnd < text.size() && isIdentChar(text[wordEnd])) wordEnd++;
-    if (wordStart == wordEnd) return false;
-    string word = text.substr(wordStart, wordEnd - wordStart);
+    size_t wordStart, wordEnd;
+    string word;
+    if (!wordAt(text, pos, wordStart, wordEnd, word)) return false;
+    if (const Macro* m = macroAt(tokens, macros, lineStarts, wordStart, word)) {
+        outTok = m->name_token;
+        return true;
+    }
+    if (word.front() == '#') return false;
 
     std::map<std::string, LocalCandidate> locals;
     collectLetVars(tokens, lineStarts, wordStart, locals);
@@ -3103,15 +3129,15 @@ static bool definitionToken(const string& text, size_t pos,
         }
 
         // namespace chain: Data::Math::sq
-        const Context* nsc = &ctx;
+        const SymbolScope* nsc = &ctx;
         bool isNs = true;
         for (const auto& nm : owner) {
             auto it = nsc->variables.find(String(nm));
-            if (it == nsc->variables.end() || it->second.value.T != Ty::Namespace) {
+            if (it == nsc->variables.end() || !it->second.members) {
                 isNs = false;
                 break;
             }
-            nsc = &std::any_cast<const Namespace&>(it->second.value.raw()).context;
+            nsc = it->second.members.get();
         }
         if (isNs) {
             Token base;
@@ -3128,9 +3154,9 @@ static bool definitionToken(const string& text, size_t pos,
                     return true;
             }
             auto cit = nsc->variables.find(String(word));
-            if (cit != nsc->variables.end() && cit->second.value.T.isCallable()) {
+            if (cit != nsc->variables.end() && cit->second.type.isCallable()) {
                 const FunctionContainer& fc =
-                    std::any_cast<const FunctionContainer&>(cit->second.value.raw());
+                    cit->second.overloads;
                 if (!fc.functions.empty()
                         && fc.functions.back().decl_token.type != TypeOfToken::DUMMY) {
                     outTok = fc.functions.back().decl_token;
@@ -3210,17 +3236,10 @@ static bool definitionToken(const string& text, size_t pos,
             outTok = d.name_token;
             return true;
         }
-    for (const auto& m : macros)
-        if (m.name_token.type != TypeOfToken::DUMMY && m.name_token.value.to_utf8() == word) {
-            outTok = m.name_token;
-            return true;
-        }
-    // fallback: СЂР°СЃСЃРєСЂС‹С‚С‹Рµ define РІ pp.defines СѓР¶Рµ СЃС‚С‘СЂС‚С‹, РЅРѕ РІ raw-С‚РѕРєРµРЅР°С… (g_tokens)
-    // РґРёСЂРµРєС‚РёРІР° СЃРѕС…СЂР°РЅСЏРµС‚СЃСЏ С†РµР»РёРєРѕРј: #define / #macro + Р»РёС‚РµСЂР°Р»-РёРјСЏ
+    // Fallback for #define in the original token stream.
     for (size_t di = 0; di + 1 < tokens.size(); ++di)
         if (tokens[di].type == DIRECTIVE
-                && (tokens[di].value.to_utf8() == "define"
-                    || tokens[di].value.to_utf8() == "macro")
+                && tokens[di].value.to_utf8() == "define"
                 && tokens[di + 1].type == LITERAL
                 && tokens[di + 1].value.to_utf8() == word) {
             outTok = tokens[di + 1];
@@ -3254,9 +3273,9 @@ static bool definitionToken(const string& text, size_t pos,
     // 8b) С„СѓРЅРєС†РёСЏ РёР· РІРєР»СЋС‡С‘РЅРЅРѕРіРѕ С„Р°Р№Р»Р°: РІ raw-С‚РѕРєРµРЅР°С… РґРµРєР»Р°СЂР°С†РёРё РЅРµС‚
     // (РѕРЅР° Р¶РёРІС‘С‚ РІ merged pp-РїРѕС‚РѕРєРµ) вЂ” Р±РµСЂС‘Рј decl_token РёР· FunctionContainer.
     auto fit = ctx.variables.find(String(word));
-    if (fit != ctx.variables.end() && fit->second.value.T.isCallable()) {
+    if (fit != ctx.variables.end() && fit->second.type.isCallable()) {
         const FunctionContainer& fc =
-            std::any_cast<const FunctionContainer&>(fit->second.value.raw());
+            fit->second.overloads;
         if (!fc.functions.empty()
                 && fc.functions.back().decl_token.type != TypeOfToken::DUMMY) {
             outTok = fc.functions.back().decl_token;
@@ -3269,7 +3288,7 @@ static bool definitionToken(const string& text, size_t pos,
 
 static JsonValue buildDefinition(const string& text, const string& uri,
                                  int lspLine, int lspChar,
-                                 const Context& ctx,
+                                 const SymbolScope& ctx,
                                  const std::vector<Token>& tokens,
                                  const std::vector<Node*>& tree,
                                  const std::vector<Define>& defines,
@@ -3463,7 +3482,7 @@ static std::vector<size_t> buildLineStarts(const std::string& text) {
 }
 
 static JsonValue buildSemanticTokens(const std::vector<Token>& tokens,
-                                     const Context& ctx,
+                                     const SymbolScope& ctx,
                                      const std::vector<Node*>& tree,
                                      const std::vector<size_t>& lineStarts,
                                      const std::vector<Macro>& macros) {
@@ -3478,27 +3497,15 @@ static JsonValue buildSemanticTokens(const std::vector<Token>& tokens,
     std::map<std::string, int> nameType;
     for (auto& kv : ctx.variables) {
         const string& name = kv.first.to_utf8();
-        const ContextObject& co = kv.second;
-        if (co.value.T.isCallable())          nameType[name] = 6;
-        else if (co.value.T == Ty::Namespace)  nameType[name] = 9;
-        else if (co.value.T == Ty::Type_)      nameType[name] = 5;
+        const EditorSymbol& co = kv.second;
+        if (co.type.isCallable())          nameType[name] = 6;
+        else if (co.type == Ty::Namespace)  nameType[name] = 9;
+        else if (co.type == Ty::Type_)      nameType[name] = 5;
         else                                   nameType[name] = 7;
     }
 
-    // 1b. Имена #macro-функций: отдельный семантический тип (macroFunction),
-    // чтобы имя макроса не красилось как обычная функция/переменная. Держим
-    // и offset определения, и множество имён (для подсветки вызовов).
     std::set<std::string> macroNames;
-    std::set<size_t> macroDefOffsets;
-    for (const auto& m : macros) {
-        const std::string mname = m.name_token.value.to_utf8();
-        if (mname.empty()) continue;
-        macroNames.insert(mname);
-        size_t moff = ((size_t)m.name_token.position.line < lineStarts.size())
-            ? lineStarts[m.name_token.position.line] + m.name_token.position.index
-            : (size_t)m.name_token.position.index;
-        macroDefOffsets.insert(moff);
-    }
+    for (const auto& m : macros) macroNames.insert(m.name_token.value.to_utf8());
 
     // 2. Р РЋР С•Р В±Р С‘РЎР‚Р В°Р ВµР С Р С•Р В±Р В»Р В°РЎРѓРЎвЂљР С‘ Р Р†Р С‘Р Т‘Р С‘Р СР С•РЎРѓРЎвЂљР С‘ Р С—Р В°РЎР‚Р В°Р СР ВµРЎвЂљРЎР‚Р С•Р Р† Р С‘Р В· AST
     std::vector<ParamScope> paramScopes;
@@ -3511,10 +3518,25 @@ static JsonValue buildSemanticTokens(const std::vector<Token>& tokens,
 
     // 3. Р вЂњР ВµР Р…Р ВµРЎР‚Р С‘РЎР‚РЎС“Р ВµР С delta-encoded tokens
     int prevLine = 0, prevStart = 0;
-    for (const auto& tok : tokens) {
+    auto emit = [&](int line, int start, int length, int kind, int modifiers) {
+        if (length <= 0) return;
+        data.array.push_back(JNumber(line - prevLine));
+        data.array.push_back(JNumber(line == prevLine ? start - prevStart : start));
+        data.array.push_back(JNumber(length));
+        data.array.push_back(JNumber(kind));
+        data.array.push_back(JNumber(modifiers));
+        prevLine = line;
+        prevStart = start;
+    };
+    // Lexer columns count code points. A supplementary character occupies two LSP units.
+    int currentLine = 0, extraUnits = 0;
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        const auto& tok = tokens[i];
         if (tok.type == END_OF_FILE || tok.type == DUMMY) continue;
 
         int semType = mapTokenSemanticType(tok.type);
+        if (tok.type == DIRECTIVE && macroNames.count(tok.value.to_utf8()) &&
+            !isForeachDirective(tokens, i)) semType = 14;
         if (semType == -1) continue;
 
         if (tok.type == KEYWORD) {
@@ -3539,7 +3561,7 @@ static JsonValue buildSemanticTokens(const std::vector<Token>& tokens,
                 semType = 12;  // typeParameter
             else if (isParamNameAt(name, off, paramScopes))
                 semType = 8;  // parameter
-            else if (macroDefOffsets.count(off) || macroNames.count(name))
+            else if (i && tokens[i-1].type == DIRECTIVE && tokens[i-1].value == "macro")
                 semType = 14;  // macroFunction (#macro)
             else if (fnNames.count(name))
                 semType = 6;  // function
@@ -3556,19 +3578,37 @@ static JsonValue buildSemanticTokens(const std::vector<Token>& tokens,
             }
         }
 
-        int deltaLine  = tok.position.line - prevLine;
-        int deltaStart = (deltaLine == 0)
-            ? tok.position.index - prevStart
-            : tok.position.index;
-
-        data.array.push_back(JNumber(deltaLine));
-        data.array.push_back(JNumber(deltaStart));
-        data.array.push_back(JNumber(tok.position.size));
-        data.array.push_back(JNumber(semType));
-        data.array.push_back(JNumber(0));
-
-        prevLine  = tok.position.line;
-        prevStart = tok.position.index;
+        if (tok.position.line != currentLine) {
+            currentLine = tok.position.line;
+            extraUnits = 0;
+        }
+        int start = tok.position.index + extraUnits;
+        const auto& value = tok.value.data;
+        if (tok.type == COMMENT || tok.type == MULTI_COMMENT) {
+            const auto marker = tok.type == MULTI_COMMENT ? value.find_first_not_of(U" \t\r\n") : 0;
+            const char32_t prefix = marker < value.size() ? value[marker] : 0;
+            const int modifiers = prefix == U'?' ? 1 : prefix == U'!' ? 2 : 0;
+            // Emit one range per line, excluding line breaks. The value omits
+            // both delimiters, and unfinished blocks have no closing delimiter.
+            int length = 2;
+            for (char32_t ch : value) {
+                if (ch == U'\n') {
+                    emit(currentLine, start, length, semType, modifiers);
+                    ++currentLine;
+                    start = length = extraUnits = 0;
+                } else if (ch != U'\r') {
+                    ++length;
+                    if (ch > 0xffff) { ++length; ++extraUnits; }
+                }
+            }
+            length += tok.position.size - 2 - static_cast<int>(value.size());
+            emit(currentLine, start, length, semType, modifiers);
+        } else {
+            const int extra = static_cast<int>(std::count_if(value.begin(), value.end(),
+                [](char32_t ch) { return ch > 0xffff; }));
+            emit(currentLine, start, tok.position.size + extra, semType, 0);
+            extraUnits += extra;
+        }
     }
     return data;
 }
@@ -3708,7 +3748,7 @@ static void pushSymbols(Node* n,
                         const std::vector<size_t>& lineStarts,
                         const string& text,
                         SymEnv& env,
-                        const Context& ctx,
+                        const SymbolScope& ctx,
                         const std::map<String, StructSymbol>* structs,
                         const std::map<String, EnumSymbol>* enums,
                         const string& container,
@@ -3721,22 +3761,22 @@ static void pushSymbols(Node* n,
 // РґРѕРєРё РЅРµ РґРѕР±Р°РІР»СЏСЋС‚СЃСЏ вЂ” РєРѕРјРїР°РєС‚РЅР°СЏ РїРѕРґРїРёСЃСЊ РґР»СЏ СЃРїРёСЃРєР° СЃРёРјРІРѕР»РѕРІ.
 
 static std::string hoverDeclText(const String& name,
-                                 const Context& searchCtx,
+                                 const SymbolScope& searchCtx,
                                  const std::map<String, StructSymbol>* structs,
                                  const std::map<String, EnumSymbol>* enums) {
     auto it = searchCtx.variables.find(name);
     if (it == searchCtx.variables.end()) return "";
-    const ContextObject& co = it->second;
+    const EditorSymbol& co = it->second;
     // Р¤СѓРЅРєС†РёСЏ (РІРѕР·РјРѕР¶РЅРѕ, РїРµСЂРµРіСЂСѓР·РєРё): РєРѕРЅС‚РµР№РЅРµСЂ РІ value СЃ РґРµРєР»Р°СЂР°С†РёСЏРјРё
-    bool isFunc = co.value.T.isCallable();
-    if (!isFunc && co.value.T.isUnion()) {
-        const std::vector<Type>& arms = co.value.T.container_1;
+    bool isFunc = co.type.isCallable();
+    if (!isFunc && co.type.isUnion()) {
+        const std::vector<Type>& arms = co.type.container_1;
         isFunc = !arms.empty();
         for (const Type& a : arms)
             if (!a.isCallable()) { isFunc = false; break; }
     }
     const FunctionContainer* fc =
-        isFunc ? std::any_cast<const FunctionContainer>(&co.value.raw()) : nullptr;
+        isFunc ? &co.overloads : nullptr;
     if (fc) {
         std::string md;
         for (size_t i = 0; i < fc->functions.size(); ++i) {
@@ -3745,10 +3785,10 @@ static std::string hoverDeclText(const String& name,
         }
         return md;
     }
-    if (co.value.T == Ty::Namespace)
+    if (co.type == Ty::Namespace)
         return "namespace " + name.to_utf8();
     if (co.is_type_decl) {
-        const Type tt = co.value.get<Type>();
+        const Type tt = co.typeTarget;
         if (structs && tt.isStruct()) {
             auto sit = structs->find(name);
             if (sit != structs->end()) return structHeaderText(sit->second);
@@ -3763,7 +3803,7 @@ static std::string hoverDeclText(const String& name,
     }
     // РџРµСЂРµРјРµРЅРЅР°СЏ: РјРѕРґРёС„РёРєР°С‚РѕСЂС‹ + В«let РёРјСЏ: С‚РёРїВ» (РІСЃРµРіРґР° РѕРґРёРЅ С„РѕСЂРјР°С‚, РєР°Рє hover)
     std::string mods;
-    const ContextObject::Modifiers m = co.modifiers;
+    const SymbolModifiers m = co.modifiers;
     if (!m.order.empty()) {
         for (size_t i = 0; i < m.order.size(); ++i)
             mods += m.order[i].to_utf8() + " ";
@@ -3775,18 +3815,18 @@ static std::string hoverDeclText(const String& name,
         if (m.Private) mods += "private ";
     }
     return mods + "let " + name.to_utf8() + ": " +
-           editorType(co.value.T);
+           editorType(co.type);
 }
 
 // РС‰РµРј РёРјСЏ РІРѕ РІСЃРµС… namespace-РєРѕРЅС‚РµРєСЃС‚Р°С… РјРѕРґСѓР»СЏ (РєР°Рє hover, С€Р°Рі 3)
 static std::string hoverDeclInNamespaces(const String& name,
-                                         const Context& ctx,
+                                         const SymbolScope& ctx,
                                          const std::map<String, StructSymbol>* structs,
                                          const std::map<String, EnumSymbol>* enums) {
     for (const auto& kv : ctx.variables) {
-        if (kv.second.value.T != Ty::Namespace) continue;
-        const Context& nsCtx =
-            std::any_cast<const Namespace&>(kv.second.value.raw()).context;
+        if (!kv.second.members) continue;
+        const SymbolScope& nsCtx =
+            *kv.second.members;
         std::string s = hoverDeclText(name, nsCtx, structs, enums);
         if (!s.empty()) return s;
     }
@@ -3817,8 +3857,8 @@ static std::string enumMemberDeclText(const EnumSymbol& sym, const String& name)
     auto vit = sym.enum_context.variables.find(name);
     if (vit == sym.enum_context.variables.end()) return "";
     std::string s = sym.name.to_utf8() + "::" + name.to_utf8();
-    if (vit->second.value.raw().type() == typeid(long long))
-        s += " = " + std::to_string(std::any_cast<long long>(vit->second.value.raw()));
+    if (vit->second.ordinal.has_value())
+        s += " = " + std::to_string(*vit->second.ordinal);
     return s;
 }
 
@@ -3864,7 +3904,7 @@ static std::string funcDeclHeaderFromText(const Token& nameTok,
 
 static std::string symbolDeclText(int kind, const String& name,
                                   const string& container,
-                                  const Context& ctx,
+                                  const SymbolScope& ctx,
                                   const std::map<String, StructSymbol>* structs,
                                   const std::map<String, EnumSymbol>* enums) {
     if (!container.empty()) {
@@ -3903,7 +3943,7 @@ static void pushBody(Node* body,
                      const std::vector<size_t>& lineStarts,
                      const string& text,
                      SymEnv& env,
-                     const Context& ctx,
+                     const SymbolScope& ctx,
                      const std::map<String, StructSymbol>* structs,
                      const std::map<String, EnumSymbol>* enums,
                      const string& container,
@@ -3925,7 +3965,7 @@ static void pushSymbols(Node* n,
                         const std::vector<size_t>& lineStarts,
                         const string& text,
                         SymEnv& env,
-                        const Context& ctx,
+                        const SymbolScope& ctx,
                         const std::map<String, StructSymbol>* structs,
                         const std::map<String, EnumSymbol>* enums,
                         const string& container,
@@ -4033,7 +4073,7 @@ static JsonValue buildDocumentSymbols(const string& uri, const string& text) {
     std::vector<Token> tokens = (tokIt != g_tokens.end())
         ? tokIt->second : std::vector<Token>();
     // РЎРµРјР°РЅС‚РёРєР° вЂ” РєР°Рє Сѓ hover: РєРѕРЅС‚РµРєСЃС‚, СЃС‚СЂСѓРєС‚СѓСЂС‹, enum'С‹ (РґР»СЏ detail-РїРѕРґРїРёСЃРµР№)
-    Context ctx;
+    SymbolScope ctx;
     auto ctxIt = g_contexts.find(uri);
     if (ctxIt != g_contexts.end()) ctx = ctxIt->second;
     const std::map<String, StructSymbol>* structBuf = nullptr;
@@ -4199,7 +4239,7 @@ int main() {
 
             JsonValue res = JObject();
             auto ctxIt = g_contexts.find(uri);
-            Context ctx;
+            SymbolScope ctx;
             if (ctxIt != g_contexts.end()) ctx = ctxIt->second;
 
             // Р СћР С•Р С”Р ВµР Р…РЎвЂ№ Р С‘ AST РІР‚вЂќ Р Т‘Р В»РЎРЏ РЎР‚Р В°Р В·РЎР‚Р ВµРЎв‚¬Р ВµР Р…Р С‘РЎРЏ Р С—Р В°РЎР‚Р В°Р СР ВµРЎвЂљРЎР‚Р С•Р Р† Р С•Р В±РЎР‰Р ВµР СР В»РЎР‹РЎвЂ°Р ВµР в„– РЎвЂћРЎС“Р Р…Р С”РЎвЂ Р С‘Р С‘
@@ -4255,7 +4295,7 @@ int main() {
             auto it = g_docs.find(uri);
             string text = (it != g_docs.end()) ? it->second : "";
 
-            Context ctx;
+            SymbolScope ctx;
             auto ctxIt = g_contexts.find(uri);
             if (ctxIt != g_contexts.end()) ctx = ctxIt->second;
 
@@ -4336,7 +4376,7 @@ int main() {
                     int cChar = rChar + (int)u16 - 1;
                     if (cChar < 0) cChar = 0;
 
-                    Context ctx;
+                    SymbolScope ctx;
                     auto ctxIt = g_contexts.find(uri);
                     if (ctxIt != g_contexts.end()) ctx = ctxIt->second;
 

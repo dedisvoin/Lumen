@@ -10,9 +10,9 @@
 fn get_$$name() -> i64 : { ret val; }
 }
 
-make_getter(a, 10)
-make_getter(b, 20)
-make_getter(c, 30)
+#make_getter(a, 10)
+#make_getter(b, 20)
+#make_getter(c, 30)
 
 echo get_a();
 echo get_b();

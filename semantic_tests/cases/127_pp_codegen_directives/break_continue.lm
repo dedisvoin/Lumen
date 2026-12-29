@@ -12,7 +12,7 @@
 #inc I;
 #if (#get_counter(I) == 3) { #continue }
 #if (#get_counter(I) == 6) { #break }
-I
+echo I;
 }
 }
-m()
+#m()

@@ -36,7 +36,7 @@
 // Messages for preprocessor syntax errors
 #define NOTE_INCLUDE_SYNTAX "Include directive syntax: #include <\"file_path\">"
 #define NOTE_DEFINE_SYNTAX "Define directive syntax: #define <name> = <sequence of tokens>;"
-#define NOTE_MACRO_SYNTAX "Macro directive syntax: #macro <name>(args, ...) { <sequence of tokens> }"
+#define NOTE_MACRO_SYNTAX "Declaration: #macro name(args, ...) { ... }. Call: #name(args, ...)"
 #define NOTE_UNDEF_SYNTAX "Undef directive syntax: #undef <name>"
 #define NOTE_TOKEN_PASTING_SYNTAX "Token pasting syntax: <identifier>$$<identifier> or <identifier>$$<integer>"
 #define NOTE_STRINGIFY_SYNTAX "Stringify syntax: @<token> or @(<tokens>)"

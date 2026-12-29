@@ -20,4 +20,4 @@ echo "picked-none";
 #inc C;
 #if (#defined(B) && #get_counter(C) == 2) { echo C; }
 }
-showC()
+#showC()

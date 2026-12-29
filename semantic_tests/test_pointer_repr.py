@@ -30,8 +30,6 @@ def _normalize_output(stdout: str) -> list[str]:
         s = line.rstrip()
         if not s:
             continue
-        if s.startswith("-> "):
-            s = s[3:].strip()
         lines.append(s.strip())
     return lines
 
@@ -66,8 +64,8 @@ class PointerReprTests(unittest.TestCase):
         )
         self.assertEqual(len(r_lines), 1)
         self.assertEqual(len(b_lines), 1)
-        rv = r_lines[0].removeprefix("-> ").strip()
-        bv = b_lines[0].removeprefix("-> ").strip()
+        rv = r_lines[0].strip()
+        bv = b_lines[0].strip()
         self.assertRegex(rv, HEX_PTR_RE)
         self.assertRegex(bv, HEX_PTR_RE)
         self.assertNotEqual(rv.lower(), "ptr")
@@ -81,8 +79,8 @@ class PointerReprTests(unittest.TestCase):
         )
         self.assertEqual(len(r_lines), 1)
         self.assertEqual(len(b_lines), 1)
-        rv = r_lines[0].removeprefix("-> ").strip()
-        bv = b_lines[0].removeprefix("-> ").strip()
+        rv = r_lines[0].strip()
+        bv = b_lines[0].strip()
         self.assertRegex(rv, HEX_PTR_RE)
         self.assertRegex(bv, HEX_PTR_RE)
         self.assertNotEqual(rv.lower(), "ptr")

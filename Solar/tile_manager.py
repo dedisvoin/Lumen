@@ -197,6 +197,32 @@ class TileManager:
             except RuntimeError:
                 continue
 
+    def open_cpp_preview(self, editor=None):
+        pane = next((p for p in self.panes() if editor is not None and
+                     p.current_editor() is editor), None) or self.get_active_pane()
+        if pane is None:
+            return
+        editor = pane.current_editor()
+        for other in self.panes():
+            tab = other.cpp_preview()
+            if tab is not None:
+                other.tabs.setCurrentWidget(tab)
+                break
+        else:
+            other = self.split_pane(pane, "right", cpp_preview=True)
+            tab = other.cpp_preview() if other else pane.add_cpp_preview()
+        tab.follow(editor)
+        if editor is not None and pane.current_editor() is editor:
+            editor.setFocus()
+        return tab
+
+    def follow_cpp_preview(self, editor):
+        if editor.language_id == 'lumenlang':
+            for pane in self.panes():
+                tab = pane.cpp_preview()
+                if tab is not None:
+                    tab.follow(editor)
+
     def open_codesnap(self, editor=None):
         """Одна вкладка на окно. При выделении оставляем фокус в коде."""
         pane = next((p for p in self.panes() if p.current_editor() is editor
@@ -230,7 +256,7 @@ class TileManager:
     def split_pane(self, pane: EditorPane, direction: str,
                    file_path: Optional[str] = None,
                    data: Optional[dict] = None,
-                   source=None, *, codesnap=False):
+                   source=None, *, codesnap=False, cpp_preview=False):
         """Разделяет панель в указанном направлении."""
         self._clean_dead_panes()
         if not self._is_pane_alive(pane):
@@ -304,7 +330,9 @@ class TileManager:
         self._panes.append(new_pane)
 
         existing_editor = None
-        if codesnap:
+        if cpp_preview:
+            new_pane.add_cpp_preview()
+        elif codesnap:
             new_pane.add_codesnap_tab()
         elif file_path:
             existing_editor = self.find_editor_by_path(file_path)

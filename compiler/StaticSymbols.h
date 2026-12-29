@@ -1,11 +1,106 @@
 #pragma once
-#include "Symbols.h"
+#include "TypeAnalyzer.cpp"
+
+// Editor metadata. A symbol describes a declaration, never an executed value.
+struct SymbolModifiers {
+    bool Strict = false, Const = false, Private = false, Static = false, Final = false, Ref = false;
+    std::vector<String> order;
+};
+
+struct Function {
+    String name;
+    std::vector<FuncArg> arguments;
+    std::vector<GenericParam> generics;
+    Node* body;
+    Node* return_type;
+    Node* decl = nullptr;
+    Token decl_token;
+    String doc_comment;
+    bool returns_ref = false, is_const = false, is_static = false;
+    std::vector<Type> reified_params;
+    Type reified_ret = Ty::Any;
+    Function(String id, const std::vector<FuncArg>& args, const std::vector<GenericParam>& params,
+             Node* block, Node* result)
+        : name(id), arguments(args), generics(params), body(block), return_type(result) {}
+};
+
+struct FunctionContainer {
+    std::vector<Function> functions;
+};
+
+struct SymbolScope;
+struct EditorSymbol {
+    Type type = Ty::Unknown;
+    Type typeTarget = Ty::Unknown;
+    SymbolModifiers modifiers;
+    String doc_comment;
+    bool is_type_decl = false;
+    std::optional<long long> ordinal;
+    std::shared_ptr<SymbolScope> members;
+    FunctionContainer overloads;
+};
+struct SymbolScope {
+    std::map<String, EditorSymbol> variables;
+    bool has_variable(const String& name) const { return variables.count(name) != 0; }
+};
+
+struct StructFieldDef {
+    String name;
+    Token token;
+    Node* type_node = nullptr;
+    Node* default_node = nullptr;
+    SymbolModifiers mods;
+    String doc_comment;
+};
+
+struct StructSymbol {
+    String name;
+    Token name_token;
+    std::vector<GenericParam> generics;
+    std::vector<StructFieldDef> fields;
+    std::map<String, FunctionContainer> methods;
+    SymbolScope decl_context;
+    Token decl_token;
+    std::vector<String> static_fields;
+    Node* decl_node = nullptr;
+    bool final = false;
+
+    bool is_implicit_generic(const GenericParam& gp) const {
+        return std::find(gp.modifiers.begin(), gp.modifiers.end(), String(U"implicit"))
+               != gp.modifiers.end();
+    }
+
+    bool is_type_generic(const GenericParam& gp) const {
+        if (gp.type && gp.type->type == NodeTypes::NodeVariable)
+            return static_cast<struct NodeVariable*>(gp.type)->name == "Type";
+        return true;
+    }
+    bool has_field(const String& name) const {
+        for (const auto& f : fields)
+            if (f.name == name) return true;
+        return false;
+    }
+    const StructFieldDef* field_def(const String& name) const {
+        for (const auto& f : fields)
+            if (f.name == name) return &f;
+        return nullptr;
+    }
+};
+
+struct EnumSymbol {
+    String name;
+    Token name_token;
+    Token decl_token;
+    SymbolScope enum_context;
+    Node* decl_node = nullptr;
+};
+
 
 // Adapt static declarations to the symbol records consumed by editor queries.
 // No call frames, runtime heap or expression evaluator are needed.
 struct StaticSymbols {
     TypeAnalyzer& types;
-    Context global;
+    SymbolScope global;
     std::map<String, StructSymbol> structs;
     std::map<String, EnumSymbol> enums;
 
@@ -15,8 +110,8 @@ struct StaticSymbols {
         for (auto* node : tree) visit(node, global);
     }
 
-    void visit(Node* n, Context& ctx, StructSymbol* owner = nullptr,
-               ContextObject::Modifiers mods = {}) {
+    void visit(Node* n, SymbolScope& ctx, StructSymbol* owner = nullptr,
+               SymbolModifiers mods = {}) {
         n = types.unwrapScope(n);
         while (n && n->type == NodeTypes::NodeModifier) {
             auto* m = static_cast<struct NodeModifier*>(n);
@@ -31,11 +126,13 @@ struct StaticSymbols {
             n = types.unwrapScope(m->node);
         }
         if (!n) return;
-        auto bind = [&](const String& name, Value value, bool typeDecl = false) {
-            ContextObject co(name, value, value.T);
-            co.is_type_decl = typeDecl;
-            co.modifiers = mods;
-            ctx.add_variable(name, std::move(co));
+        auto bind = [&](const String& name, const Type& type) -> EditorSymbol& {
+            auto& symbol = ctx.variables[name];
+            symbol.type = type;
+            symbol.modifiers = mods;
+            if (type.isBase() && type.name == Ty::Namespace.name && !symbol.members)
+                symbol.members = std::make_shared<SymbolScope>();
+            return symbol;
         };
         switch (n->type) {
         case NodeTypes::NodeStatementsScope:
@@ -44,10 +141,8 @@ struct StaticSymbols {
             break;
         case NodeTypes::NodeNamespace: {
             auto* ns = static_cast<struct NodeNamespace*>(n);
-            if (!ctx.has_variable_local(ns->name)) bind(ns->name, new_namespace());
-            auto& v = ctx.get_variable_local(ns->name).value;
-            if (v.raw().type() == typeid(Namespace))
-                visit(ns->body, v.get_ref<Namespace>().context);
+            auto& symbol = bind(ns->name, Ty::Namespace);
+            visit(ns->body, *symbol.members);
             break;
         }
         case NodeTypes::NodeStructDeclaration: {
@@ -58,7 +153,9 @@ struct StaticSymbols {
             sym.name_token = sym.decl_token = d->name_token;
             sym.generics = d->generics;
             sym.final = mods.Final;
-            bind(d->name, new_type(Type::StructType(d->name)), true);
+            auto& entry = bind(d->name, Ty::Type_);
+            entry.is_type_decl = true;
+            entry.typeTarget = Type::StructType(d->name);
             visit(d->body, sym.decl_context, &sym);
             break;
         }
@@ -69,10 +166,15 @@ struct StaticSymbols {
             sym.decl_node = d;
             sym.name_token = sym.decl_token = d->name_token;
             Type t = Type::EnumType(d->name);
-            bind(d->name, new_type(t), true);
+            auto& entry = bind(d->name, Ty::Type_);
+            entry.is_type_decl = true;
+            entry.typeTarget = t;
             long long index = 0;
-            for (const auto& tok : d->variants)
-                sym.enum_context.add_variable(tok.value, ContextObject(tok.value, Value(t, index++)));
+            for (const auto& tok : d->variants) {
+                auto& variant = sym.enum_context.variables[tok.value];
+                variant.type = t;
+                variant.ordinal = index++;
+            }
             break;
         }
         case NodeTypes::NodeVariableDeclaration: {
@@ -86,14 +188,10 @@ struct StaticSymbols {
             auto it = types.globals.find(d->name);
             Type t = &ctx == &global && it != types.globals.end()
                 ? it->second.type : types.typeFromTypeExpr(d->type_node);
-            if (t.type == TypeType::BASE && t.name == Ty::Namespace.name)
-                bind(d->name, new_namespace());
-            else if (t.type == TypeType::BASE && t.name == Ty::Type_.name)
-                bind(d->name, new_type(types.typeFromTypeExpr(d->value_node)));
-            else if (t.isCallable())
-                bind(d->name, Value(t, FunctionContainer(d->name)));
-            else bind(d->name, Value(t, std::any{}));
-            ctx.get_variable_local(d->name).doc_comment = d->doc_comment;
+            auto& entry = bind(d->name, t);
+            if (t.isBase() && t.name == Ty::Type_.name)
+                entry.typeTarget = types.typeFromTypeExpr(d->value_node);
+            entry.doc_comment = d->doc_comment;
             break;
         }
         case NodeTypes::NodeFunctionDeclaration: {
@@ -112,11 +210,10 @@ struct StaticSymbols {
                 fn.reified_params.push_back(types.typeFromTypeExpr(p.type, &generics));
             fn.reified_ret = types.typeFromTypeExpr(d->return_type, &generics);
             if (owner) {
-                owner->methods.try_emplace(d->name, d->name).first->second.add_function(fn);
+                owner->methods[d->name].functions.push_back(std::move(fn));
             } else {
-                if (!ctx.has_function_container_local(d->name))
-                    ctx.add_function_container(d->name, FunctionContainer(d->name));
-                ctx.get_function_container_local(d->name).add_function(fn);
+                auto& entry = bind(d->name, Type::FunctionType(fn.reified_params, fn.reified_ret));
+                entry.overloads.functions.push_back(std::move(fn));
             }
             break;
         }

@@ -18,7 +18,7 @@ echo J;
 
 #macro m() {
 #foreach (x in 1, 2, 3) {
-repeat(x)
+#repeat(x)
 }
 }
-m()
+#m()

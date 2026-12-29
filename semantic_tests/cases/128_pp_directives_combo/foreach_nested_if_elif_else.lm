@@ -13,4 +13,4 @@
 #else { echo "other"; }
 }
 }
-classify(1, 2, 5, 9)
+#classify(1, 2, 5, 9)

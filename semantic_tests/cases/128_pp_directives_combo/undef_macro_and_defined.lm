@@ -10,4 +10,4 @@
 #undef F
 #if (#defined(F)) { echo "yes"; } #else { echo "no"; }
 #macro F() { 7 }
-echo F();
+echo #F();

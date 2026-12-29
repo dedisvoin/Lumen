@@ -1,0 +1,307 @@
+// Lumen | Исполняемые примеры семантики
+// -r собирает временную программу через Clang и запускает её.
+// lumenc -r -f all_in_one.lm
+// lumenc -build -f all_in_one.lm -o all_in_one.exe
+// Каждый раздел проверяет результат через assert. Строки с ERROR запускай отдельно.
+// При изменении правила добавь рядом успешный пример и пограничный случай.
+
+// 01. Препроцессор, константы и макросы
+#define EXAMPLE_LEVEL = 2;
+#macro twice(n) { ((n) + (n)) }
+#if (EXAMPLE_LEVEL == 2) {
+    assert(#twice(3) == 6);
+}
+#undef EXAMPLE_LEVEL
+
+#macro ptr_to(T) { *T }
+#macro _id2(T) { T }
+strict let macro_pointer: #ptr_to(i64) = new 10;
+strict let nested_pointer: #_id2(#ptr_to(i64)) = new 20;
+assert(*macro_pointer + *nested_pointer == 30);
+
+fn twice(n: i64) -> i64 : ret n - 1;
+assert(twice(3) == 2);
+assert(#twice(3) == 6);
+// ERROR 230   echo #unknown_macro(1);
+
+// 02. Литералы и явные числовые преобразования
+const let limit = 0xff;
+assert(limit == 255);
+assert(0b101 == 5);
+strict let byteValue: i8 = 10 as i8;
+strict let wide: i64 = byteValue as i64;
+strict let ratio: f64 = (wide as f64) / 4.0;
+assert(ratio == 2.5);
+// ERROR 76   strict let small: i8 = 10;
+
+// 03. Арифметика, биты, сравнения и логические выражения
+assert(2 + 3 * 4 == 14);
+assert((17 % 5) == 2);
+assert(((1 << 4) >> 2) == 4);
+assert(((5 & 3) | 2) == 3);
+assert((5 ^ 3) == 6);
+assert((wide >= 10) && (wide != 0));
+assert(!false || false);
+
+// 04. Строки, символы и индексы с нуля
+let greeting = "Привет" + "!";
+assert(sizeof(greeting) == 7);
+assert(greeting[0] == 'П');
+assert(greeting[6] == '!');
+assert(sizeof("a\nb") == 3);
+
+// 05. Объявление, фактический тип и модификаторы
+let flexible: auto = 1;
+flexible = "changed";
+let dynamicValue: any = 42;
+dynamicValue = true;
+strict let count: auto = 1;
+count += 2;
+assert(count == 3);
+assert(mod(count, strict));
+final let replaceable = 5;
+replaceable = "ok";
+assert(replaceable == "ok");
+// ERROR 83   count = "wrong";
+// ERROR 91   limit = 1;
+
+// 06. Объединения, nullable, запасное значение и отражение
+strict let result: i64 | str = 5;
+result = "ready";
+assert(typeof(result) == str);
+assert(result == "ready");
+strict let optional: ?i64 = null;
+assert((optional ?? 7) == 7);
+optional = 0;
+assert((optional ?? 7) == 0);
+optional = null;
+// echo typeis(result);  // i64 | str
+// echo typeof(result);  // str
+
+// 07. Выражения if, ветвление и область видимости
+let larger = if (wide > count) { wide } else { count };
+if (larger == 10) {
+    let localNumber = larger + 1;
+    assert(localNumber == 11);
+} else {
+    assert(false, "unexpected branch");
+}
+
+// 08. Циклы, break, continue, шаг
+let total = 0;
+for (let i = 0; i < 10; i++;) {
+    if (i == 2) continue;
+    if (i == 5) break;
+    total += i;
+}
+assert(total == 8);
+while (total > 5) { total--; }
+assert(total == 5);
+
+// 09. Массив с выводом типа. Первое добавление задаёт тип элемента.
+let numbers = {};
+reserve numbers, 16;
+assert(sizeof(numbers) == 0);
+append numbers, 10;
+append numbers, 20;
+numbers += {30, 40};
+del numbers, 1;
+assert(numbers[1] == 30);
+assert(sizeof(numbers) == 3);
+// ERROR 83   append numbers, "40";
+// ERROR 158  echo numbers[3];
+
+// 10. Массивы с заданным элементом и фиксированной длиной
+let bytes: Array:[i8] = {};
+append bytes, 2 as i8;
+assert(bytes[0] == (2 as i8));
+let fixed = Array:[i64, 2]{3, 5};
+fixed[1] = 8;
+assert(fixed[1] == 8);
+let fixedEmpty = Array:[i64, 0]{};
+assert(sizeof(fixedEmpty) == 0);
+// ERROR 83   append bytes, 2;
+// ERROR 83   del fixed, 0;
+// ERROR 185  let missing = Array:[i64, 2]{};
+
+// 11. Открытое множество типов и явное объединение
+let bag: Array:[any] = {};
+append bag, 42;
+append bag, "Lumen";
+append bag, true;
+assert(sizeof(bag) == 3);
+let variants: Array:[str | i64] = {};
+append variants, "one";
+append variants, 2;
+assert(variants[1] == 2);
+// ERROR 83   append variants, false;
+
+// 12. Кортежи. У каждой позиции свой тип.
+let person = !{"Ivan", 20};
+let entry = Tuple:[str, bool]{"active", true};
+strict let firstName: str = person[0];
+person[1] = 21;
+assert(firstName == "Ivan");
+assert(person[1] == 21);
+assert(entry[1]);
+// ERROR 83   person[1] = "21";
+// ERROR 185  let shortPair = Tuple:[str, bool]{"active"};
+// ERROR 177  append person, true;
+
+// 13. Вложенные индексы, копия, ссылка и адрес элемента
+let matrix = {{1, 2}, {3, 4}};
+matrix[1, 0] = 7;
+assert(matrix[1][0] == 7);
+let snapshot = matrix;
+ref let cell = matrix[0, 0];
+cell = 6;
+let address = &matrix[1, 1];
+*address = 9;
+assert(matrix[0, 0] == 6);
+assert(matrix[1, 1] == 9);
+assert(snapshot[0, 0] == 1);
+
+// 14. Конкатенация и обход по значению и по ссылке
+let series = {1, 2} + {3};
+for (ref let item; of series;) { item *= 2; }
+let accumulated = 0;
+for (let value; of series;) { accumulated += value; }
+assert(accumulated == 12);
+
+// 15. Значение по умолчанию, именованный аргумент, функция как значение
+fn add(a: i64, b: i64 = 1) -> auto : ret a + b;
+assert(add(4) == 5);
+assert(add(4, :b = 6) == 10);
+let operation = add;
+assert(operation(2, 3) == 5);
+
+// 16. Параметр ref, рекурсия и ранний возврат
+fn increment(ref n: i64) : { n++; }
+increment(count);
+assert(count == 4);
+fn factorial(n: i64) -> i64 : {
+    if (n <= 1) ret 1;
+    ret n * factorial(n - 1);
+}
+assert(factorial(5) == 120);
+
+// 17. Обобщённые функции, явная специализация и перегрузки
+fn identity[T](value: T) -> T : ret value;
+assert(identity(42) == 42);
+assert(identity:[str]("Lumen") == "Lumen");
+fn describe(x: i64) -> str : ret "number";
+fn describe(x: str) -> str : ret "text";
+assert(describe(1) == "number");
+assert(describe("x") == "text");
+
+// 18. Структуры, методы, указатель на поле и запись через ref self
+struct Person {
+    let name;
+    let age;
+    fn get(ref self) -> *auto : ret &self.name;
+    fn birthday(ref self) : { self.age += 1; }
+}
+let user = Person{name: "Ivan", age: 20};
+let namePointer = user.get();
+*namePointer = "Alex";
+user.birthday();
+assert(user.name == "Alex");
+assert(user.age == 21);
+
+// 19. Обобщённые структуры и строгие поля
+struct[T] Vec2 {
+    strict let x: T;
+    strict let y: T;
+    fn horizontal(self) -> T : ret self.x;
+}
+let point = Vec2:[i8]{x: 10 as i8, y: 20 as i8};
+assert(point.horizontal() == (10 as i8));
+// ERROR 76   let wrongPoint = Vec2:[i8]{x: 10, y: 20};
+
+// 20. Перечисления и пространства имён
+enum Color { Red, Green, Blue, }
+let selected = Color::Green;
+assert((selected as i64) == 1);
+namespace Geometry {
+    fn square(side: i64) -> i64 : ret side * side;
+}
+assert(Geometry::square(4) == 16);
+
+// 21. Адрес переменной, разыменование и выделение памяти
+let original = 10;
+let aliasPointer = &original;
+*aliasPointer = 11;
+assert(original == 11);
+const let allocated: auto = new 10;
+*allocated = 12;
+assert(*allocated == 12);
+
+// 22. Сигнатура Func, вложенная функция и захват переменной
+fn makeAdder(base: i64) -> Func[](i64) -> i64 : {
+    fn inner(x: i64) -> i64 : ret base + x;
+    ret inner;
+}
+let plusFive = makeAdder(5);
+assert(plusFive(10) == 15);
+
+// 23. Параметр-значение в типе массива
+fn length[N: i64](a: Array:[i64, N]) -> i64 : ret sizeof(a);
+assert(length:[2](fixed) == 2);
+
+// 24. Перегрузка операций, логический контекст и вызов объекта
+struct Scale {
+    let factor = 0;
+    fn __add__(self, rhs: Scale) -> Scale : ret Scale{factor: self.factor + rhs.factor};
+    fn __bool__(self) -> bool : ret self.factor != 0;
+    fn __call__(self, n: i64) -> i64 : ret self.factor * n;
+}
+let scale = Scale{factor: 2} + Scale{factor: 3};
+assert(scale(4) == 20);
+if (scale) { assert(scale.factor == 5); }
+
+// 25. Рост через ссылку, независимость копии и границы после удаления
+fn extend(ref values: Array:[i64]) : { append values, 8; }
+let growing = {5};
+let before = growing;
+extend(growing);
+assert(growing[1] == 8);
+assert(sizeof(before) == 1);
+del growing, 0;
+assert(growing[0] == 8);
+// ERROR 158  echo before[1];
+// ERROR 83   growing += {"wrong"};
+// ERROR 83   person += {true};
+
+// 26. eval выполняется в нативной программе. Проверка короткого замыкания
+eval {
+    let checkedValue = 6 * 7;
+    assert(checkedValue == 42);
+}
+let untouched = 0;
+let skipped = true || (++untouched > 0);
+assert(skipped);
+assert(untouched == 0);
+
+// 27. Операции над буфером. Копия независима, ref меняет исходный массив.
+fn dropFirst(ref values: Array:[i64]) : { del values, 0; }
+let packet = {1, 2, 3};
+let savedPacket = packet;
+reserve packet, 64;
+append packet, 4;
+packet += {5, 6};
+dropFirst(packet);
+for (ref let part; of packet;) { part *= 2; }
+assert(sizeof(packet) == 5);
+assert(packet[0] == 4);
+assert(packet[4] == 12);
+assert(sizeof(savedPacket) == 3);
+assert(savedPacket[0] == 1);
+
+// 28. Ввод, вывод и внешние модули. Включай по одному при ручной проверке.
+// out "Hello, ", firstName;
+// outln "!";
+// let response = input("Name? ");
+// #include "std/Stream/Output.lm"
+// std::cout << "Hello, " << firstName << std::endl;
+// exit 17;  // При запуске через -r процесс lumenc также завершится с кодом 17.
+echo "all_in_one OK";

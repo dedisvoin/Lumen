@@ -2,11 +2,17 @@ test.lm
 test.cpp
 out.cpp
 out.exe
+/tokens.txt
+/tokens_p.txt
 LANG.md
 lumenc.exe
 lumen-lsp.exe
 lumenc.exe.bak
+/lumenc.exe.prev
+/lumen-lsp.previous-running.exe
 lumenc_new.exe
+/lumenc_test.exe
+/semantic_tests/cases/**/.__sem_*.cpp
 ref_battery.ps1
 regress_transpiler.ps1
 all_semantic.lm

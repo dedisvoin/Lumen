@@ -6,7 +6,7 @@
 // | 3
 
 #macro m() {
-#foreach (x in 1, 2, 3) { x
+#foreach (x in 1, 2, 3) { echo x;
 }
 }
-m()
+#m()

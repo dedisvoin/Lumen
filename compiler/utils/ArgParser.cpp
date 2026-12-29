@@ -14,17 +14,16 @@ struct CompilerArgs {
     bool SAVE_PREPROCESSED_FILE = false;
     bool PRINT_AST_TREE = false;
     bool EMIT_CPP = false;
+    bool CPP_PREVIEW = false;
     bool BUILD_EXE = false;
-    bool RUN_INTERPRET = false;   // -r: выполнить DeepAnalizer (интерпретатор) и вывести результат echo
+    bool RUN_NATIVE = false;
     bool SHOW_HELP = false;       // -h: показать справку
-    bool NO_DEEP_ANALYZE = false; // -noanalize: пропустить глубокий анализ при компиляции
-    bool BENCHMARK = false;       // -bench: замерить время выполнения (интерпретатор vs нативный бинарник)
+    bool SKIP_TYPE_CHECK = false;
+    bool BENCHMARK = false;
     int  BENCH_RUNS = 3;          // -benchruns <n>: прогонов нативного бинарника (берётся лучший)
-    bool USE_TYPE_ANALYZER = false; // -types: тип-ориентированный анализ без исполнения (вместо интерпретатора)
-    bool STRICT_DEEP = false;       // -deep/--strict: полный интерпретатор в обычной сборке (откат к старому поведению)
 
     // Optimization
-    String OPT_LEVEL;             // -O1, -O2, -O3: уровень оптимизации g++ (по умолчанию -O2)
+    String OPT_LEVEL;             // -O1, -O2, -O3: уровень оптимизации Clang (по умолчанию -O2)
 
     // Data
     String FILE_PATH;
@@ -56,20 +55,21 @@ CompilerArgs parseToArgs(const std:: vector<String>& data) noexcept {
             args.SAVE_PREPROCESSED_FILE = true;
         } else if (data[i] == "-tree") {
             args.PRINT_AST_TREE = true;
-        } else if (data[i] == "-c") {
+        } else if (data[i] == "-c" || data[i] == "-cpp-preview") {
             args.EMIT_CPP = true;
+            if (data[i] == "-cpp-preview") args.CPP_PREVIEW = true;
         } else if (data[i] == "-build") {
             args.BUILD_EXE = true;
         } else if (data[i] == "-r") {
-            args.RUN_INTERPRET = true;
+            args.RUN_NATIVE = true;
         } else if (data[i] == "-h") {
             args.SHOW_HELP = true;
         } else if (data[i] == "-noanalize") {
-            args.NO_DEEP_ANALYZE = true;
+            args.SKIP_TYPE_CHECK = true;
         } else if (data[i] == "-types") {
-            args.USE_TYPE_ANALYZER = true;
+            // Compatibility flag. Static checking is the default.
         } else if (data[i] == "-deep" || data[i] == "--strict") {
-            args.STRICT_DEEP = true;
+            outError(data[i] + " was removed. Use -f for static checks or -r to build and run.");
         } else if (data[i] == "-bench" || data[i] == "-time") {
             args.BENCHMARK = true;
         } else if (data[i] == "-benchruns") {
@@ -105,18 +105,17 @@ void printHelp() noexcept {
 
     flag("-f <path>",       "Input .lm source file (required)");
     flag("-o <path>",       "Output file path (default: out.cpp / out.exe)");
-    flag("-build",          "Compile C++ to executable via g++ (requires -f)");
+    flag("-build",          "Compile C++ to executable via Clang (requires -f)");
     flag("-c",              "Emit generated C++ code to file (out.cpp or -o path)");
-    flag("-r",              "Run interpreter (echo/outln output)");
+    flag("-r",              "Compile to C++ and run the native program");
     flag("-d",              "Show full compiler pipeline diagnostics (timing, stages)");
     flag("-t",              "Save lexer tokens to tokens.txt");
     flag("-p",              "Emit preprocessed source to pp.lm and stop");
     flag("-tree",           "Print AST tree to stdout");
-    flag("-O1 / -O2 / -O3", "Optimization level for g++");
-    flag("-noanalize",      "Skip deep analysis stage during compilation");
-    flag("-types",          "Use type-only analysis (no code execution) instead of the interpreter");
-    flag("-deep/--strict",  "Use the full interpreter during normal builds (default: type-only analysis)");
-    flag("-bench",          "Measure execution time: interpreter vs native build (implies -build, -O2)");
+    flag("-O1 / -O2 / -O3", "Optimization level for Clang");
+    flag("-noanalize",      "Skip static type checks (debug builds only)");
+    flag("-types",          "Static type analysis (default)");
+    flag("-bench",          "Measure native execution time (implies -build, -O2)");
     flag("-benchruns <n>",  "Native run count for -bench, keeps the best (default 3)");
     flag("-h",              "Show this help message");
 

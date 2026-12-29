@@ -1,7 +1,7 @@
 #pragma once
 #include <limits>
 #include "../ASTGenerator.cpp"
-#include "../runtime/Values.cpp"
+#include "../core/TypeSystem.cpp"
 #define LUMEN_NUMERIC_ONLY
 #include "../runtime/lumen_rt.h"
 #undef LUMEN_NUMERIC_ONLY

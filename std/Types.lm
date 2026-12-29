@@ -59,40 +59,30 @@ final strict let CallableObject: Type = Func;
     for (ref let box; of iterable;)
 }
 
-#macro range(a, b) {
-    #counter I = a;
+#macro range(start, stop) {
+    #counter I = start;
     {
-    #while (#get_counter(I) <= b) {
+    #while (#get_counter(I) <= stop) {
         I
-        #if (#get_counter(I) != b) {,}
+        #if (#get_counter(I) != stop) {,}
         #inc I;
     }
     }
 } 
 
-#macro foreach_range(a, b) {
-    #counter I = a;
-    #while (#get_counter(I) <= b) {
-        I
-        #if (#get_counter(I) != b) {,}
-        #inc I;
-    }
-} 
-
-#macro range_step(a, b, c) {
-    #if (c == 0 || c == 1) {
-        range(a, b)
+#macro range_step(start, stop, step) {
+    #if (step == 0 || step == 1) {
+        #range(start, stop)
     }
     #else {
-        #counter I = a;
+        #counter I = start;
         {
-            #while (#get_counter(I) <= b) {
-                #if (#get_counter(I) % c == 0) {
+            #while (#get_counter(I) <= stop) {
+                #if (#get_counter(I) % step == 0) {
                     I
-                    
                 } 
                 #else {
-                    #if ((#get_counter(I) % c) == c - 1) {,}
+                    #if ((#get_counter(I) % step) == step - 1) {,}
                 }
                 #inc I;
             }

@@ -13,9 +13,9 @@ fn name() -> str : {
 }
 }
 
-classify(f1, 3)
-classify(f2, 50)
-classify(f3, 200)
+#classify(f1, 3)
+#classify(f2, 50)
+#classify(f3, 200)
 
 echo f1();
 echo f2();

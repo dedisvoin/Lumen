@@ -26,9 +26,11 @@ class Rules(unittest.TestCase):
 
     def both(self, src, expected):
         self.assertFalse([d for d in analyze(src)[0] if d[2] == 1], src)
-        output = self.cli(src, "-r")
-        self.assertEqual([x[3:] for x in output.splitlines() if x.startswith("-> ")], expected, output[:700])
-        self.assertNotIn("ExecutableError", output)
+        self.src.write_text(src, encoding="utf-8")
+        run = subprocess.run([COMPILER, "-r", "-f", self.src], capture_output=True,
+                             cwd=ROOT, timeout=60)
+        self.assertEqual(run.returncode, 0, (run.stdout + run.stderr)[:700])
+        self.assertEqual(run.stdout.decode().splitlines(), expected)
         log = self.cli(src, "-build", "-o", self.exe)
         self.assertTrue(self.exe.exists(), log[:800])
         p = subprocess.run([self.exe], capture_output=True, timeout=10)
@@ -151,7 +153,7 @@ class Rules(unittest.TestCase):
             'struct[T] Box { strict let x:T; } fn f(x:any) : { let b=Box:[i8]{x:x}; echo b.x; } f(1);',
         ]:
             with self.subTest(src=src):
-                self.assertIn('ExecutableError', self.cli(src, '-r'))
+                self.assertIn('runtime error:', self.cli(src, '-r'))
                 log = self.cli(src, '-build', '-o', self.exe)
                 self.assertTrue(self.exe.exists(), log[:800])
                 p = subprocess.run([self.exe], capture_output=True, timeout=10)
@@ -194,7 +196,7 @@ class Rules(unittest.TestCase):
 
     def test_ref_writeback(self):
         src = 'fn change(ref n: any) : { n = "bad"; } strict let a: i64 = 1; change(a); echo a;'
-        self.assertIn('[83]', self.cli(src, '-r'))
+        self.assertIn('Type mismatch', self.cli(src, '-r'))
         output = self.cli(src, '-build', '-o', self.exe)
         if self.exe.exists():
             p = subprocess.run([self.exe], capture_output=True, timeout=10)

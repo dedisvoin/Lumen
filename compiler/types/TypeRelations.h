@@ -36,7 +36,4 @@ inline Match relation(const Type& src, const Type& dst, Node* expr = nullptr, bo
     }
     return Match::Incompatible;
 }
-inline bool adapt(const Value& v, const Type& dst, Node* expr=nullptr, bool byRef=false) {
-    return relation(v.T, dst, expr, byRef) != Match::Incompatible;
-}
 }

@@ -1492,7 +1492,9 @@ struct Preprocessor {
             }
 
             // ---------- #foreach (name in iterable...) { ... } ----------
-            if (token.type == TypeOfToken::DIRECTIVE && token.value == "foreach") {
+            // The library macro #foreach(x, xs) shares its name with #foreach(x in xs).
+            if (token.type == TypeOfToken::DIRECTIVE && token.value == "foreach" &&
+                (walker.Check(TypeOfToken::LITERAL, "in", 3) || !inMacro(token, macros))) {
                 Token fe_tok = token;
                 walker.Next();
                 if (!walker.CheckType(TypeOfToken::BRACE_LEFT)) {
@@ -1647,7 +1649,18 @@ struct Preprocessor {
                 continue;
             }
 
-            if (inMacro(token, macros)) {
+            // Bare identifiers always belong to Lumen, even if a macro has that name.
+            if (token.type == TypeOfToken::DIRECTIVE) {
+                if (!inMacro(token, macros)) {
+                    reportError(PREPROCESSOR_ERRORS::UNKNOWN_MACRO(token));
+                    walker.Next();
+                    if (walker.CheckType(TypeOfToken::BRACE_LEFT)) {
+                        walker.Next();
+                        ppReadParenBody(walker);
+                        if (walker.CheckType(TypeOfToken::BRACE_RIGHT)) walker.Next();
+                    }
+                    continue;
+                }
                 auto macro_name_token = token;
 
                 if (depth > MAX_DEFINE_RECURSION_DEPTH) {
@@ -1659,8 +1672,7 @@ struct Preprocessor {
                 walker.Next();
 
                 if (!walker.CheckType(TypeOfToken::BRACE_LEFT)) {
-                    reportError(PREPROCESSOR_ERRORS::WAITING("expected '('", walker.safeGet(), "(", "<name>(args, ...)"));
-                    walker.Next();
+                    reportError(PREPROCESSOR_ERRORS::WAITING("expected '('", walker.safeGet(), "(", "#name(args, ...)"));
                     continue;
                 }
                 walker.Next();
@@ -1671,17 +1683,23 @@ struct Preprocessor {
                 std::vector<Token> current_arg;
                 int paren_depth = 0;
                 int curve_depth = 0;
+                int square_depth = 0;
+                bool empty_arg = false;
                 bool found_closing_paren = false;
 
-                while (!walker.CheckType(TypeOfToken::END_OF_FILE)) {
+                // Nested macro bodies don't carry the file's EOF sentinel.
+                while (!walker.isOuted() && !walker.CheckType(TypeOfToken::END_OF_FILE)) {
                     auto t = walker.safeGet();
 
                     if (t.type == TypeOfToken::BRACE_LEFT) {
                         paren_depth++;
                     } else if (t.type == TypeOfToken::BRACE_RIGHT) {
-                        if (paren_depth == 0 && curve_depth == 0) {
+                        if (paren_depth == 0 && curve_depth == 0 && square_depth == 0) {
                             if (!current_arg.empty()) {
                                 call_args.push_back(current_arg);
+                            } else if (!call_args.empty()) {
+                                reportError(PREPROCESSOR_ERRORS::MACRO_EMPTY_ARGUMENT(t, macro_name_token));
+                                empty_arg = true;
                             }
                             walker.Next();
                             found_closing_paren = true;
@@ -1692,9 +1710,18 @@ struct Preprocessor {
                         curve_depth++;
                     } else if (t.type == TypeOfToken::BRACE_RIGHT_CURVE) {
                         curve_depth--;
+                    } else if (t.type == TypeOfToken::BRACE_LEFT_RECT) {
+                        square_depth++;
+                    } else if (t.type == TypeOfToken::BRACE_RIGHT_RECT) {
+                        square_depth--;
                     }
 
-                    if (t.type == TypeOfToken::OPERATOR && t.value == "," && paren_depth == 0 && curve_depth == 0) {
+                    if (t.type == TypeOfToken::OPERATOR && t.value == "," &&
+                        paren_depth == 0 && curve_depth == 0 && square_depth == 0) {
+                        if (current_arg.empty()) {
+                            reportError(PREPROCESSOR_ERRORS::MACRO_EMPTY_ARGUMENT(t, macro_name_token));
+                            empty_arg = true;
+                        }
                         call_args.push_back(current_arg);
                         current_arg.clear();
                         walker.Next();
@@ -1711,6 +1738,7 @@ struct Preprocessor {
                     continue;
                 }
 
+                if (empty_arg) continue;
                 int min_args = 0;
                 bool has_infinite = false;
                 for (auto& arg : macro.args_tokens) {

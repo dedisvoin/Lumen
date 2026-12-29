@@ -16,4 +16,4 @@ echo X;
 echo X;
 #if (#get_counter(X) == 1) { echo "boom"; } #else { echo "no"; }
 }
-m()
+#m()

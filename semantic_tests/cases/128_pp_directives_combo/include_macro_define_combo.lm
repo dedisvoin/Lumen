@@ -8,6 +8,6 @@
 #include "semantic_tests/cases/128_pp_directives_combo/combo_header2.inc"
 #include "semantic_tests/cases/128_pp_directives_combo/combo_header2.inc"
 
-echo ADD1(6);
+echo #ADD1(6);
 echo BASE2;
 #ifdef BASE2 { echo "ok"; }

@@ -9,6 +9,7 @@
 #include "types/OverloadRanking.h"
 
 #include <utility>
+#include <tuple>
 #include <functional>
 #include <optional>
 #include <cstdlib>
@@ -19,15 +20,6 @@
 
 // TypeAnalyzer — тип-ориентированный анализ БЕЗ исполнения кода.
 //
-// Задача (см. compiler/plan/type-only-analysis.md): заменить обязательный
-// проход-интерпретатор (ASTDeepAnalyzer) статическим выводом типов, чтобы
-// большие циклы и рекурсия не «подвешивали» компиляцию и редактор.
-//
-// M0 — каркас + публичный интерфейс (совпадает с ASTDeepAnalyzer:
-//      resolved_calls / local_types / inlay_hints / aborted / operator()).
-// M1 — абстрактный домен StaticValue + вывод типов выражений (литералы,
-//      переменные, арифметика, сравнения, логика, приведение, массивы).
-
 // «Статическое значение» = тип + свойства места. Значения (конкретные
 // константы, куча, ref) на этом этапе не моделируются.
 static bool isTypeValue(const Type& t) {
@@ -47,7 +39,13 @@ struct StaticValue {
     Type type      = Ty::Unknown;   // выведенный (текущий) тип
     Type declared_type = Ty::Any; // объявленный тип: меняется только при объявлении
     std::shared_ptr<const Type> typeAlias;
+    std::optional<long long> genericInteger;
     String functionTarget; // Known overload set, including copies through variables.
+    // Alias identity survives shadowing and branch snapshots.
+    Node* arrayBinding = nullptr;
+    bool readOnlyElement = false;
+    bool elementRef = false;
+    std::shared_ptr<const std::vector<Type>> writeChoices;
     bool soft = false;
     bool has_declared_type = false;
     bool explicit_declared_type = false; // annotate was written (`let x: T`), not inferred
@@ -82,8 +80,8 @@ inline void setDeclared(StaticValue& v, const Type& t) {
     v.has_declared_type = true;
 }
 
-// Аналог modifierFlag() интерпретатора: есть ли у объявления модификатор `name`.
-// `public` истинно при отсутствии `private` (как в интерпретаторе).
+// Проверяет модификатор `name`.
+// `public` истинно при отсутствии `private`.
 inline bool hasModFlag(const std::vector<String>& mods, const String& name) {
     bool priv = false;
     for (const auto& m : mods) if (m == "private") { priv = true; break; }
@@ -125,7 +123,7 @@ struct TypeAnalyzer {
     AbstractTreeT ast;
     ErrorContainer& error_container;
 
-    // Публичный контракт — как у ASTDeepAnalyzer.
+    // Результаты для LSP и кодогенератора.
     std::map<Node*, Node*> resolved_calls;
     std::map<unsigned long long, Type> local_types;
     std::map<Node*, Type> flowTypes;
@@ -168,6 +166,7 @@ struct TypeAnalyzer {
         bool has_default = false; // есть значение по умолчанию
     };
     struct FnSummary {
+        struct NodeStructDeclaration* owner = nullptr;
         Node* decl = nullptr;     // NodeFunctionDeclaration* (служит значением resolved_calls)
         std::vector<ParamSummary> params;
         Type ret = Ty::Any;       // объявленный `-> T`
@@ -200,7 +199,7 @@ struct TypeAnalyzer {
     std::map<String, std::set<String>> enum_variants;
 
     // M9: имена ref-параметров текущей функции (`ref arg`) — для `mod(x, ref)`,
-    // который в интерпретаторе становится динамическим (читает mods значения).
+    // который при исполнении становится динамическим (читает mods значения).
     std::set<String> cur_ref_params;
 
     // M5: диагностики. `diagnosed` — чтобы не дублировать на один узел (infer
@@ -228,8 +227,15 @@ struct TypeAnalyzer {
         String returnedField;
         bool sawReturn = false;
         bool writesSelf = false;
+        std::set<String> writtenRefs;
     };
     std::map<Node*, MethodEffects> effects;
+    struct ConstRefCall {
+        struct NodeFunctionCall* call;
+        Node* declaration;
+        String parameter;
+    };
+    std::vector<ConstRefCall> constRefCalls;
 
     bool debug_dump = false;   // LUMEN_TYPES: печатать выведенные типы (отладка)
 
@@ -287,6 +293,8 @@ struct TypeAnalyzer {
                 slot->nullable = v.nullable;
                 slot->factory = v.factory;
                 slot->pointer = v.pointer;
+                slot->readOnlyElement = v.readOnlyElement;
+                if (v.type.isPointer()) slot->writeChoices = v.writeChoices;
             }
         }
     }
@@ -295,10 +303,18 @@ struct TypeAnalyzer {
         StaticValue m = a;
         if (a.typeAlias != b.typeAlias) m.typeAlias.reset();
         m.type = joinType(a.type, b.type);
+        if (a.type.isArray() && b.type.isArray() && !a.type.fixed_extent && !b.type.fixed_extent) {
+            Type elem = a.type.pending_element ? b.type.container_1.front() :
+                        b.type.pending_element ? a.type.container_1.front() :
+                        commonElemType(a.type.container_1.front(), b.type.container_1.front());
+            m.type = Type::ArrayType(elem, a.type.size == b.type.size ? a.type.size : -1);
+            m.type.pending_element = a.type.pending_element && b.type.pending_element;
+        }
         if (a.pointer.owner != b.pointer.owner || a.pointer.field != b.pointer.field)
             m.pointer = {};
         if (a.functionTarget != b.functionTarget) m.functionTarget = String();
         if (a.factory != b.factory) m.factory = nullptr;
+        m.readOnlyElement = a.readOnlyElement || b.readOnlyElement;
         m.is_const = a.is_const && b.is_const;
         m.nullable = a.nullable || b.nullable;
         m.dynamic = a.dynamic || b.dynamic || isAnyType(m.type);
@@ -411,6 +427,19 @@ struct TypeAnalyzer {
         return before != nameErrors ? Ty::Error : result;
     }
 
+    bool knownInteger(Node* expr, long long& value) const {
+        if (staticIntLiteral(expr, value)) return true;
+        auto* n = unwrapScope(expr);
+        if (n && n->type == NodeVariable) {
+            auto* v = lookup(static_cast<struct NodeVariable*>(n)->name);
+            if (v && v->genericInteger) {
+                value = *v->genericInteger;
+                return true;
+            }
+        }
+        return false;
+    }
+
     Type readTypeExpr(Node* t, const std::set<String>* symbolic) {
         t = unwrapMod(t);
         if (!t) return Ty::Any;
@@ -478,12 +507,16 @@ struct TypeAnalyzer {
                 if (resolvingNames && c && c->type == NodeVariable &&
                         !(symbolic && symbolic->count(static_cast<struct NodeVariable*>(c)->name)))
                     infer(c);
-                if (c && c->type == NodeTypes::NodeNumber) {
-                    auto* num = static_cast<struct NodeNumber*>(c);
-                    if (num->is_integer) sz = num->int_value;
+                long long count;
+                if (knownInteger(c, count)) {
+                    if (count < -1 || count > INT_MAX)
+                        addDiag(at, DEEP_ERRORS::ARRAY_SIZE_INVALID(at->count_token, String(std::to_string(count))));
+                    else sz = static_cast<int>(count);
+                } else if (c && (c->type == NodeNumber || c->type == NodeString || c->type == NodeBool)) {
+                    addDiag(at, DEEP_ERRORS::ARRAY_SIZE_INVALID(at->count_token, infer(c).type.toString()));
                 }
             }
-            return Type::ArrayType(elem, sz);
+            return Type::ArrayType(elem, sz, true);
         }
         if (t->type == NodeTypes::NodeTupleType) {
             auto* tt = static_cast<struct NodeTupleType*>(t);
@@ -585,7 +618,7 @@ struct TypeAnalyzer {
                 mask |= (1u << i);
             } else {
                 long long val = 0;
-                if (!arg || !staticIntLiteral(arg, val)) {
+                if (!arg || !knownInteger(arg, val)) {
                     addDiag(diag_node, DEEP_ERRORS::STRUCT_VALUE_GENERIC_TYPE(
                         token, params[i].name, String("any")));
                     return Ty::Any;
@@ -672,7 +705,7 @@ struct TypeAnalyzer {
 
     // Рекурсивно собрать поля/методы из тела структуры. Модификаторы-блоки
     // (`strict { ... }`, `private { ... }`) разворачиваются в NodeStatementsScope,
-    // поэтому обходим их так же, как DeepAnalizer::collectFields/collectMethods.
+    // поэтому поля и методы собираются за один обход.
     void collectStructMembers(Node* n, std::vector<String> mods,
                               StructSym& sym, const std::set<String>& gnames) {
         if (!n) return;
@@ -701,6 +734,7 @@ struct TypeAnalyzer {
             auto* fd = static_cast<struct NodeFunctionDeclaration*>(n);
             FnSummary s;
             fillSummary(s, fd, &gnames);
+            s.owner = sym.declaration;
             s.is_static = ::hasModFlag(mods, "static");
             sym.methods[fd->name].push_back(std::move(s));
         }
@@ -878,6 +912,7 @@ struct TypeAnalyzer {
 
     struct CallMatch {
         const FnSummary* fn = nullptr;
+        std::optional<Type> receiver;
         std::vector<int> slots; // parameter (excluding self) -> source argument
         std::map<String, Type> bindings;
         std::vector<std::pair<int, int>> ranks;
@@ -938,12 +973,16 @@ struct TypeAnalyzer {
             if (call) {
                 if (call->generics.size() > fd->generics.size()) continue;
                 for (size_t i = 0; i < call->generics.size(); ++i)
-                    c.bindings.emplace(fd->generics[i].name, typeFromTypeExpr(call->generics[i], &cur_generics));
+                    if (genericParamIsType(fd->generics[i]))
+                        c.bindings.emplace(fd->generics[i].name, typeFromTypeExpr(call->generics[i], &cur_generics));
             }
             if (!fd->generics.empty()) {
                 for (size_t i = 0; i < c.slots.size(); ++i)
                     if (c.slots[i] >= 0)
                         deduceCallTypes(f.params[off + i].type, args[c.slots[i]].type, fd->generics, c.bindings);
+                for (const auto& g : fd->generics)
+                    if (genericParamIsType(g) && g.default_value && !c.bindings.count(g.name))
+                        c.bindings.emplace(g.name, typeFromTypeExpr(g.default_value, &cur_generics));
             }
             c.ranks.resize(args.size());
             bool ok = true;
@@ -992,8 +1031,190 @@ struct TypeAnalyzer {
             else if (callee && callee->type == NodeBinaryScopeResolution)
                 methodHover(static_cast<struct NodeBinaryScopeResolution*>(callee)->member_token, receiver->name, *best);
         }
-        if (selected) *selected = std::move(*best);
+        if (selected) {
+            *selected = std::move(*best);
+            if (receiver) selected->receiver = *receiver;
+        }
         return fn;
+    }
+
+    // Per-analysis cache. Keep the receiver separate: a method may shadow a
+    // parameter of its enclosing structure. A pending entry breaks recursion.
+    struct Instance {
+        std::vector<Type> types;
+        std::map<String, long long> integers;
+        std::optional<Type> result;
+        bool active = true;
+    };
+    std::map<Node*, std::vector<Instance>> instances;
+    struct InstanceJob {
+        struct NodeFunctionDeclaration* fn;
+        struct NodeStructDeclaration* owner;
+        Type receiver;
+        std::map<String, Type> bindings;
+        size_t index;
+    };
+    std::deque<InstanceJob> deferredInstances;
+    bool drainingInstances = false;
+    std::vector<std::pair<BaseError, String>> instanceErrors;
+    TypeAnalyzer* instanceRoot = nullptr;
+    unsigned instanceDepth = 0;
+
+    static bool wrapsType(const Type& outer, const Type& inner) {
+        for (const auto* group : {&outer.container_1, &outer.container_2, &outer.container_3})
+            for (const Type& part : *group)
+                if (part == inner || wrapsType(part, inner)) return true;
+        return false;
+    }
+
+    std::optional<Type> checkInstance(const FnSummary& fn, const CallMatch& match,
+                                      const std::vector<Node*>& arguments) {
+        auto* fd = static_cast<struct NodeFunctionDeclaration*>(fn.decl);
+        auto* owner = fn.owner;
+        if ((!resolvingNames && !instanceRoot && !(returnProbe && fn.inferReturn)) ||
+                !fd->body || fd->is_extern ||
+                (fd->generics.empty() && (!owner || owner->generics.empty())))
+            return {};
+        TypeAnalyzer& root = instanceRoot ? *instanceRoot : *this;
+        Type receiver = Ty::Unknown;
+        std::vector<Type> key;
+        std::map<String, long long> integers;
+        if (owner) {
+            receiver = match.receiver.value_or(Type::StructType(owner->name));
+            if (!owner->generics.empty() && (!match.receiver || unresolvedType(receiver)))
+                return {};
+            key.push_back(receiver);
+            size_t vi = 0;
+            for (const auto& g : owner->generics) {
+                if (genericParamIsType(g)) continue;
+                if (vi == receiver.int_args.size()) return {};
+                integers.emplace(g.name, receiver.int_args[vi++]);
+            }
+        }
+        for (size_t i = 0; i < fd->generics.size(); ++i) {
+            const auto& g = fd->generics[i];
+            integers.erase(g.name);
+            if (!genericParamIsType(g)) {
+                Node* arg = i < arguments.size() ? arguments[i] : g.default_value;
+                long long value;
+                if (!arg || !knownInteger(arg, value) || typeFromTypeExpr(g.type) != Ty::i64)
+                    return {};
+                integers.emplace(g.name, value);
+                continue;
+            }
+            auto it = match.bindings.find(g.name);
+            if (it == match.bindings.end() || unresolvedType(it->second))
+                return {};
+            key.push_back(it->second);
+        }
+        auto& cache = root.instances[fd];
+        for (const auto& entry : cache) {
+            if (entry.integers == integers && entry.types == key) return entry.result;
+            // Polymorphic recursion can keep growing T (e.g. T -> *T).
+            if (entry.active || root.drainingInstances)
+                for (size_t i = 0; i < key.size(); ++i)
+                    if (wrapsType(key[i], entry.types[i])) return {};
+        }
+        size_t index = cache.size();
+        cache.push_back({std::move(key), std::move(integers), {}});
+        InstanceJob job{fd, owner, std::move(receiver), match.bindings, index};
+        // Bound native stack growth without skipping diagnostics in long chains.
+        if (instanceDepth >= 12) {
+            root.deferredInstances.push_back(std::move(job));
+            return {};
+        }
+        return analyzeInstance(job);
+    }
+
+    std::optional<Type> analyzeInstance(const InstanceJob& job) {
+        const auto& [fd, owner, receiver, bindings, index] = job;
+        TypeAnalyzer& root = instanceRoot ? *instanceRoot : *this;
+        auto& cache = root.instances.at(fd);
+        // Nested calls may append to the same declaration's vector.
+        auto integers = cache[index].integers;
+        ErrorContainer errors;
+        auto worker = std::make_unique<TypeAnalyzer>(AbstractTreeT{}, errors);
+        worker->instanceRoot = &root;
+        worker->instanceDepth = instanceDepth + 1;
+        worker->returnProbe = true; // no folding or specialization-specific AST writes
+        worker->pushScope();
+        // Borrow only globals and declaration tables. Never capture the caller's
+        // parameters or publish this instance's flow facts and editor hints.
+        auto exchangeSymbols = [&] {
+            worker->scopes.front().swap(scopes.front());
+            worker->fn_summaries.swap(fn_summaries);
+            worker->struct_syms.swap(struct_syms);
+            worker->enum_roots.swap(enum_roots);
+            worker->namespace_roots.swap(namespace_roots);
+            worker->namespace_constants.swap(namespace_constants);
+            worker->namespaceMembers.swap(namespaceMembers);
+            worker->enum_variants.swap(enum_variants);
+        };
+        worker->reboundMethods = reboundMethods;
+        exchangeSymbols();
+        worker->pushScope();
+        if (owner) {
+            const auto& sym = worker->struct_syms.at(owner->name);
+            for (const auto& field : sym.fields) {
+                StaticValue v;
+                v.type = worker->substStructArgs(field.second, receiver);
+                worker->declare(field.first, v);
+            }
+        }
+        for (const auto& binding : bindings) {
+            StaticValue v;
+            v.type = Ty::Type_;
+            v.typeAlias = std::make_shared<Type>(binding.second);
+            worker->declare(binding.first, v);
+        }
+        for (const auto& [name, value] : integers) {
+            StaticValue v;
+            v.type = Ty::i64;
+            v.genericInteger = value;
+            worker->declare(name, v);
+        }
+        auto result = worker->analyzeFunction(fd, owner, &receiver);
+        exchangeSymbols();
+        if (!errors.errors.empty()) {
+            String label = owner ? receiver.toString() + "::" + fd->name : fd->name;
+            if (!fd->generics.empty()) {
+                label += ":[";
+                for (size_t i = 0; i < fd->generics.size(); ++i) {
+                    if (i) label += ", ";
+                    const auto& g = fd->generics[i];
+                    label += genericParamIsType(g) ? bindings.at(g.name).toString()
+                                                  : String(std::to_string(integers.at(g.name)));
+                }
+                label += "]";
+            }
+            for (auto& e : errors.errors)
+                root.instanceErrors.emplace_back(std::move(e), label);
+        }
+        cache[index].result = result;
+        cache[index].active = false;
+        return result;
+    }
+
+    void publishInstanceErrors() {
+        drainingInstances = true;
+        while (!deferredInstances.empty()) {
+            auto job = std::move(deferredInstances.front());
+            deferredInstances.pop_front();
+            analyzeInstance(job);
+        }
+        drainingInstances = false;
+        if (instanceErrors.empty()) return;
+        using Location = std::tuple<String, int, int, int>;
+        auto location = [](const BaseError& e) {
+            return Location{e.filepath, e.line, e.column, e.error_code};
+        };
+        std::set<Location> general;
+        for (const auto& e : error_container.errors) general.insert(location(e));
+        for (auto& [error, label] : instanceErrors) {
+            if (general.count(location(error))) continue;
+            error.message += " (in " + label + ")";
+            error_container.addError(error);
+        }
     }
 
     // A structural signature has no formal names or default argument metadata.
@@ -1051,7 +1272,7 @@ struct TypeAnalyzer {
         error_container.addError(e);
     }
 
-    // Паритет с DeepAnalizer: `id[i64](x)` — это индексация функции, а не
+    // `id[i64](x)` — это индексация функции, а не
     // generic-вызов. Callee вызова TypeAnalyzer не прогоняет через infer,
     // поэтому ошибку ставим здесь, на самом callee (дедупликация по узлу).
     void diagnoseIndexedFunctionCall(Node* callee) {
@@ -1146,7 +1367,7 @@ struct TypeAnalyzer {
         return joinParamNames(items);
     }
 
-    // P2-13: зеркало isAssignablePath() интерпретатора. ref-возврат функции —
+    // ref-возврат функции —
     // адресуемое место; для вызовов, которые мы не можем статически резолвить,
     // ошибочных диагностик не ставим (консервативный fallback).
     bool callReturnsRef(Node* n) {
@@ -1200,6 +1421,8 @@ struct TypeAnalyzer {
         auto* v = static_cast<struct NodeVariable*>(l);
         const StaticValue* sv = lookup(v->name);
         if (!sv) return;
+        if (currentFunction && sv->is_ref && cur_ref_params.count(v->name))
+            effects[currentFunction].writtenRefs.insert(v->name);
         if (sv->immutable)
             addDiag(diag_owner, DEEP_ERRORS::CONST_REASSIGNED(tok, v->name));
     }
@@ -1229,12 +1452,17 @@ struct TypeAnalyzer {
         return a | b;
     }
 
-    // Общий тип элемента массива — зеркало DeepAnalizer::commonElementType.
+    // Общий тип элемента массива.
     // Используется для литералов `{...}`, конкатенации и append.
     Type commonElemType(const Type& a, const Type& b) const {
         if (a == Ty::Error || b == Ty::Error) return Ty::Error;
         if (a == Ty::Unknown || b == Ty::Unknown) return Ty::Unknown;
         if (isAnyType(a) || isAnyType(b)) return Ty::Any;
+        if (a.isArray() && b.isArray() && !a.fixed_extent && !b.fixed_extent &&
+                !a.container_1.empty() && !b.container_1.empty()) {
+            auto elem = commonElemType(a.container_1.front(), b.container_1.front());
+            return Type::ArrayType(elem, a.size == b.size ? a.size : -1);
+        }
         if (a == b) return a;
         if (b >> a) return a;
         if (a >> b) return b;
@@ -1256,6 +1484,62 @@ struct TypeAnalyzer {
         Type u = keep[0];
         for (size_t i = 1; i < keep.size(); i++) u = u | keep[i];
         return u;
+    }
+
+    void recordArrayChange(Node* target, const Type& next) {
+        target = unwrapScope(target);
+        std::vector<Node*> path;
+        while (target && target->type == NodeArrayAccess) {
+            auto* index = static_cast<struct NodeArrayAccess*>(target);
+            path.insert(path.begin(), index->indices.begin(), index->indices.end());
+            target = unwrapScope(index->base);
+        }
+        if (!target) return;
+        StaticValue* slot = nullptr;
+        if (target->type == NodeVariable)
+            slot = lookupMutable(static_cast<struct NodeVariable*>(target)->name);
+        else if (target->type == NodeTypes::NodeUnaryDereference) {
+            auto* ptr = unwrapScope(static_cast<struct NodeUnaryDereference*>(target)->node);
+            if (!ptr || ptr->type != NodeVariable) return;
+            auto* pv = lookup(static_cast<struct NodeVariable*>(ptr)->name);
+            if (pv && !pv->pointer.owner.empty() && pv->pointer.field.empty())
+                slot = lookupMutable(pv->pointer.owner);
+        }
+        if (!slot) return;
+        Type updated = next;
+        if (!path.empty()) {
+            // Different rows share one element type. Drop the dimension's
+            // observed bound if a mutation only changes one of several rows.
+            updated = slot->type;
+            Type* row = &updated;
+            bool shared = false;
+            for (auto* idx : path) {
+                if (row->isArray() && !row->container_1.empty()) {
+                    shared |= row->size != 1;
+                    row = &row->container_1.front();
+                } else if (row->isTuple()) {
+                    long long i;
+                    if (!knownInteger(idx, i) || i < 0 || (size_t)i >= row->container_1.size()) return;
+                    row = &row->container_1[(size_t)i];
+                } else return;
+            }
+            *row = shared ? lumen_rules::storageType(next) : next;
+        }
+        auto update = [&](StaticValue& v) {
+            v.type = updated;
+            if (v.declared_type.pending_element && !updated.pending_element)
+                setDeclared(v, lumen_rules::storageType(updated));
+        };
+        update(*slot);
+        if (!slot->arrayBinding) return;
+        for (size_t i = 0; i < scopes.size(); ++i) {
+            for (auto& [id, v] : scopes[i]) {
+                if (&v == slot || v.arrayBinding != slot->arrayBinding) continue;
+                if (functionScope && i < functionScope->base)
+                    functionScope->original.try_emplace(std::make_pair(i, id), v);
+                update(v);
+            }
+        }
     }
 
     StaticValue infer(Node* n) {
@@ -1331,16 +1615,22 @@ struct TypeAnalyzer {
                     first = false;
                 }
                 sv.type = Type::ArrayType(elem, (int)arr->elements.size());
+                sv.type.pending_element = arr->elements.empty();
                 sv.dynamic = isAnyType(elem);
                 return sv;
             }
 
             // `Array[T, N]{…}` — конструктор: тип элемента из `Array[…]`,
-            // длина — фактическое число элементов (как в интерпретаторе).
+            // длина — фактическое число элементов.
             case NodeTypes::NodeArrayType: {
                 auto* at = static_cast<struct NodeArrayType*>(n);
                 if (!at->has_body) { sv.type = typeFromTypeExpr(at, &cur_generics); return sv; }
-                Type elem = typeFromTypeExpr(at->element_type, &cur_generics);
+                Type contract = typeFromTypeExpr(at, &cur_generics);
+                if (!contract.isArray()) { sv.type = contract; return sv; }
+                Type elem = contract.container_1.front();
+                if (contract.fixed_extent && contract.size != (int)at->items.size())
+                    addDiag(at, DEEP_ERRORS::ARRAY_CTOR_SIZE_MISMATCH(at->close_token,
+                        elem.toString(), contract.size, at->items.size()));
                 for (auto* item : at->items) {
                     Type actual = infer(item).type;
                     if (!unresolvedType(elem) && !unresolvedType(actual) &&
@@ -1348,7 +1638,7 @@ struct TypeAnalyzer {
                         addDiag(item, DEEP_ERRORS::ARRAY_CTOR_ELEMENT_MISMATCH(
                             at->open_token, elem.toString(), actual.toString()));
                 }
-                sv.type = Type::ArrayType(elem, (int)at->items.size());
+                sv.type = Type::ArrayType(elem, (int)at->items.size(), contract.fixed_extent);
                 sv.dynamic = isAnyType(elem);
                 return sv;
             }
@@ -1356,7 +1646,6 @@ struct TypeAnalyzer {
             // `Tuple[T, U]{…}` — типизированный конструктор кортежа.
             case NodeTypes::NodeTupleType: {
                 auto* tt = static_cast<struct NodeTupleType*>(n);
-                for (auto* it : tt->items) infer(it);
                 if (!tt->has_body) { sv.type = typeFromTypeExpr(tt, &cur_generics); return sv; }
                 std::vector<Type> ts;
                 ts.reserve(tt->types.size());
@@ -1367,8 +1656,9 @@ struct TypeAnalyzer {
                         String("tuple"), (long long)ts.size(), (long long)tt->items.size()));
                 }
                 // Проверяем элементы по объявленным позиционным типам (strict).
-                for (size_t i = 0; i < tt->items.size() && i < ts.size(); ++i) {
+                for (size_t i = 0; i < tt->items.size(); ++i) {
                     StaticValue iv = infer(tt->items[i]);
+                    if (i >= ts.size()) continue;
                     if (!unresolvedType(ts[i]) && !unresolvedType(iv.type) && !lumen_rules::matches(ts[i], iv.type, tt->items[i])) {
                         addDiag(tt->items[i], DEEP_ERRORS::ASSIGNMENT_TYPE_MISMATCH(
                             tt->open_token.value.empty() ? Token() : tt->open_token,
@@ -1382,8 +1672,9 @@ struct TypeAnalyzer {
 
             case NodeTypes::NodeArrayAccess: {
                 auto* aa = static_cast<struct NodeArrayAccess*>(n);
-                Type bt = infer(aa->base).type;
-                for (auto* idx_node : aa->indices) infer(idx_node);
+                auto receiver = infer(aa->base);
+                Type bt = receiver.type;
+                sv.immutable = receiver.immutable;
                 // `Vec[i64, 8]` без `:` — это индексация, а не инстанс
                 // generic-структуры. Инстанс разрешён только как `Vec:[i64, 8]`.
                 Node* base = unwrapScope(aa->base);
@@ -1408,54 +1699,39 @@ struct TypeAnalyzer {
                         return sv;
                     }
                 }
-                // Статическая проверка границ для целочисленных литералов.
-                if (aa->indices.size() == 1) {
-                    Node* ix = unwrapMod(aa->indices[0]);
-                    while (ix && ix->type == NodeTypes::NodeScope)
-                        ix = static_cast<struct NodeScope*>(ix)->node;
-                    if (ix && ix->type == NodeTypes::NodeNumber) {
-                        auto* num = static_cast<struct NodeNumber*>(ix);
-                        if (num->is_integer) {
-                            long long idx = static_cast<long long>(num->int_value);
-                            long long sz = -1;
-                            if (bt.isArray() && bt.size >= 0) sz = bt.size;
-                            else if (bt.isTuple()) sz = static_cast<long long>(bt.container_1.size());
-                            if (sz >= 0 && (idx < 0 || idx >= sz))
-                                addDiag(n, DEEP_ERRORS::ARRAY_INDEX_OUT_OF_RANGE(
-                                    aa->token, idx, sz));
-                        }
+                for (Node* index : aa->indices) {
+                    auto ix = infer(index);
+                    if (bt.isCallable())
+                        addDiag(n, DEEP_ERRORS::CANNOT_INDEX(aa->token, bt.toString()));
+                    if (!bt.isArray() && !bt.isTuple() && bt != Ty::Str) {
+                        bt = Ty::Any;
+                        continue; // user-defined __get_index__
+                    }
+                    if (!unresolvedType(ix.type) && !isIntegerType(ix.type))
+                        addDiag(n, DEEP_ERRORS::ARRAY_INDEX_NOT_INTEGER(aa->token, ix.type.toString()));
+                    long long i = 0;
+                    bool known = knownInteger(index, i);
+                    long long length = bt.isTuple() ? (long long)bt.container_1.size() : bt.size;
+                    if (known && (i < 0 || (length >= 0 && i >= length))) {
+                        addDiag(n, DEEP_ERRORS::ARRAY_INDEX_OUT_OF_RANGE(aa->token, i, length));
+                        bt = Ty::Error;
+                        continue;
+                    }
+                    sv.writeChoices.reset();
+                    if (bt == Ty::Str) bt = Ty::Char;
+                    else if (bt.container_1.empty()) bt = Ty::Unknown;
+                    else if (bt.isArray() || known)
+                        bt = Type(bt.container_1[bt.isArray() ? 0 : (size_t)i]);
+                    else {
+                        sv.writeChoices = std::make_shared<std::vector<Type>>(bt.container_1);
+                        Type joined = bt.container_1.front();
+                        for (size_t k = 1; k < bt.container_1.size(); ++k)
+                            joined = joinType(joined, bt.container_1[k]);
+                        bt = joined;
                     }
                 }
-                // Паритет с DeepAnalizer: индексация callable-значения —
-                // ошибка, а не молчаливое `any`. Строки, __get_index__ и
-                // динамические значения не трогаем.
-                if (bt.isCallable())
-                    addDiag(n, DEEP_ERRORS::CANNOT_INDEX(aa->token, bt.toString()));
-
-                if (bt.isArray() && !bt.container_1.empty()) { sv.type = bt.container_1[0]; return sv; }
-                if (bt.isTuple() && !bt.container_1.empty()) {
-                    // Литеральный индекс -> точный тип элемента.
-                    // Нелитеральный индекс -> union всех элементов (безопасно для строгой проверки).
-                    if (aa->indices.size() == 1) {
-                        Node* ix = unwrapMod(aa->indices[0]);
-                        while (ix && ix->type == NodeTypes::NodeScope)
-                            ix = static_cast<struct NodeScope*>(ix)->node;
-                        if (ix && ix->type == NodeTypes::NodeNumber) {
-                            auto* num = static_cast<struct NodeNumber*>(ix);
-                            if (num->is_integer && num->int_value >= 0
-                                    && static_cast<size_t>(num->int_value) < bt.container_1.size()) {
-                                sv.type = bt.container_1[static_cast<size_t>(num->int_value)];
-                                return sv;
-                            }
-                        }
-                    }
-                    Type u = bt.container_1[0];
-                    for (size_t ti = 1; ti < bt.container_1.size(); ++ti) u = joinType(u, bt.container_1[ti]);
-                    sv.type = u;
-                    sv.dynamic = u.is_any;
-                    return sv;
-                }
-                sv.type = Ty::Any; sv.dynamic = true;
+                sv.type = bt;
+                sv.dynamic = isAnyType(bt);
                 return sv;
             }
 
@@ -1552,6 +1828,7 @@ struct TypeAnalyzer {
                         auto fit = sit->second.fields.find(memb);
                         if (fit != sit->second.fields.end()) {
                             sv.type = substStructArgs(fit->second, recv.type);
+                            sv.immutable = recv.immutable || hasModFlag(sit->second.field_mods[memb], "const");
                             if (typeHint && !returnProbe && sit->second.has_generics && !unresolvedType(sv.type)) {
                                 const auto& pos = ma->member_token.position;
                                 flowHints[pos.file_path].insert_or_assign(
@@ -1634,7 +1911,7 @@ struct TypeAnalyzer {
                     }
                 }
                 // D10/D11: массив/кортеж + скаляр — ошибка, а не тихое null
-                // (зеркало DeepAnalizer::binaryMath -> error[72]).
+                // error[72].
                 if (n->type == NodeTypes::NodeBinaryAdditive) {
                     bool lc = l.type.isArray() || l.type.isTuple();
                     bool rc = r.type.isArray() || r.type.isTuple();
@@ -1643,14 +1920,24 @@ struct TypeAnalyzer {
                             b->start, b->end, String("+"),
                             l.type.toString(), r.type.toString()));
                 }
-                // M9: конкатенация массивов `a + b` -> Array[общий_элемент, n1+n2].
-                if (n->type == NodeTypes::NodeBinaryAdditive
-                        && l.type.isArray() && r.type.isArray()
-                        && !l.type.container_1.empty() && !r.type.container_1.empty()) {
-                    Type elem = commonElemType(l.type.container_1[0], r.type.container_1[0]);
-                    int lsz = l.type.size, rsz = r.type.size;
-                    int total = (lsz >= 0 && rsz >= 0) ? lsz + rsz : -1;
+                if (n->type == NodeTypes::NodeBinaryAdditive &&
+                        (l.type.isArray() || l.type.isTuple()) && (r.type.isArray() || r.type.isTuple())) {
+                    Type elem = Ty::Any;
+                    bool pending = true;
+                    auto collect = [&](const Type& seq) {
+                        if (seq.pending_element) return;
+                        for (const auto& t : seq.container_1) {
+                            elem = pending ? t : commonElemType(elem, t);
+                            pending = false;
+                        }
+                    };
+                    collect(l.type);
+                    collect(r.type);
+                    int left = l.type.isArray() ? l.type.size : (int)l.type.container_1.size();
+                    int right = r.type.isArray() ? r.type.size : (int)r.type.container_1.size();
+                    int total = left < 0 || right < 0 || left > INT_MAX - right ? -1 : left + right;
                     sv.type = Type::ArrayType(elem, total);
+                    sv.type.pending_element = pending;
                     sv.dynamic = sv.type.is_any || elem.is_any;
                     return sv;
                 }
@@ -1739,6 +2026,8 @@ struct TypeAnalyzer {
 
                     if (lt && lt->type == NodeTypes::NodeUnaryDereference) {
                         StaticValue pv = infer(static_cast<struct NodeUnaryDereference*>(lt)->node);
+                        if (pv.readOnlyElement)
+                            addDiag(a, DEEP_ERRORS::CONST_REASSIGNED(a->start_token, "element"));
                         if (!pv.pointer.owner.empty()) {
                             const auto& ptr = pv.pointer;
                             if (currentFunction && ptr.owner == "self")
@@ -1802,7 +2091,8 @@ struct TypeAnalyzer {
                             // в том числе значением другого типа.
                             bool strict_typed = ::hasModFlag(slot->mods, "strict")
                                               && !isAnyType(wt) && !wt.is_auto;
-                            if (strict_typed) {
+                            if (strict_typed || slot->elementRef ||
+                                    (wt.isArray() && (slot->explicit_declared_type || wt.fixed_extent))) {
                                 target_t = wt;
                                 check = true;
                             }
@@ -1833,38 +2123,19 @@ struct TypeAnalyzer {
                             }
                         }
                     } else if (lt && lt->type == NodeTypes::NodeArrayAccess) {
-                        // индексированная запись: arr[i] = v / tuple literal slots не пишутся, но arr/field slots да.
-                        auto* aa = static_cast<struct NodeArrayAccess*>(lt);
-                        StaticValue base = infer(aa->base);
-                        if (base.type.isArray() && !base.type.container_1.empty()) {
-                            target_t = base.type.container_1[0];
-                            tname = "array element";
-                            // array может быть динамически типизирован (any/union) - не ужесточаем
-                            if (!isAnyType(target_t) && !target_t.is_auto) check = true;
-                        } else if (base.type.isTuple() && !base.type.container_1.empty()) {
-                            // per-index для tuple; нелитеральный индекс -> union.
-                            target_t = base.type.container_1[0];
-                            if (aa->indices.size() == 1) {
-                                Node* ix = unwrapMod(aa->indices[0]);
-                                while (ix && ix->type == NodeTypes::NodeScope)
-                                    ix = static_cast<struct NodeScope*>(ix)->node;
-                                if (ix && ix->type == NodeTypes::NodeNumber) {
-                                    auto* num = static_cast<struct NodeNumber*>(ix);
-                                    if (num->is_integer && num->int_value >= 0
-                                            && static_cast<size_t>(num->int_value) < base.type.container_1.size()) {
-                                        target_t = base.type.container_1[static_cast<size_t>(num->int_value)];
-                                    } else {
-                                        for (size_t ti = 1; ti < base.type.container_1.size(); ++ti)
-                                            target_t = joinType(target_t, base.type.container_1[ti]);
-                                    }
-                                } else {
-                                    for (size_t ti = 1; ti < base.type.container_1.size(); ++ti)
-                                        target_t = joinType(target_t, base.type.container_1[ti]);
-                                }
+                        target_t = lhs.type;
+                        tname = "container element";
+                        check = true;
+                        if (lhs.immutable)
+                            addDiag(a, DEEP_ERRORS::CONST_REASSIGNED(a->start_token, tname));
+                    }
+                    if (lhs.writeChoices && !isAnyType(rhs.type)) {
+                        for (const auto& dest : *lhs.writeChoices)
+                            if (!unresolvedType(dest) && !lumen_rules::matches(dest, rhs.type, a->r_node)) {
+                                addDiag(a, DEEP_ERRORS::ASSIGNMENT_TYPE_MISMATCH(
+                                    a->start_token, tname, dest.toString(), rhs.type.toString()));
+                                break;
                             }
-                            tname = "tuple element";
-                            if (!isAnyType(target_t) && !target_t.is_auto) check = true;
-                        }
                     }
 
                     auto mentionsGeneric = [&](const Type& t, auto&& self) -> bool {
@@ -1883,7 +2154,21 @@ struct TypeAnalyzer {
                     }
                 }
 
+                if ((lhs.type.isArray() || lhs.type.isTuple()) && rhs.type.isArray()) {
+                    auto* plus = a->r_node && a->r_node->type == NodeBinaryAdditive
+                        ? static_cast<struct NodeBinaryAdditive*>(a->r_node) : nullptr;
+                    if (plus && plus->l_node == a->l_node) {
+                        if (lhs.type.isTuple() || lhs.type.fixed_extent || (!lhs.type.pending_element &&
+                                !lumen_rules::acceptsArray(lhs.type, rhs.type)))
+                            addDiag(a, DEEP_ERRORS::ASSIGNMENT_TYPE_MISMATCH(a->start_token,
+                                "array", lhs.type.toString(), rhs.type.toString()));
+                        rhs.type = lumen_rules::withArrayContract(lhs.type, rhs.type);
+                    } else if (lhs.declared_type.isArray() && (lhs.explicit_declared_type || lhs.declared_type.fixed_extent))
+                        rhs.type = lumen_rules::withArrayContract(lhs.declared_type, rhs.type);
+                }
                 assignTo(a->l_node, rhs);
+                if (lhs.type.isArray() && rhs.type.isArray())
+                    recordArrayChange(a->l_node, rhs.type);
                 sv = lhs;
                 sv.type = rhs.type;
                 sv.is_const = rhs.is_const;
@@ -1922,7 +2207,7 @@ struct TypeAnalyzer {
                 }
                 StaticValue o = infer(u->node);
                 if (o.type.isArray() && !o.type.container_1.empty()) {
-                    // `!arr` — кортеж из типов элементов (как интерпретатор).
+                    // `!arr` — кортеж из типов элементов.
                     std::vector<Type> ts;
                     int cnt = o.type.size >= 0 ? o.type.size : 1;
                     for (int i = 0; i < cnt; i++) ts.push_back(o.type.container_1[0]);
@@ -2008,17 +2293,13 @@ struct TypeAnalyzer {
                                 gs.push_back(gt);
                                 sub.emplace(fd->generics[gi].name, gt);
                             }
-                            auto subst = [&](Node* tn) -> Type {
-                                tn = unwrapMod(tn);
-                                if (tn && tn->type == NodeTypes::NodeVariable) {
-                                    auto sit = sub.find(static_cast<struct NodeVariable*>(tn)->name);
-                                    if (sit != sub.end()) return sit->second;
-                                }
-                                return tn ? typeFromTypeExpr(tn, &cur_generics) : Ty::Any;
-                            };
+                            CallMatch match;
+                            match.bindings = std::move(sub);
+                            auto specialized = checkInstance(*chosen, match, gv->generics);
                             std::vector<Type> ps;
-                            for (const auto& p : fd->params) ps.push_back(subst(p.type));
-                            Type rt = subst(fd->return_type);
+                            for (const auto& p : chosen->params)
+                                ps.push_back(substituteGenerics(p.type, match.bindings));
+                            Type rt = specialized ? *specialized : substituteGenerics(chosen->ret, match.bindings);
                             sv.type = Type::FunctionType(ps, isAnyType(rt) ? Ty::Any : rt, gs);
                             return sv;
                         }
@@ -2032,8 +2313,14 @@ struct TypeAnalyzer {
             case NodeTypes::NodeUnaryDereference: {
                 auto* u = static_cast<struct NodeUnaryDereference*>(n);
                 StaticValue pv = infer(u->node);
+                sv.writeChoices = pv.writeChoices;
+                sv.immutable = pv.immutable;
                 if (pv.type.isPointer() && !pv.type.container_1.empty()) {
                     sv.type = pv.type.container_1[0];
+                    if (sv.type.isArray() && !pv.pointer.owner.empty() && pv.pointer.field.empty()) {
+                        auto* owner = lookup(pv.pointer.owner);
+                        if (owner && owner->type.isArray()) sv.type = owner->type;
+                    }
                 } else if (pv.type.isUnion()) {
                     Type out = Ty::Any;
                     bool first = true;
@@ -2052,41 +2339,25 @@ struct TypeAnalyzer {
             }
             case NodeTypes::NodeUnaryAddressOf: {
                 auto* u = static_cast<struct NodeUnaryAddressOf*>(n);
-                // `&arr[i]` / `&tuple[i]` — тип элемента (per-index для tuple).
                 Node* inner = unwrapScope(u->node);
-                if (inner && inner->type == NodeTypes::NodeArrayAccess) {
-                    auto* aa = static_cast<struct NodeArrayAccess*>(inner);
-                    StaticValue base = infer(aa->base);
-                    for (auto* ixn : aa->indices) infer(ixn);
-                    Type bt = base.type;
-                    if (bt.isArray() && !bt.container_1.empty()) {
-                        sv.type = *bt.container_1[0];
-                        return sv;
-                    }
-                    if (bt.isTuple() && !bt.container_1.empty()) {
-                        // Для неизвестного индекса возвращаем union указателей (*A|*B),
-                        // а не указатель на union (*(A|B)), чтобы совпадать с сигнатурами.
-                        if (aa->indices.size() == 1) {
-                            Node* ix = unwrapMod(aa->indices[0]);
-                            while (ix && ix->type == NodeTypes::NodeScope)
-                                ix = static_cast<struct NodeScope*>(ix)->node;
-                            if (ix && ix->type == NodeTypes::NodeNumber) {
-                                auto* num = static_cast<struct NodeNumber*>(ix);
-                                if (num->is_integer && num->int_value >= 0
-                                        && static_cast<size_t>(num->int_value) < bt.container_1.size()) {
-                                    sv.type = *bt.container_1[static_cast<size_t>(num->int_value)];
-                                    return sv;
-                                }
-                            }
-                        }
-                        Type out = *bt.container_1[0];
-                        for (size_t ti = 1; ti < bt.container_1.size(); ++ti)
-                            out = joinType(out, *bt.container_1[ti]);
-                        sv.type = out;
-                        return sv;
-                    }
-                }
                 StaticValue ov = infer(u->node);
+                if (inner && inner->type == NodeArrayAccess) {
+                    Node* base = inner;
+                    while (base && base->type == NodeArrayAccess)
+                        base = unwrapMod(static_cast<struct NodeArrayAccess*>(base)->base);
+                    if (!pathIsLvalue(base))
+                        addDiag(u, DEEP_ERRORS::ADDRESS_OF_INVALID(u->token, ov.type.toString()));
+                    sv.readOnlyElement = ov.immutable;
+                    sv.writeChoices = ov.writeChoices;
+                    sv.type = *ov.type;
+                    if (ov.writeChoices) {
+                        const auto& choices = *ov.writeChoices;
+                        sv.type = *choices.front();
+                        for (size_t i = 1; i < choices.size(); ++i)
+                            sv.type = joinType(sv.type, *choices[i]);
+                    }
+                    return sv;
+                }
                 if (inner && inner->type == NodeVariable) {
                     auto name = static_cast<struct NodeVariable*>(inner)->name;
                     sv.pointer = {name, {}, ov.local};
@@ -2165,7 +2436,7 @@ struct TypeAnalyzer {
 
             case NodeTypes::NodeMod: {
                 // M9: кодоген читает n->value/n->resolved/n->dynamic, вычисленные
-                // анализатором (интерпретатор делает это в resolveMod). Повторяем
+                // анализатором. Повторяем
                 // дословно: переменная в области -> её модификаторы; поле структуры
                 // -> модификаторы поля. `ref`-параметр делает проверку динамической.
                 auto* nm = static_cast<struct NodeMod*>(n);
@@ -2341,6 +2612,14 @@ struct TypeAnalyzer {
                 if (isTypeValue(l.type) && rname == "type") { sv.type = Ty::Type_; return sv; }
                 if (!root_name.empty() && l.type == symbolicBaseType("StructType")) {
                     auto owner = struct_syms.find(root_name);
+                    if (owner != struct_syms.end() && owner->second.fields.count(rname)) {
+                        const auto& mods = owner->second.field_mods.at(rname);
+                        if (hasModFlag(mods, "static")) {
+                            sv.type = owner->second.fields.at(rname);
+                            sv.immutable = hasModFlag(mods, "const");
+                            return sv;
+                        }
+                    }
                     if (owner != struct_syms.end() && !owner->second.methods.count(rname) &&
                             !owner->second.fields.count(rname) && !reboundMethods.count({root_name, rname})) {
                         addDiag(sr, DEEP_ERRORS::METHOD_NOT_FOUND(sr->member_token, rname, root_name));
@@ -2556,11 +2835,15 @@ struct TypeAnalyzer {
                         }
                         if (!lname.empty() && !rname.empty() && !reboundMethods.count({lname, rname})) {
                             auto sit = struct_syms.find(lname);
+                            const auto* alias = lookup(lname);
+                            const Type* receiver = alias && alias->is_type_value && alias->type.isStruct()
+                                ? &alias->type : nullptr;
+                            if (receiver) sit = struct_syms.find(receiver->name);
                             if (sit != struct_syms.end()) {
-                                if (!sit->second.has_generics) {
+                                if (!sit->second.has_generics || receiver) {
                                     auto mit = sit->second.methods.find(rname);
                                     if (mit != sit->second.methods.end()) {
-                                        resolved = choose(mit->second, false);
+                                        resolved = resolveCall(mit->second, argv, false, call, &match, receiver);
                                         // M5: только instance-методы вызваны как `Struct::m()`
                                         // без ресивера.
                                         bool has_static = false;
@@ -2580,13 +2863,33 @@ struct TypeAnalyzer {
                     }
                 }
                 if (resolved) {
+                    auto specialized = checkInstance(*resolved, match, call->generics);
                     if (parameterHint || typeHint) hintArguments(call, match);
                     if (returnProbe && resolved->inferReturn && !resolved->ret_known)
                         pendingReturns.insert(resolved->decl);
                     resolved_calls[call] = resolved->decl;
+                    // A ref call may resize the container. Retain the element
+                    // contract, but stop using the pre-call length as a bound.
+                    const size_t off = resolved->params.size() - match.slots.size();
+                    for (size_t i = 0; i < match.slots.size(); ++i) {
+                        int ai = match.slots[i];
+                        if (ai < 0 || !resolved->params[off + i].byRef) continue;
+                        const auto& arg = argv[ai];
+                        if (arg.immutable && resolvingNames && !suppress_diag && !returnProbe) {
+                            auto* fn = static_cast<struct NodeFunctionDeclaration*>(resolved->decl);
+                            constRefCalls.push_back({call, fn, fn->params[off + i].name});
+                        }
+                        if (arg.type.isArray() && !arg.type.fixed_extent)
+                            recordArrayChange(arg.argument, lumen_rules::storageType(arg.type));
+                    }
                     if (debug_dump)
                         std::fprintf(stderr, "[types] call %s -> ret %s\n",
                                      dbg_name.to_utf8().c_str(), resolved->ret.toString().to_utf8().c_str());
+                    if (specialized) {
+                        sv.type = *specialized;
+                        sv.dynamic = isAnyType(sv.type);
+                        return sv;
+                    }
                     if (resolved->ret_known) {
                         auto* decl = static_cast<struct NodeFunctionDeclaration*>(resolved->decl);
                         for (const auto& g : decl->generics)
@@ -2710,7 +3013,8 @@ struct TypeAnalyzer {
     }
 
     std::optional<Type> analyzeFunction(struct NodeFunctionDeclaration* fd,
-                         struct NodeStructDeclaration* owner = nullptr) {
+                         struct NodeStructDeclaration* owner = nullptr,
+                         const Type* instance = nullptr) {
         FunctionScope frame{scopes.size(), {}};
         auto* outerFrame = std::exchange(functionScope, &frame);
         auto* outerFunction = std::exchange(currentFunction, fd);
@@ -2718,13 +3022,15 @@ struct TypeAnalyzer {
         auto savedGenerics = std::exchange(cur_generics, {});
         auto savedRet = cur_ret;
         bool savedKnown = cur_ret_known;
-        bool savedSuppress = std::exchange(suppress_diag, owner != nullptr);
-        if (owner) for (const auto& g : owner->generics) cur_generics.insert(g.name);
-        for (const auto& g : fd->generics) cur_generics.insert(g.name);
+        bool savedSuppress = std::exchange(suppress_diag, owner && !instance);
+        if (!instance) {
+            if (owner) for (const auto& g : owner->generics) cur_generics.insert(g.name);
+            for (const auto& g : fd->generics) cur_generics.insert(g.name);
+        }
         pushScope();
         for (const auto& p : fd->params) {
             StaticValue pv;
-            pv.type = owner && p.name == "self" ? Type::StructType(owner->name)
+            pv.type = owner && p.name == "self" ? (instance ? *instance : Type::StructType(owner->name))
                                                 : parameterType(p.type, cur_generics);
             if (pv.type.is_auto) pv.type = Ty::Any;
             if (owner) {
@@ -2732,6 +3038,8 @@ struct TypeAnalyzer {
                 pv.explicit_declared_type = p.type != nullptr;
             }
             pv.mods = p.modifiers;
+            pv.is_ref = ::hasModFlag(p.modifiers, "ref");
+            pv.immutable = ::hasModFlag(p.modifiers, "const");
             if (p.default_value) infer(p.default_value);
             declare(p.name, pv);
             if (::hasModFlag(p.modifiers, "ref")) cur_ref_params.insert(p.name);
@@ -2743,6 +3051,7 @@ struct TypeAnalyzer {
             ? static_cast<struct NodeVariable*>(annotation) : nullptr;
         bool showResult = (returnProbe || typeHint) && autoReturn && autoReturn->name == "auto" &&
                           fd->body && !fd->is_extern && !fd->returns_ref;
+        bool checkTail = instance && cur_ret_known && !fd->returns_ref;
         ResultHints results;
         bool fallsThrough = false;
         if (fd->body && !fd->is_extern) {
@@ -2750,12 +3059,13 @@ struct TypeAnalyzer {
             flow::Solver<TypeAnalyzer> solver(*this, fd);
             solver.run();
             resolvingNames = savedResolution;
-            if (showResult) fallsThrough = solver.collectResults(results.sites);
+            if (showResult || checkTail) fallsThrough = solver.collectResults(results.sites);
         }
-        auto* outerHints = std::exchange(resultHints, showResult ? &results : nullptr);
+        auto* outerHints = std::exchange(resultHints, (showResult || checkTail) ? &results : nullptr);
         statement(fd->body);
         resultHints = outerHints;
         std::optional<Type> inferred;
+        if (instance && cur_ret_known) inferred = cur_ret;
         if (showResult && results.sites.empty() && results.result && !isAnyType(*results.result)) {
             inferred = fallsThrough ? (*results.result | Ty::Null) : *results.result;
             auto pos = autoReturn->token.position;
@@ -2909,12 +3219,25 @@ struct TypeAnalyzer {
                         addDiag(d, lumen_rules::annotationWarning(d->name_token, v.type, rhs.type));
                 }
                 if (v.type.is_auto) v.type = Ty::Unknown;
-                setDeclared(v, v.type);
+                if (v.type.isArray() && rhs.type.isArray() && d->type_node && !auto_typed) {
+                    if (!strict && cur_generics.empty() && !lumen_rules::acceptsArray(v.type, rhs.type))
+                        addDiag(d, DEEP_ERRORS::ASSIGNMENT_TYPE_MISMATCH(
+                            d->name_token, d->name, v.type.toString(), rhs.type.toString()));
+                    v.type = lumen_rules::withArrayContract(v.type, rhs.type);
+                }
+                setDeclared(v, lumen_rules::storageType(v.type));
                 v.explicit_declared_type = d->type_node != nullptr;
                 v.typeAlias = rhs.typeAlias;
                 v.functionTarget = rhs.functionTarget;
                 noteAlias(d->name_token, d->name, v);
                 v.pointer = rhs.pointer;
+                v.readOnlyElement = rhs.readOnlyElement;
+                if (v.type.isArray()) v.arrayBinding = ref && rhs.arrayBinding ? rhs.arrayBinding : d;
+                if (ref || rhs.type.isPointer()) v.writeChoices = rhs.writeChoices;
+                if (ref && d->value_node) {
+                    auto* target = unwrapScope(d->value_node);
+                    v.elementRef = target->type == NodeArrayAccess || rhs.elementRef;
+                }
                 v.local = currentFunction && !hasModFlag(decl_mods, "ref");
                 v.immutable = m_const;
                 v.final_decl = m_final;
@@ -3042,7 +3365,7 @@ struct TypeAnalyzer {
                         tk, fe->decl ? fe->decl->name : String("element")));
                 }
                 // `ref`-цикл по обёртке с `__of__`, возвращающим контейнер ПО ЗНАЧЕНИЮ,
-                // бесполезен (правка ушла бы в копию) — отклоняем, как и интерпретатор.
+                // бесполезен (правка ушла бы в копию) — отклоняем.
                 if (fe->by_ref && src.type.isStruct()) {
                     auto sit = struct_syms.find(src.type.name);
                     if (sit != struct_syms.end()) {
@@ -3147,35 +3470,69 @@ struct TypeAnalyzer {
                     addDiag(n, DEEP_ERRORS::DELETE_WITHOUT_INDEX(d->token, base.type.toString()));
                     return;
                 }
-                infer(d->index);
-                // M9: `del arr, i` уменьшает длину массива-переменной на 1.
-                Node* tgt = unwrapScope(d->expr);
-                if (tgt && tgt->type == NodeTypes::NodeVariable
-                        && base.type.isArray() && base.type.size >= 0) {
-                    StaticValue nv = base;
-                    nv.type = Type::ArrayType(base.type.container_1.empty() ? Ty::Any
-                                                : base.type.container_1[0],
-                                              base.type.size - 1);
-                    assignTo(d->expr, nv);
+                auto index = infer(d->index);
+                checkAssignTarget(d->expr, d->token, n);
+                if (base.immutable) addDiag(n, DEEP_ERRORS::CONST_REASSIGNED(d->token, "array"));
+                if (base.type.isTuple() || scalarReceiver(base.type))
+                    addDiag(n, DEEP_ERRORS::DELETE_INVALID_TYPE(d->token, base.type.toString()));
+                if (!base.type.isArray()) return;
+                if (!unresolvedType(index.type) && !isIntegerType(index.type))
+                    addDiag(n, DEEP_ERRORS::ARRAY_INDEX_NOT_INTEGER(d->token, index.type.toString()));
+                long long pos;
+                if (knownInteger(d->index, pos) && (pos < 0 || (base.type.size >= 0 && pos >= base.type.size)))
+                    addDiag(n, DEEP_ERRORS::ARRAY_INDEX_OUT_OF_RANGE(d->token, pos, base.type.size));
+                if (base.type.fixed_extent)
+                    addDiag(n, DEEP_ERRORS::ASSIGNMENT_TYPE_MISMATCH(d->token, "del",
+                        base.type.toString(), "shorter array"));
+                if (!diagnosed.count(n)) {
+                    if (base.type.size > 0) --base.type.size;
+                    recordArrayChange(d->expr, base.type);
                 }
                 return;
             }
             case NodeTypes::NodeAppend: {
                 auto* a = static_cast<struct NodeAppend*>(n);
-                // P2-13: интерпретатор требует lvalue; без этой проверки -build
-                // молча эмитил `/* TBD append lhs */` и ничего не делал.
+                auto base = infer(a->array_expr);
+                auto item = infer(a->value_expr);
                 if (!pathIsLvalue(a->array_expr))
                     addDiag(a, DEEP_ERRORS::APPEND_TARGET_NOT_LVALUE(a->token, "expr"));
-                infer(a->array_expr);
-                infer(a->value_expr);
+                if (base.immutable)
+                    addDiag(a, DEEP_ERRORS::CONST_REASSIGNED(a->token, "array"));
+                auto& type = base.type;
+                if (!type.isArray()) {
+                    if (!unresolvedType(type) && !type.isUnion())
+                        addDiag(a, DEEP_ERRORS::APPEND_TARGET_NOT_ARRAY(a->token, type.toString()));
+                    return;
+                }
+                auto& elem = type.container_1.front();
+                if (type.fixed_extent || (!type.pending_element && !unresolvedType(elem) &&
+                        !unresolvedType(item.type) && !lumen_rules::matches(elem, item.type))) {
+                    addDiag(a, DEEP_ERRORS::ASSIGNMENT_TYPE_MISMATCH(a->token, "append",
+                        type.toString(), Type::ArrayType(item.type, type.size < 0 ? -1 : type.size+1).toString()));
+                    return;
+                }
+                if (!diagnosed.count(a)) {
+                    if (type.pending_element) elem = item.type;
+                    type.pending_element = false;
+                    if (type.size >= 0 && type.size < INT_MAX) ++type.size;
+                    recordArrayChange(a->array_expr, type);
+                }
                 return;
             }
             case NodeTypes::NodeReserve: {
                 auto* r = static_cast<struct NodeReserve*>(n);
                 if (!pathIsLvalue(r->array_expr))
                     addDiag(r, DEEP_ERRORS::RESERVE_TARGET_NOT_LVALUE(r->token, "expr"));
-                infer(r->array_expr);
-                infer(r->count_expr);
+                auto base = infer(r->array_expr);
+                auto count = infer(r->count_expr);
+                if (base.immutable) addDiag(r, DEEP_ERRORS::CONST_REASSIGNED(r->token, "array"));
+                if (!base.type.isArray() && !unresolvedType(base.type) && !base.type.isUnion())
+                    addDiag(r, DEEP_ERRORS::RESERVE_TARGET_NOT_ARRAY(r->token, base.type.toString()));
+                if (!unresolvedType(count.type) && !isIntegerType(count.type))
+                    addDiag(r, DEEP_ERRORS::RESERVE_COUNT_NOT_INTEGER(r->token, count.type.toString()));
+                long long cap;
+                if (knownInteger(r->count_expr, cap) && cap < 0)
+                    addDiag(r, DEEP_ERRORS::RESERVE_COUNT_NEGATIVE(r->token, cap));
                 return;
             }
             case NodeTypes::NodeEvalBlock: {
@@ -3196,6 +3553,12 @@ struct TypeAnalyzer {
                 // через вывод типа — это обновляет статический тип переменных.
                 if (n->op == EX) {
                     auto value = infer(n);
+                    if (instanceRoot && resultHints && resultHints->sites.count(n) && cur_ret_known &&
+                            !unresolvedType(value.type) && !lumen_rules::matches(cur_ret, value.type, n))
+                        addDiag(n, DEEP_ERRORS::RETURN_TYPE_MISMATCH(
+                            n->statement_token ? *n->statement_token :
+                                static_cast<struct NodeFunctionDeclaration*>(currentFunction)->name_token,
+                            cur_ret.toString(), value.type.toString()));
                     if (resultHints) resultHints->record(n, value.type);
                 }
                 return;
@@ -3281,7 +3644,7 @@ struct TypeAnalyzer {
         collectFunctions(ast);   // M4: затем функции (до анализа вызовов)
         collectScopeRoots(ast);  // P2-13: enum/namespace как левая часть `::`
         pushScope();   // глобальная область
-        // typeis(name) для имён, которые codebase -r держит как тип-значения.
+        // typeis(name) для имён, обозначающих типы.
         auto declareStatic = [&](const String& name, const Type& t) {
             StaticValue v;
             v.type = t;
@@ -3314,7 +3677,14 @@ struct TypeAnalyzer {
                              kv.first.to_utf8().c_str(), kv.second.type.toString().to_utf8().c_str(),
                              kv.second.dynamic ? " (dynamic)" : "");
         }
+        // Bodies may follow their call sites. Reject writes through ref only
+        // after their effects are known, so a read-only use stays valid.
+        for (const auto& site : constRefCalls) {
+            if (effects[site.declaration].writtenRefs.count(site.parameter))
+                addDiag(site.call, DEEP_ERRORS::CONST_REASSIGNED(site.call->open_token, site.parameter));
+        }
         resolvingNames = false;
+        publishInstanceErrors();
         globals = std::move(scopes.front());
         popScope();
     }

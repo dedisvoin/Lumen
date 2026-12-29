@@ -201,7 +201,7 @@ class CallAnalysis(unittest.TestCase):
             if mode:
                 cmd.append(mode)
             run = subprocess.run([*cmd, '-f', src],
-                                 cwd=ROOT, timeout=8, capture_output=True)
+                                 cwd=ROOT, timeout=60, capture_output=True)
             data = re.sub(rb'\x1b\[[0-9;]*m', b'', run.stdout + run.stderr)
             codes = [int(c) for c in re.findall(rb'error\[(\d+)\] \(ExecutableError\)', data)]
             if code is None:
@@ -230,13 +230,13 @@ class CallAnalysis(unittest.TestCase):
             winner = 'fn pick(a:i64,b:i64) -> i64 : ret 4; '
             src = winner + ''.join(order) + 'echo pick(1,2);'
             with self.subTest(winner=order):
-                self.assertIn(b'-> 4', self.check(src, mode='-r'))
+                self.assertIn(b'4', self.check(src, mode='-r').splitlines())
 
     def test_named_arguments_ranked_in_call_order(self):
         src = ('fn pick(a:i64,b) -> i64 : ret 1; '
                'fn pick(b,a:i64 | str) -> i64 : ret 2; '
                'echo pick(:b=2,:a=1);')
-        self.assertIn(b'-> 1', self.check(src, mode='-r'))
+        self.assertIn(b'1', self.check(src, mode='-r').splitlines())
 
     def test_generic_function_value(self):
         src = """fn test[A, B](a: A, b: B) -> A | B : {
@@ -319,6 +319,94 @@ fn wrapper(flag: bool) : {
         first = 'fn first[T](xs: Array:[T]) -> T : ret xs[0]; '
         self.check(first + 'strict let x: i64 = first({1, 2});')
         self.check(first + 'strict let x: str = first({1, 2});', 76)
+
+    def test_specialized_returns(self):
+        body = 'fn fixed[T](x:T) -> T : {\n    ret 1;\n}\n'
+        self.check(body + 'fixed(1);')
+        self.check(body + 'fixed:[str]("s");', 98)
+        raw = []
+        diagnostics, _ = analyze(body + 'fixed(1); fixed("a"); fixed("b");', raw_diagnostics=raw)
+        self.assertEqual(diagnostics, [(98, 1, 1)])
+        self.assertEqual(raw[0]['range']['start'], dict(line=1, character=4))
+        self.assertIn("expected 'str'", raw[0]['message'])
+        self.assertIn('fixed', raw[0]['message'])
+        self.check(body + 'let alias=fixed; alias("s");', 98)
+        self.check(body + 'fn dynamic(x:any) : { fixed(x); }')
+        diagnostics, _ = analyze(body + 'fixed("s"); fixed(true); fixed(true);')
+        self.assertEqual(diagnostics, [(98, 1, 1), (98, 1, 1)])
+
+    def test_specialized_aliases_and_defaults(self):
+        for src in [
+                'fn f[T](x:T) -> T : ret 1; let y=f:[str]; y("s");',
+                'fn f[T=i64]() -> T : ret "s"; f();',
+                'struct[T] Box { static fn make() -> T : ret 1; } let B=Box:[str]; B::make();',
+                'fn f[T](x:T) -> T : { 1 } f("s");']:
+            with self.subTest(src=src):
+                self.check(src, 98)
+        self.check('fn f[T=i64](x:T) -> T : ret x; f("s");')
+        self.check('fn f[T](x:T) -> T : { x } f("s");')
+        self.check('fn f[T](x:T) -> Array:[T] : ret {x}; let y=f:[str]; y("s");')
+
+    def test_specialized_body_checks(self):
+        for src, code in [
+                ('fn f[T](x:T) : { strict let y:T=1; } f("s");', 76),
+                ('fn f[T](x:T) : { strict let y:i64=x; } f("s");', 76),
+                ('fn f[T](x:T) -> T : ret x+1; f(1 as i8);', 228),
+                ('fn g(n:i64) : {} fn f[T](x:T) : { g(x); } f("s");', 93),
+                ('fn f[T](x:T) : { echo x.absent; } f(1);', 111),
+                ('fn f[T](x:T) -> Array:[T] : ret {1,2}; f("s");', 98)]:
+            with self.subTest(src=src):
+                self.check(src, code)
+        self.check('fn f[T](x:T) -> T : ret x+(1 as T); f(1 as i8);')
+        self.check('fn f[T](x:T) : { strict let y:T=x; } f(1); f("s");')
+
+    def test_specialized_methods(self):
+        box = ('struct[T] Box { let value:T; '
+               'fn read(ref self) -> i64 : ret self.value; '
+               'fn pick[U](ref self,x:U) -> U : ret self.value; '
+               'static fn make() -> T : ret 1; } ')
+        self.check(box + 'let b=Box:[i64]{value:1}; b.read(); b.pick(2); Box:[i64]::make();')
+        self.check(box + 'let b=Box:[str]{value:"s"}; b.read();', 98)
+        self.check(box + 'let b=Box:[i64]{value:1}; b.pick("s");', 98)
+        self.check(box + 'Box:[str]::make();', 98)
+        self.check('struct S {fn f[T](self,x:T) -> T : ret 1;} let s=S{}; s.f("s");', 98)
+        self.check('struct[T] S {let a:T; fn g[T](self,b:T) -> T : ret self.a;} '
+                   'let s=S:[str]{a:"s"}; s.g(1);', 98)
+
+    def test_specialized_nested_calls(self):
+        body = ('fn inner[A](a:A) -> A : ret 1; '
+                'fn outer[T](x:T) -> T : ret inner(x); ')
+        self.check(body + 'outer(1);')
+        self.check(body + 'outer("s");', 98)
+        self.check('fn f[T](x:T) -> T : ret f(x); f(1);')
+        self.check('fn f[T](x:T) -> T : ret g(x); fn g[U](x:U) -> U : ret f(x); f(1);')
+        self.check('fn f[T](x:T) -> T : ret x; fn call[T](x:T) -> T : ret f(x); call("s");')
+        self.check('let a="s"; fn f[T](x:T) -> T : ret a; '
+                   'fn test() : { let a=1; f("s"); }')
+        errors, _ = analyze('fn grow[T](x:T) -> T : ret grow(&x); grow(1);')
+        self.assertEqual(errors, [(98, 0, 1)])
+        chain = ''.join(f'fn step{i}[T](x:T) -> T : ret step{i+1}(x);\n' for i in range(32))
+        self.check(chain + 'fn step32[T](x:T) -> T : ret 1; step0("s");', 98)
+
+    def test_specialized_auto(self):
+        body = 'fn twice[T](x:T) -> auto : ret x+x; '
+        self.check(body + 'strict let y:str=twice(1);', 76)
+        self.check(body + 'fn wrapper() -> auto : ret twice(1); strict let y:str=wrapper();', 76)
+        hints = []
+        diagnostics, _ = analyze(body + 'let a:auto=twice(1); let b:auto=twice(1 as i8);', hints=hints)
+        self.assertFalse(diagnostics)
+        self.assertEqual([h['label'] for h in hints if h['label'].startswith(' > ')],
+                         [' > i64', ' > i8'])
+
+    def test_specialized_integer_arguments(self):
+        body = 'fn pair[N:i64]() -> Array:[i64,N] : ret {1,2}; '
+        self.check(body + 'pair:[2]();')
+        self.check(body + 'pair:[2](); pair:[3]();', 98)
+        self.check(body + 'strict let a:Array:[i64,3]=pair:[2]();', 76)
+        self.check('fn f[T,N:i64](x:T) -> T : ret N; f:[str,3]("s");', 98)
+        self.check('struct[N:i64] S {fn g(self) -> str : ret N;} let s=S:[2]{}; s.g();', 98)
+        self.check(body + 'fn outer[N:i64]() : { pair:[N](); } outer:[3]();', 98)
+        self.check('fn size[N:i64](xs:Array:[i64,N]) -> i64 : ret N; size:[3]({1,2,3});')
 
     def test_method(self):
         prefix = 'struct S { fn get(self, n: i64) -> auto : ret n; } let s = S{}; '

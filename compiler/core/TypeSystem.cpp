@@ -51,13 +51,16 @@ struct Type {
 
     // size for: array elements, generic type parameters
     int size;
+    // Storage contract, independent of the current number of elements.
+    bool fixed_extent = false;
+    bool pending_element = false;
 
     Type(TypeType type, String name = "") : type(type), id(GET_UNIQUE_ID()), name(name), size(-1) {}
     Type(TypeType type, int id) : type(type), id(id), size(-1) {}
     Type(TypeType type, String name, bool is_auto, bool is_any = false) : type(type), id(GET_UNIQUE_ID()), name(name), is_auto(is_auto), is_any(is_any), size(-1) {}
 
-    Type(Type&& _T) : type(_T.type), id(_T.id), name(_T.name), is_auto(_T.is_auto), is_any(_T.is_any), container_1(std::move(_T.container_1)), container_2(std::move(_T.container_2)), container_3(std::move(_T.container_3)), size(_T.size), int_args(std::move(_T.int_args)), arg_mask(_T.arg_mask), callable_struct(_T.callable_struct), hide_struct_args(_T.hide_struct_args) {}
-    Type(const Type& _T) : type(_T.type), id(_T.id), name(_T.name), is_auto(_T.is_auto), is_any(_T.is_any), container_1(_T.container_1), container_2(_T.container_2), container_3(_T.container_3), size(_T.size), int_args(_T.int_args), arg_mask(_T.arg_mask), callable_struct(_T.callable_struct), hide_struct_args(_T.hide_struct_args) {}
+    Type(Type&& _T) : type(_T.type), id(_T.id), name(_T.name), is_auto(_T.is_auto), is_any(_T.is_any), container_1(std::move(_T.container_1)), container_2(std::move(_T.container_2)), container_3(std::move(_T.container_3)), size(_T.size), fixed_extent(_T.fixed_extent), pending_element(_T.pending_element), int_args(std::move(_T.int_args)), arg_mask(_T.arg_mask), callable_struct(_T.callable_struct), hide_struct_args(_T.hide_struct_args) {}
+    Type(const Type& _T) : type(_T.type), id(_T.id), name(_T.name), is_auto(_T.is_auto), is_any(_T.is_any), container_1(_T.container_1), container_2(_T.container_2), container_3(_T.container_3), size(_T.size), fixed_extent(_T.fixed_extent), pending_element(_T.pending_element), int_args(_T.int_args), arg_mask(_T.arg_mask), callable_struct(_T.callable_struct), hide_struct_args(_T.hide_struct_args) {}
 
     Type& operator=(const Type&) = default;
     Type& operator=(Type&&)   = default;   // опционально
@@ -66,10 +69,11 @@ struct Type {
     inline bool isAny() const { return is_any; }
     inline bool isAuto() const { return is_auto; }
 
-    static Type ArrayType(Type _T, int size = -1) {
+    static Type ArrayType(Type _T, int size = -1, bool fixed = false) {
         Type _U = Type(TypeType::ARRAY);
         _U.container_1.push_back(_T);
         _U.size = size;
+        _U.fixed_extent = fixed && size >= 0;
         return _U;
     }
 
@@ -490,3 +494,8 @@ namespace Ty {
         if constexpr (std::is_same_v<T, void>) return Null;
     }
 }
+
+
+inline bool isNumberType(const Type& type) { return type >> Ty::Numeric; }
+inline bool isIntegerType(const Type& type) { return type >> Ty::Integer; }
+inline bool isFloatType(const Type& type) { return type >> Ty::Float; }

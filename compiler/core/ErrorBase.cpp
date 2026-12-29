@@ -388,7 +388,7 @@ namespace PREPROCESSOR_ERRORS {
     }
 
     BaseError MACRO_ARGUMENT_COUNT_MISMATCH(const Token macro_token, const int expected, const int got) noexcept {
-        auto err = BaseError("Macro '" + macro_token.value + "' expects " + String(expected) + " arguments, but got " + String(got), macro_token)
+        auto err = BaseError("Macro '#" + macro_token.value + "' expects " + String(expected) + " arguments, but got " + String(got), macro_token)
             .withType(MessageType::PreprocessorError)
             .withCode(15);
         err.special_message = String("expected ") + String(expected) + " arguments, got " + String(got);
@@ -396,8 +396,15 @@ namespace PREPROCESSOR_ERRORS {
         return err;
     }
 
+    BaseError UNKNOWN_MACRO(const Token& token) noexcept {
+        return BaseError("Unknown macro or directive '#" + token.value + "'", token)
+            .withType(MessageType::PreprocessorError)
+            .withCode(230)
+            .withHint("Check the spelling or declare the macro with #macro before using it.");
+    }
+
     BaseError MACRO_TOO_FEW_ARGUMENTS(const Token macro_token, const int expected, const int got) noexcept {
-        auto err = BaseError("Macro '" + macro_token.value + "' expects at least " + String(expected) + " arguments, but got " + String(got), macro_token)
+        auto err = BaseError("Macro '#" + macro_token.value + "' expects at least " + String(expected) + " arguments, but got " + String(got), macro_token)
             .withType(MessageType::PreprocessorError)
             .withCode(16);
         err.special_message = String("expected at least ") + String(expected) + " arguments, got " + String(got);
@@ -415,7 +422,7 @@ namespace PREPROCESSOR_ERRORS {
     }
 
     BaseError MACRO_EMPTY_ARGUMENT(const Token token, const Token macro_token) noexcept {
-        return BaseError("Empty argument in macro '" + macro_token.value + "' call", token)
+        return BaseError("Empty argument in macro '#" + macro_token.value + "' call", token)
             .withType(MessageType::PreprocessorError)
             .withCode(18)
             .withNote(NOTE_MACRO_SYNTAX);
@@ -439,7 +446,7 @@ namespace PREPROCESSOR_ERRORS {
     }
 
     BaseError MACRO_TOO_MANY_ARGUMENTS(const Token macro_token, const int expected, const int got) noexcept {
-        auto err = BaseError("Macro '" + macro_token.value + "' expects " + String(expected) + " arguments, but got " + String(got), macro_token)
+        auto err = BaseError("Macro '#" + macro_token.value + "' expects " + String(expected) + " arguments, but got " + String(got), macro_token)
             .withType(MessageType::PreprocessorError)
             .withCode(21);
         err.special_message = String("expected ") + String(expected) + " arguments, got " + String(got);
@@ -904,7 +911,7 @@ namespace SEMANTIC_ERRORS {
 }
 
 namespace DEEP_ERRORS {
-    // Исполняемые ошибки глубокого анализа (runtime-проверки).
+    // Диагностика операций, которые могут завершиться ошибкой при исполнении.
     BaseError DIVISION_BY_ZERO(const Token& token_start, const Token& token_end) noexcept {
         return BaseError("Division by zero", token_start, token_end)
             .withType(MessageType::ExecutableError)
@@ -1154,7 +1161,7 @@ namespace DEEP_ERRORS {
     }
 
     BaseError ARRAY_SIZE_INVALID(const Token& token, const String& found) noexcept {
-        String msg = "Array size must be a positive integer or -1, found '";
+        String msg = "Array size must be a non-negative integer or -1, found '";
         msg += found; msg += "'";
         return BaseError(msg, token)
             .withType(MessageType::ExecutableError)
@@ -1164,6 +1171,10 @@ namespace DEEP_ERRORS {
 
     BaseError ARRAY_CTOR_SIZE_MISMATCH(const Token& token, const String& elem_type,
                                        const long long declared, const long long got) noexcept {
+        if (elem_type == "tuple")
+            return BaseError(String("Tuple constructor expects ") + String(std::to_string(declared)) +
+                " element(s), got " + String(std::to_string(got)), token)
+                .withType(MessageType::ExecutableError).withCode(185);
         String msg = "Array constructor size mismatch: 'Array[";
         msg += elem_type;
         msg += ", ";
@@ -1624,15 +1635,6 @@ namespace DEEP_ERRORS {
             .withHint("Use a boolean expression, e.g. 'while (i < n) { ... }'.");
     }
 
-    BaseError LOOP_NOT_TERMINATING(const Token& token) noexcept {
-        String msg = "Loop exceeded the analysis iteration budget (possible non-termination)";
-        return BaseError(msg, token)
-            .withType(MessageType::Warning)
-            .withCode(90)
-            .withHint("The analyzer stops loops after a fixed number of iterations to avoid hanging.")
-            .asWarning();
-    }
-
     BaseError CONST_REASSIGNED(const Token& token, const String& name) noexcept {
         String msg = "Cannot reassign variable '";
         msg += name; msg += "' declared as 'const'";
@@ -1705,28 +1707,6 @@ namespace DEEP_ERRORS {
             .withType(MessageType::ExecutableError)
             .withCode(95)
             .withHint("Only functions can be called with '( ... )'.");
-    }
-
-    BaseError CALL_RECURSION_LIMIT(const Token& token, const String& name) noexcept {
-        String msg = "Call of '";
-        msg += name; msg += "' exceeded the recursion limit";
-        return BaseError(msg, token)
-            .withType(MessageType::Warning)
-            .withCode(96)
-            .withHint("Possible unbounded recursion; the analyzer stops after a fixed call depth.")
-            .asWarning();
-    }
-
-    BaseError CALL_BUDGET_EXHAUSTED(const Token& token, const String& name) noexcept {
-        String msg = "Analysis of '";
-        msg += name; msg += "' exceeded the call budget";
-        return BaseError(msg, token)
-            .withType(MessageType::Warning)
-            .withCode(120)
-            .withHint("Deep analysis is best-effort: heavy recursion is truncated here and the "
-                      "interpreted value is not the real runtime value. The runtime still computes "
-                      "the exact result.")
-            .asWarning();
     }
 
     BaseError CALL_DUPLICATE_SIGNATURE(const Token& token, const String& name, const String& signature) noexcept {
@@ -1905,16 +1885,6 @@ BaseError NAMED_ARG_ON_DYNAMIC_CALL(const Token& token, const String& fname) noe
                       "parameter/variable before calling.");
     }
 
-    BaseError EXTERN_EXECUTED(const Token& token, const String& fname) noexcept {
-        String msg = "External C++ function '";
-        msg += fname; msg += "' cannot be interpreted";
-        return BaseError(msg, token)
-            .withType(MessageType::ExecutableError)
-            .withCode(135)
-            .withHint("'-r' runs the Lumen interpreter and cannot invoke native C++ code "
-                      "(#cppinclude). Compile and run the program with '-build' instead.");
-    }
-
     BaseError EXTERN_REDECLARED(const Token& token, const String& fname) noexcept {
         String msg = "External C++ function '";
         msg += fname; msg += "' is declared more than once";
@@ -1945,23 +1915,6 @@ BaseError NAMED_ARG_ON_DYNAMIC_CALL(const Token& token, const String& fname) noe
                       "namespace or other block so it sits directly at file scope.");
     }
 
-    BaseError EVAL_NOT_CONST(const Token& token, const String& what) noexcept {
-        String msg = "'eval' block must be compile-time only, found ";
-        msg += what;
-        return BaseError(msg, token)
-            .withType(MessageType::ExecutableError)
-            .withCode(129)
-            .withHint("Inside 'eval' only pure computation is allowed: no 'input', no 'extern', "
-                      "no native calls and no other run-time-only effects.");
-    }
-
-    BaseError EVAL_BUDGET_EXCEEDED(const Token& token) noexcept {
-        return BaseError("'eval' block exceeded the analysis iteration budget", token)
-            .withType(MessageType::ExecutableError)
-            .withCode(130)
-            .withHint("An 'eval' block must terminate quickly; reduce the amount of work it "
-                      "performs at analysis time.");
-    }
 } // namespace DEEP_ERRORS
 
 namespace SEMANTIC_ERRORS {

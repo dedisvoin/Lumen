@@ -1,6 +1,6 @@
 // @name: unknown generic name in static return is diagnosed
 // @run: -r
-// @error: 73
+// @error: error[229]
 
 struct[T] Box {
     strict let v: T;

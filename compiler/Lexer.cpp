@@ -206,6 +206,7 @@ struct Lexer final {
     //////////////////////////////////////////////////////////////////////////////////////////////////
     Token parseOneLineComment(const String& file_data, const String& file_path) noexcept {
         String value;
+        const int start_pos = pos;
         int start_line = line;
         int start_index = index;
 
@@ -221,7 +222,7 @@ struct Lexer final {
         TypeOfToken type = TypeOfToken::COMMENT;
 
         return Token(
-            type, value, {file_path, start_line, start_index, int(value.size())}
+            type, value, {file_path, start_line, start_index, pos - start_pos}
         );
     }
 
@@ -232,6 +233,7 @@ struct Lexer final {
     //////////////////////////////////////////////////////////////////////////////////////////////////
     Token parseMultiLineComment(const String& file_data, const String& file_path) noexcept {
         String value;
+        const int start_pos = pos;
         int start_line = line;
         int start_index = index;
 
@@ -241,12 +243,13 @@ struct Lexer final {
 
         // Считываем символы, пока не встретим закрывающую последовательность "*/"
         while (pos < file_data.size() && !(get(file_data) == '*' && pos + 1 < file_data.size() && get(file_data, 1) == '/')) {
-            if (get(file_data) == '\n') {
+            const auto ch = get(file_data);
+            value += ch;
+            next();
+            if (ch == '\n') {
                 line++;
                 index = 0;
             }
-            value += get(file_data);
-            next();
         }
 
         // Пропускаем закрывающую последовательность "*/"
@@ -256,13 +259,13 @@ struct Lexer final {
         TypeOfToken type = TypeOfToken::MULTI_COMMENT;
 
         return Token(
-            type, value, {file_path, start_line, start_index, int(value.size())}
+            type, value, {file_path, start_line, start_index, pos - start_pos}
         );
     }
 
     //////////////////////////////////////////////////////////////////////////////////////////////////
     /// Парсинг директивы
-    /// Считывает имя директивы, начинающееся с '#', за которым следуют буквы или подчёркивания.
+    /// Считывает # и имя директивы или пользовательского макроса.
     /// Не обрабатывает аргументы директивы.
     //////////////////////////////////////////////////////////////////////////////////////////////////
     Token parseDirective(const String& file_data, const String& file_path) noexcept {
@@ -273,8 +276,8 @@ struct Lexer final {
         next();
 
         String value;
-        // Считываем символы, пока они являются буквами или подчёркиванием
-        while (pos < file_data.size() && (inString(ALPHABET, get(file_data)) || get(file_data) == '_')) {
+        // После первого символа разрешены также цифры.
+        while (pos < file_data.size() && (inString(ALPHABET, get(file_data)) || inString(NUMBERS, get(file_data)) || get(file_data) == '_')) {
             value += get(file_data);
             next();
         }
@@ -334,7 +337,7 @@ struct Lexer final {
             }
 
             // --- Парсинг директивы (начинается с '#') ---
-            if (c == '#' && inString(ALPHABET, get(file_data, 1))) {
+            if (c == '#' && (inString(ALPHABET, get(file_data, 1)) || get(file_data, 1) == '_')) {
                 token_list.push_back(parseDirective(file_data, file_path));
                 continue;
             }

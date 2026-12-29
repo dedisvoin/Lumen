@@ -15,7 +15,7 @@
     }
     }
 }
-let a: Array:[i64] = generate_list(START, 3);
+let a: Array:[i64] = #generate_list(START, 3);
 echo sizeof(a);
 echo a[0];
 echo a[2];

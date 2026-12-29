@@ -579,6 +579,7 @@ class CodeEditor(QsciScintilla):
         parent = find_ancestor(self, lambda w: hasattr(w, "tile_manager"))
         if parent is not None:
             parent.tile_manager.active_editor = self
+            parent.tile_manager.follow_cpp_preview(self)
             if self.hasSelectedText():
                 self._on_selection_changed_codesnap()
 
@@ -1294,7 +1295,11 @@ class CodeEditor(QsciScintilla):
         """Правая кнопка: стандартное меню QScintilla в цветах темы."""
         menu = self.createStandardContextMenu()
         menu.addSeparator()
-        menu.addAction("Открыть CodeSnap", self._open_codesnap_tab)
+        menu.addAction("Open CodeSnap", self._open_codesnap_tab)
+        if self.language_id == 'lumenlang':
+            pane = find_ancestor(self, lambda w: hasattr(w, "tile_manager"))
+            if pane is not None:
+                menu.addAction("Show C++ for Current Line", lambda: pane.tile_manager.open_cpp_preview(self))
         if self._menu_qss:
             menu.setStyleSheet(self._menu_qss)
         menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)

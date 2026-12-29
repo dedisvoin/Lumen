@@ -12,7 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PyQt6 import sip
 from PyQt6.QtCore import QEvent, Qt
 from PyQt6.QtGui import QCloseEvent, QKeyEvent
-from PyQt6.QtTest import QTest
+from PyQt6.QtTest import QSignalSpy, QTest
 from PyQt6.QtWidgets import QApplication, QMessageBox, QWidget
 
 from Solar import bookmark_store, documents, session, themed_dialogs
@@ -72,6 +72,25 @@ class EditorTests(unittest.TestCase):
         ed.setCursorPosition(0, 0)
         ed.insert("X")
         self.assertTrue(ed.isModified())
+
+    def test_macro_completion_and_colors_without_server(self):
+        from PyQt6.Qsci import QsciScintilla
+        from Solar.completion import CompletionEngine
+        from Solar.lexers.lumen.lumen_lang import LumenLangLexer
+
+        source = ("#macro sum(a,b) { a+b }\nfn sum(a,b) : ret a-b;\n"
+                  "echo #sum(3,2);\necho sum(3,2);\n#define N = 5;")
+        words = CompletionEngine._collect_identifiers_from_text(source)
+        self.assertEqual((words.get("#sum"), words.get("sum"), words.get("N")), (8, 10, 8))
+        ed = QsciScintilla(self.window)
+        lexer = LumenLangLexer(ed)
+        ed.setLexer(lexer)
+        ed.setText(source)
+        lexer.styleText(0, len(source))
+        for offset, style in [(source.index("sum"), lexer.STYLE_MACRO_FUNCTION),
+                              (source.index("#sum"), lexer.STYLE_MACRO_FUNCTION),
+                              (source.rindex("sum"), lexer.STYLE_FUNCTION)]:
+            self.assertEqual(ed.SendScintilla(ed.SCI_GETSTYLEAT, offset), style)
 
     def test_comment_unicode_preserves_next_line_and_undo(self):
         for newline in ("\n", "\r\n"):
@@ -207,6 +226,81 @@ class EditorTests(unittest.TestCase):
         self.assertEqual(tab.text(), "X")
         self.assertTrue(tab.isModified())
         self.assertTrue(recovered.close())
+
+    def test_cpp_preview_tracks_buffer_and_source(self):
+        def wait_for(predicate):
+            deadline = time.monotonic() + 6
+            while not predicate() and time.monotonic() < deadline:
+                QTest.qWait(30)
+            self.assertTrue(predicate(), tab.status.text())
+
+        self.window.resize(1100, 620)
+        self.window.show()
+        self.ed.setText('let x=10;\necho x;\n// no statement\n')
+        self.ed.setCursorPosition(0, 1)
+        self.ed.setFocus()
+        self.app.processEvents()
+        tiles = self.window.tile_manager
+        tab = tiles.open_cpp_preview(self.ed)
+        self.assertIs(tiles.open_cpp_preview(self.ed), tab)
+        self.assertEqual(len(tiles.panes()), 2)
+        wait_for(lambda: bool(tab.ranges))
+        self.assertTrue(tab.status.isHidden())
+        self.assertTrue(self.ed.hasFocus())
+        self.assertTrue(tab.view.isReadOnly())
+        tab.apply_theme(self.pane.current_theme)
+        self.assertEqual(tab.lexer.font(0).pointSize(), self.ed._font_size)
+        self.assertIn('int main()', tab.view.text())
+        first = tab.ranges[0][0]
+        self.assertTrue(tab.view.markersAtLine(first))
+        starts = QSignalSpy(tab._process.started)
+        self.ed.setCursorPosition(1, 0)
+        QTest.qWait(450)
+        self.assertGreater(tab.ranges[0][0], first)
+        self.assertEqual(len(starts), 0)
+        tab.view.SCN_DOUBLECLICK.emit(tab.view.positionFromLineIndex(first, 0), first, 0)
+        self.assertEqual(self.ed.getCursorPosition()[0], 0)
+        self.ed.setSelection(0, 0, 2, 0)
+        self.app.processEvents()
+        tab.copy_fragment()
+        self.assertIn('"x"', QApplication.clipboard().text())
+        self.assertNotIn('int main()', QApplication.clipboard().text())
+        self.ed.setCursorPosition(2, 0)
+        self.assertFalse(tab.ranges)
+        self.ed.setText("echo missing;")
+        wait_for(lambda: 'missing' in tab.view.text() and not tab.ranges)
+        self.assertFalse(tab.status.isHidden())
+        self.ed.setText("echo 444;")
+        self.ed.setText("echo 555;")
+        wait_for(lambda: '555' in tab.view.text() and tab.ranges)
+        self.assertTrue(tab.status.isHidden())
+        self.assertEqual(len(starts), 2)
+        other = self.pane.add_editor(content='echo 777;', language_id='lumenlang')
+        wait_for(lambda: '777' in tab.view.text() and tab.ranges)
+        self.assertTrue(other.hasFocus())
+        self.assertEqual(self.path.read_bytes(), b'abc')
+        self.assertEqual(len(tiles.serialize()["sizes"]), 1)
+        other.setModified(False)
+        self.pane._close_tab(self.pane.tabs.currentIndex())
+        wait_for(lambda: '555' in tab.view.text() and tab.ranges)
+        self.assertIs(tab._editor(), self.ed)
+        notes = self.pane.add_editor(content='notes', language_id=None)
+        self.assertIs(self.pane.current_editor(), notes)
+        tab.jump_to_source(tab.ranges[0][0])
+        self.assertIs(self.pane.current_editor(), self.ed)
+
+    def test_cpp_preview_missing_compiler_and_close(self):
+        self.ed.setText("echo 1;")
+        with patch('Solar.cpp_preview._compiler', return_value=None):
+            tab = self.window.tile_manager.open_cpp_preview(self.ed)
+            QTest.qWait(50)
+            self.assertIn('lumenc', tab.status.text())
+            self.assertFalse(tab.copy_btn.isEnabled())
+            self.ed.setText("echo 2;")
+            pane = next(p for p in self.window.tile_manager.panes() if p.cpp_preview() is tab)
+            pane._close_tab(pane.tabs.indexOf(tab))
+            QTest.qWait(60)
+            self.assertTrue(sip.isdeleted(tab))
 
     def test_codesnap_follows_other_tabs_and_keeps_editor_focus(self):
         self.window.resize(1000, 620)

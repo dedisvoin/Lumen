@@ -5,7 +5,7 @@
 // | 2
 
 #macro F() { 1 }
-echo F();
+echo #F();
 #undef F
 #macro F() { 2 }
-echo F();
+echo #F();

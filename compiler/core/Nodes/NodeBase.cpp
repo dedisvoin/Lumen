@@ -98,6 +98,7 @@ struct Node {
     NodeTypes type;
     NodeOperation op;
     std::shared_ptr<Token> statement_token; // Only statement roots need a diagnostic anchor.
+    int statement_end_line = -1;
     Node(NodeTypes type, NodeOperation op): type(type), op(op) {};
     virtual ~Node() = default;
 };

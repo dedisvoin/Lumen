@@ -51,7 +51,7 @@ class RunnerProgressTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
         build_lines = []
-        interp_lines = []
+        run_lines = []
         for raw in proc.stdout.splitlines():
             line = clean(raw)
             if not RESULT_RE.match(line):
@@ -59,13 +59,13 @@ class RunnerProgressTests(unittest.TestCase):
             if "  -build " in line:
                 build_lines.append(line)
             elif "  -r  " in line:
-                interp_lines.append(line)
+                run_lines.append(line)
 
         self.assertTrue(build_lines, "expected -build checks:\n" + proc.stdout)
         for line in build_lines:
             self.assertRegex(line, r"cmp=\s*[0-9]+\.[0-9]ms  exe=\s*[0-9]+\.[0-9]ms")
-        self.assertTrue(interp_lines, "expected -r checks:\n" + proc.stdout)
-        for line in interp_lines:
+        self.assertTrue(run_lines, "expected -r checks:\n" + proc.stdout)
+        for line in run_lines:
             self.assertNotIn("cmp=", line)
 
     def test_list_mode_has_no_counter(self) -> None:

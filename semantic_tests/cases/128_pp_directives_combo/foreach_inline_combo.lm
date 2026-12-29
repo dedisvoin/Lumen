@@ -11,4 +11,4 @@
 #if (#defined(SKIP2) && x == 2) { echo "skip"; } #else { echo x; }
 }
 }
-m()
+#m()

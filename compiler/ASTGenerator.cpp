@@ -1496,8 +1496,7 @@ struct ASTGenerator final {
         loop_depth = 0;
         if (is_extern) {
             if (walker.CheckType(TokenTypes::BRACE_LEFT_CURVE)) {
-                // runtime-фолбак: extern fn f() -> T { <expr> }; — значение тела
-                // используется интерпретатором, если C++-функция недоступна
+                // Legacy extern bodies are parsed for diagnostics only.
                 function_depth++;
                 body = parseStatement(StatementContext::ValueBody);
                 function_depth--;
@@ -2304,7 +2303,12 @@ struct ASTGenerator final {
         ++statement_depth;
         Token first = walker.safeGet();
         Node* result = parseStatementInner(context);
-        if (result) result->statement_token = std::make_shared<Token>(first);
+        if (result) {
+            result->statement_token = std::make_shared<Token>(first);
+            const auto& last = walker.safeGet(-1).position;
+            if (last.file_path == first.position.file_path)
+                result->statement_end_line = last.line;
+        }
         --statement_depth;
         return result;
     }

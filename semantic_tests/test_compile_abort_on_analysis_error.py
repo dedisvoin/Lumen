@@ -65,8 +65,6 @@ def _normalize_output(stdout: str) -> list[str]:
         s = line.rstrip()
         if not s:
             continue
-        if s.startswith("-> "):
-            s = s[3:].strip()
         lines.append(s.strip())
     return lines
 

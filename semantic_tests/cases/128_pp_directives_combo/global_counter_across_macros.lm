@@ -8,9 +8,9 @@
 #macro c1() { __COUNTER__ }
 #macro c2() { __COUNTER__ }
 
-let a = c1();
-let b = c2();
-let c = c1();
+let a = #c1();
+let b = #c2();
+let c = #c1();
 echo b - a;
 echo c - b;
 #if (#defined(__NOPE__)) { echo 99; } #else { echo 1; }

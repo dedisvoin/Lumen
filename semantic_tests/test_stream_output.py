@@ -51,7 +51,7 @@ class StreamTests(unittest.TestCase):
 
     def test_analysis_is_silent(self):
         self.program('std::cout << "only-at-runtime" << std::endl;')
-        for flags in [("-c",), ("-deep", "-c"), ("-types", "-c")]:
+        for flags in [("-c",), ("-types", "-c")]:
             with self.subTest(flags=flags):
                 self.assertEqual(self.run_checked(COMPILER, *flags, "-f", self.source,
                                                   "-o", self.exe), b"")

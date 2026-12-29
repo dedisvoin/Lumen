@@ -14,7 +14,7 @@
     }
     }
 }
-let a: Array:[i64] = gen_arith(0, 3);
+let a: Array:[i64] = #gen_arith(0, 3);
 echo sizeof(a);
 echo a[0];
 echo a[2];

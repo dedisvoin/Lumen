@@ -9,4 +9,4 @@
 #macro emit() {
 #foreach (n in NUMS) { echo n; }
 }
-emit()
+#emit()

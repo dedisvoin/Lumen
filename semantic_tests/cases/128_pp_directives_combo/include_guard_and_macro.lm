@@ -7,4 +7,4 @@
 #include "semantic_tests/cases/128_pp_directives_combo/guard_header.inc"
 
 echo BASE;
-echo ADD_BASE(42);
+echo #ADD_BASE(42);

@@ -52,6 +52,9 @@ def _extract_define_macros(line: str) -> Set[str]:
     return set()
 
 
+_FOREACH_HEADER = re.compile(rb'\s*\(\s*[\w\x80-\xff]+\s+in\b')
+
+
 def _extract_macro_functions(line: str) -> Set[str]:
     """Имена #macro-функций, объявленных на строке."""
     return set(re.findall(r'^\s*#macro\s+([a-zA-Z_][a-zA-Z0-9_]*)', line))
@@ -331,6 +334,7 @@ class LumenLangLexer(QsciLexerCustom):
 
         pos = start
         expecting_namespace = False
+        expecting_macro = False
 
         while pos < end:
             ch, ch_len = self._get_char_at(text_bytes, pos, total_bytes)
@@ -485,7 +489,10 @@ class LumenLangLexer(QsciLexerCustom):
                     style = self.STYLE_NAMESPACE_ID
                     expecting_namespace = False
                 else:
-                    if word in self.macro_functions:
+                    if expecting_macro or (
+                        word.startswith('#') and word[1:] in self.macro_functions
+                        and not (word == '#foreach' and _FOREACH_HEADER.match(text_bytes, j))
+                    ):
                         style = self.STYLE_MACRO_FUNCTION
                     elif word in self.define_macros:
                         style = self.STYLE_DEFINE_MACRO
@@ -514,6 +521,7 @@ class LumenLangLexer(QsciLexerCustom):
                         elif nch == '.':
                             style = self.STYLE_OBJECT
 
+                expecting_macro = word == '#macro'
                 self.setStyling(j - pos, style)
                 pos = j
                 continue

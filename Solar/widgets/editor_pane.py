@@ -17,6 +17,7 @@ from PyQt6.QtWidgets import (
 
 from Solar.documents import confirm_close, path_key
 from Solar.codesnap.tab import CodeSnapTab
+from Solar.cpp_preview import CppPreviewTab
 from Solar.settings_dialog import SettingsTab
 from Solar.widgets.code_editor import CodeEditor
 from Solar.widgets.breadcrumbs import BreadcrumbsBar
@@ -146,6 +147,7 @@ class EditorPane(QWidget):
             widget = self._unpack(self.tabs.widget(index))
             if isinstance(widget, CodeEditor):
                 widget.setFocus()
+                self.tile_manager.follow_cpp_preview(widget)
             elif isinstance(widget, TerminalWidget):
                 widget.focus_input()
             elif isinstance(widget, DiagnosticsWidget):
@@ -344,6 +346,16 @@ class EditorPane(QWidget):
                                     {"type": "symbols"},
                                     activate=activate)
 
+    def cpp_preview(self):
+        for i in range(self.tabs.count()):
+            tab = self.tabs.widget(i)
+            if isinstance(tab, CppPreviewTab):
+                return tab
+
+    def add_cpp_preview(self, widget=None):
+        return self._add_tab_widget(widget or CppPreviewTab(self), "Lumen → C++",
+                                    {"type": "cpp_preview", "title": "Lumen → C++"})
+
     def _find_codesnap_tab(self) -> Optional[int]:
         for i in range(self.tabs.count()):
             if isinstance(self.tabs.widget(i), CodeSnapTab):
@@ -483,6 +495,8 @@ class EditorPane(QWidget):
         # с деревом убивается taskkill /F /T
         kill = True
         self.tabs.removeTab(index)
+        if isinstance(widget, CppPreviewTab):
+            widget.shutdown()
         if isinstance(widget, TerminalWidget):
             widget.shutdown(kill=kill)
         host.deleteLater()
@@ -903,6 +917,12 @@ class EditorPane(QWidget):
                 return self._add_tab_widget(widget, "Settings", {"type": "settings"})
             return
 
+        if data.get("type") == "cpp_preview":
+            widget = self._take_tool_widget(data, source, CppPreviewTab)
+            if widget is not None:
+                return self.add_cpp_preview(widget)
+            return
+
         if data.get("type") == "codesnap":
             widget = self._take_tool_widget(data, source, CodeSnapTab)
             if widget is not None:
@@ -1035,7 +1055,7 @@ class EditorPane(QWidget):
                 widget.apply_theme(theme_name)
             elif isinstance(widget, SymbolsWidget):
                 widget.apply_theme(theme_name)
-            elif isinstance(widget, (LspServersWidget, CodeSnapTab, SettingsTab)):
+            elif isinstance(widget, (LspServersWidget, CodeSnapTab, SettingsTab, CppPreviewTab)):
                 widget.apply_theme(theme_name)
 
     def activate_editor(self, editor: CodeEditor) -> bool:

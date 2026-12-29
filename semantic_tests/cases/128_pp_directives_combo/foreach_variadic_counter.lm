@@ -24,5 +24,5 @@ echo (IDX * 10);
 echo ACC;
 }
 
-emit_scaled(a, b, c)
-sum_scaled(a, b, c)
+#emit_scaled(a, b, c)
+#sum_scaled(a, b, c)

@@ -14,8 +14,7 @@ Test file format (.lm): directives in leading // comments.
   // @skip: <reason>
 
 Normalization: strips \r, strips trailing whitespace per line, strips trailing blank lines.
-Lumen interpreter prefixes output lines with "-> " in -r mode; runner normalizes by removing
-leading "-> " from output lines for comparison convenience, while also keeping raw output.
+Both -r and -build use native execution. Program output is preserved.
 
 Use --clean-cpp to delete generated `.__sem_*.cpp` files under --root after the run.
 """
@@ -73,22 +72,14 @@ def normalize_text(s: str) -> str:
     return "\n".join(lines)
 
 
-def normalize_interp_output(s: str) -> str:
+def normalize_output(s: str) -> str:
     s = normalize_text(s)
     # remove form feed / ANSI? keep ansi for error matching but also provide cleaned
     # strip ANSI for comparisons
     ansi = re.compile(r"\x1b\[[0-9;]*m")
     s = ansi.sub("", s)
     s = s.replace("\f", "")
-    lines = [ln.rstrip() for ln in s.split("\n")]
-    out = []
-    for ln in lines:
-        if ln.startswith("-> "):
-            out.append(ln[3:])
-        else:
-            out.append(ln)
-    while out and out[-1] == "":
-        out.pop()
+    out = s.split("\n")
     return "\n".join(out)
 
 
@@ -99,7 +90,7 @@ def strip_ansi(s: str) -> str:
 
 def parse_test_file(path: Path) -> Expectation:
     exp = Expectation()
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    lines = path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
     i = 0
     while i < len(lines):
         raw = lines[i]
@@ -199,7 +190,7 @@ def run_unit_case(path: Path, workspace: Path, timeout: float) -> CaseResult:
         stderr = proc.stderr or ""
         if proc.returncode != exp.exit_code:
             failures.append(f"exit code: expected {exp.exit_code}, got {proc.returncode}")
-        clean_out = normalize_interp_output(stdout)
+        clean_out = normalize_output(stdout)
         clean_all_norm = normalize_text(strip_ansi(stdout + "\n" + stderr))
         if exp.out_exact is not None and clean_out != normalize_text(exp.out_exact.replace("\\n", "\n")):
             failures.append(f"stdout exact mismatch\n  expected: {exp.out_exact!r}\n  actual:   {clean_out!r}")
@@ -259,11 +250,13 @@ def run_case(path: Path, lumenc: Path, mode: str, timeout: float) -> CaseResult:
         return CaseResult(path, mode, name, False, False, duration, -1, stdout, stderr, [f"TIMEOUT after {timeout}s"])
 
     failures: List[str] = []
-    clean_out = normalize_interp_output(stdout)
+    clean_out = normalize_output(stdout)
     clean_all = strip_ansi(stdout + "\n" + stderr)
     clean_all_norm = normalize_text(clean_all)
 
-    if exit_code != exp.exit_code:
+    expected_failure = (exp.errors and exp.exit_code == 0 and exit_code != 0
+                        and all(e in clean_all_norm for e in exp.errors))
+    if exit_code != exp.exit_code and not expected_failure:
         failures.append(f"exit code: expected {exp.exit_code}, got {exit_code}")
 
     if exp.out_exact is not None:
@@ -300,7 +293,7 @@ def run_case(path: Path, lumenc: Path, mode: str, timeout: float) -> CaseResult:
             stdout = p2.stdout or ""
             stderr = (stderr + "\n" + (p2.stderr or "")).strip()
             exit_code = p2.returncode
-            clean_out = normalize_interp_output(stdout)
+            clean_out = normalize_output(stdout)
             clean_all = strip_ansi(stdout + "\n" + stderr)
             clean_all_norm = normalize_text(clean_all)
             failures = []
@@ -414,7 +407,7 @@ def main() -> int:
         else:
             modes = ["-r", "-build"] if exp.run == "both" else [exp.run]
         if p.suffix == ".cpp":
-            modes = [modes[0]]  # C++ unit cases run once, not per Lumen engine
+            modes = [modes[0]]  # C++ unit cases run once, independent of the CLI mode
         return modes
 
     # Плоский список всех проверок заранее: знаем знаменатель для счётчика

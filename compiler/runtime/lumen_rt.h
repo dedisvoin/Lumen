@@ -31,6 +31,7 @@ inline int precision(std::string_view t) {
 #include <algorithm>
 #include <set>
 #include <cstdint>
+#include <type_traits>
 
 namespace rt {
 
@@ -83,7 +84,7 @@ static inline char32_t utf8_decode(const std::string& s, size_t pos, size_t& len
     return cp;
 }
 
-// Число кодовых точек в UTF-8-строке (совпадает с длиной String интерпретатора).
+// Число кодовых точек в UTF-8-строке.
 static inline long long utf8_length(const std::string& s) {
     long long n = 0; size_t p = 0;
     while (p < s.size()) { size_t len; utf8_decode(s, p, len); p += len; ++n; }
@@ -159,6 +160,25 @@ static inline double fromhalf(unsigned short h) {
     return (double)f;
 }
 
+// Array payloads are shared until a write. Heterogeneous and reference elements
+// retain full cells. Tuples continue to use their per-position contracts.
+struct NativeBuffer;
+struct ListItems {
+    std::vector<Box> boxed;
+    std::shared_ptr<NativeBuffer> packed;
+    size_t reserved = 0;
+
+    size_t size() const;
+    bool empty() const { return size() == 0; }
+    Box operator[](size_t i) const;
+    operator std::vector<Box>() const;
+    ListItems& operator=(std::vector<Box>&& values);
+    NativeBuffer& write();
+    void reserve(size_t n);
+    void compact();
+    void erase(size_t i);
+};
+
 struct Box {
     enum Tag { T_NULL, T_i8, T_i16, T_i32,
                T_i64, T_f16, T_f32, T_f64, T_BOOL,
@@ -170,7 +190,7 @@ struct Box {
     bool         b = false;
     char32_t     c = 0;
     std::string  s;
-    std::vector<Box> items;
+    ListItems items;
     FnPtr fp = nullptr;
     std::shared_ptr<ClosFn> cl;
     std::shared_ptr<std::vector<std::pair<std::vector<std::string>, FnPtr>>> fn_ov;
@@ -179,6 +199,9 @@ struct Box {
     std::string  ftype;   // P2-14: сигнатура функции-значения для typeof()
     struct Contract { std::string type; bool immutable; };
     std::shared_ptr<const Contract> contract;
+    // Unlike the binding, the element type and fixed extent travel with a copy.
+    std::shared_ptr<const Contract> element;
+    bool fixed_extent = false;
     std::string  dtype;   // объявленный тип аргумента, принесённый в ref-параметр (typeis)
     std::string  rtype;   // реифицированное имя generic-структуры ("Number[f64]") для typeof;
                           // tname остаётся базовым ("Number") для object(...), дюндеров и static-полей
@@ -269,13 +292,153 @@ struct Box {
     static Box refcell(Box x) { return Box::rref(std::make_shared<Box>(std::move(x))); }
 };
 
+// One type descriptor per allocation. No tag, reference count or contract
+// is stored beside each number. Only the boundary with dynamic expressions
+// needs to construct a temporary Box.
+struct NativeBuffer {
+    Box::Tag tag;
+    explicit NativeBuffer(Box::Tag t) : tag(t) {}
+    virtual ~NativeBuffer() = default;
+    virtual size_t size() const = 0;
+    virtual size_t capacity() const = 0;
+    virtual size_t width() const = 0;
+    virtual void reserve(size_t) = 0;
+    virtual Box read(size_t) const = 0;
+    virtual void store(size_t, Box) = 0;
+    virtual void erase(size_t) = 0;
+    virtual void extend(const NativeBuffer&) = 0;
+    virtual std::shared_ptr<NativeBuffer> clone() const = 0;
+};
+
+template<class T> struct Buffer final : NativeBuffer {
+    std::vector<T> data;
+    explicit Buffer(Box::Tag tag, std::vector<T> values = {})
+        : NativeBuffer(tag), data(std::move(values)) {}
+    size_t size() const override { return data.size(); }
+    size_t capacity() const override { return data.capacity(); }
+    size_t width() const override { return sizeof(T); }
+    void reserve(size_t n) override {
+        if (n > data.max_size()) rt_fatal("Invalid array capacity");
+        data.reserve(n);
+    }
+    std::shared_ptr<NativeBuffer> clone() const override {
+        return std::make_shared<Buffer>(*this);
+    }
+    Box read(size_t i) const override {
+        Box v;
+        v.t = tag;
+        if constexpr (std::is_same_v<T, std::string>) v.s = data[i];
+        else if constexpr (std::is_same_v<T, char32_t>) v.c = data[i];
+        else if constexpr (std::is_same_v<T, uint8_t>) v.b = data[i] != 0;
+        else if constexpr (std::is_same_v<T, uint16_t>) v.f = fromhalf(data[i]);
+        else if constexpr (std::is_floating_point_v<T>) v.f = data[i];
+        else v.i = data[i];
+        return v;
+    }
+    void store(size_t i, Box v) override {
+        if (v.t != tag || i > data.size()) rt_fatal("Invalid native array write");
+        T x;
+        if constexpr (std::is_same_v<T, std::string>) x = std::move(v.s);
+        else if constexpr (std::is_same_v<T, char32_t>) x = v.c;
+        else if constexpr (std::is_same_v<T, uint8_t>) x = v.b;
+        else if constexpr (std::is_same_v<T, uint16_t>) x = tohalf(v.f);
+        else if constexpr (std::is_floating_point_v<T>) x = static_cast<T>(v.f);
+        else x = static_cast<T>(v.i);
+        if (i == data.size()) data.push_back(std::move(x));
+        else data[i] = std::move(x);
+    }
+    void erase(size_t i) override { data.erase(data.begin() + i); }
+    void extend(const NativeBuffer& other) override {
+        const auto& src = static_cast<const Buffer&>(other).data;
+        data.insert(data.end(), src.begin(), src.end());
+    }
+};
+
+inline std::shared_ptr<NativeBuffer> make_buffer(Box::Tag tag) {
+    switch (tag) {
+        case Box::T_i8: return std::make_shared<Buffer<int8_t>>(tag);
+        case Box::T_i16: return std::make_shared<Buffer<int16_t>>(tag);
+        case Box::T_i32: return std::make_shared<Buffer<int32_t>>(tag);
+        case Box::T_i64: return std::make_shared<Buffer<int64_t>>(tag);
+        case Box::T_f16: return std::make_shared<Buffer<uint16_t>>(tag);
+        case Box::T_f32: return std::make_shared<Buffer<float>>(tag);
+        case Box::T_f64: return std::make_shared<Buffer<double>>(tag);
+        case Box::T_BOOL: return std::make_shared<Buffer<uint8_t>>(tag);
+        case Box::T_CHAR: return std::make_shared<Buffer<char32_t>>(tag);
+        case Box::T_STR: return std::make_shared<Buffer<std::string>>(tag);
+        default: return {};
+    }
+}
+
+inline size_t ListItems::size() const { return packed ? packed->size() : boxed.size(); }
+inline Box ListItems::operator[](size_t i) const {
+    return packed ? packed->read(i) : boxed[i];
+}
+inline ListItems::operator std::vector<Box>() const {
+    if (!packed) return boxed;
+    std::vector<Box> out;
+    out.reserve(size());
+    for (size_t i = 0; i < size(); ++i) out.push_back(packed->read(i));
+    return out;
+}
+inline ListItems& ListItems::operator=(std::vector<Box>&& values) {
+    boxed = std::move(values);
+    packed.reset();
+    reserved = 0;
+    return *this;
+}
+inline NativeBuffer& ListItems::write() {
+    if (packed.use_count() > 1) {
+        packed = packed->clone();
+        if (reserved > packed->capacity()) packed->reserve(reserved);
+    }
+    return *packed;
+}
+inline void ListItems::reserve(size_t n) {
+    if (packed) {
+        if (n > packed->capacity()) write().reserve(n);
+    } else if (!boxed.empty()) {
+        if (n > boxed.max_size()) rt_fatal("Invalid array capacity");
+        boxed.reserve(n);
+    }
+    // With an untyped {} the width is known only on the first append.
+    reserved = std::max(reserved, n);
+}
+inline void ListItems::erase(size_t i) {
+    if (packed) write().erase(i);
+    else boxed.erase(boxed.begin() + i);
+}
+inline void ListItems::compact() {
+    if (packed || boxed.empty()) return;
+    auto tag = boxed.front().t;
+    for (const auto& x : boxed) if (x.t != tag) return;
+    auto dest = make_buffer(tag);
+    if (!dest) return;
+    dest->reserve(std::max(reserved, boxed.size()));
+    for (auto& x : boxed) dest->store(dest->size(), std::move(x));
+    std::vector<Box>().swap(boxed);
+    packed = std::move(dest);
+}
+
+// A live Box* is required only by the legacy address/alias ABI or on
+// transition to a heterogeneous array. Keep the original element constraint.
+inline std::vector<Box>& array_cells(Box& owner) {
+    auto& a = owner.items;
+    if (a.packed) {
+        a.boxed = static_cast<std::vector<Box>>(a);
+        for (auto& x : a.boxed) x.contract = owner.element;
+        a.packed.reset();
+    }
+    return a.boxed;
+}
+
 // невладеющий shared_ptr на существующую Box-ячейку (стабильна: узлы std::map не переезжают)
 static inline std::shared_ptr<Box> refcell_ptr(Box& b) {
     return std::shared_ptr<Box>(&b, [](Box*){});
 }
 
 // --- модификаторы объявления, переносимые значением (для `mod(refParam, m)`) ---
-// Битовая раскладка ДОЛЖНА совпадать с компилятором (DeepAnalizer/CodeGenerator).
+// Битовая раскладка ДОЛЖНА совпадать с компилятором (CodeGenerator).
 static constexpr long long MOD_REF     = 1LL << 0;
 static constexpr long long MOD_STATIC  = 1LL << 1;
 static constexpr long long MOD_CONST   = 1LL << 2;
@@ -289,7 +452,7 @@ static inline Box refmods(Box b, long long m) { b.mods = m; return b; }
 static inline bool mod_has(const Box& b, long long bit) { return (b.mods & bit) != 0; }
 static inline long long mods_of(const Box& b) { return b.mods; }
 
-// --- арена виртуальной памяти (зеркало VirtualHeap интерпретатора) -------------
+// --- арена виртуальной памяти -------------
 // new-ячейки получают последовательные адреса 0,1,2,…; ptr ± n сдвигает адрес,
 // ptr - ptr даёт разницу, разыменование идёт по адресу. Это делает осмысленной
 // адресную арифметику (`*(p+1)` = следующая new-ячейка).
@@ -356,9 +519,12 @@ static inline Box make_path_ref(Box& root, const std::vector<std::string>& path,
 // ячейка элемента для T_REFI (резолв через текущий контейнер-носитель).
 // refi == -1: ячейка поля - host + путь в s (резолвится заново при каждом доступе).
 static inline Box* fieldpath(Box& root, const std::vector<std::string>& path);
-static inline Box* refi_cell(const Box& v) {
+static constexpr int kMaxAliasDepth = 64;
+static inline Box* refi_cell(const Box& v, int depth = 0) {
     if (v.t != Box::T_REFI || !v.host) return nullptr;
+    if (depth >= kMaxAliasDepth) return nullptr;
     Box* h = v.host.get();
+    if (h->t == Box::T_REFI) h = refi_cell(*h, depth + 1);
     if (!h) return nullptr;
     Box* base = h;
     if (!v.s.empty()) {
@@ -370,9 +536,8 @@ static inline Box* refi_cell(const Box& v) {
     } else if (v.refi < 0) return nullptr;
     if (base->t != Box::T_ARR && base->t != Box::T_TUP) return nullptr;
     if (v.refi >= (long long)base->items.size()) return nullptr;
-    return &base->items[(size_t)v.refi];
+    return &array_cells(*base)[(size_t)v.refi];
 }
-static constexpr int kMaxAliasDepth = 64;
 
 // Глубокая копия ЗНАЧЕНИЯ на границе value-семантики (let, value-параметр,
 // возврат, запись в переменную/поле/элемент, append, литералы). Структуры
@@ -405,7 +570,7 @@ static inline Box value_copy(Box&& src, int depth) {
     }
     if (src.t == Box::T_ARR || src.t == Box::T_TUP) {
         // items — собственный вектор этого Box: элементы можно копировать на месте.
-        for (auto& e : src.items) e = value_copy(std::move(e), depth + 1);
+        for (auto& e : src.items.boxed) e = value_copy(std::move(e), depth + 1);
         return std::move(src);
     }
     return std::move(src);
@@ -426,7 +591,18 @@ static inline Box* derefcell(Box& v) {
 // ячейка-носитель любого ref-значения: T_REF -> цель, T_REFI -> элемент (цепочкой)
 static inline Box* refaddr(Box& v) { return derefcell(v); }
 // чтение ссылки: даёт значение цели (цепочкой)
+// Reading/writing an indexed reference does not require the address
+// of a boxed cell. Re-resolve the owner each time, including after reserve.
+static inline Box* packed_owner(const Box& ref) {
+    if (ref.t != Box::T_REFI || !ref.host || !ref.s.empty() || ref.refi < 0) return nullptr;
+    auto* a = ref.host.get();
+    if (a->t == Box::T_REFI) a = refi_cell(*a);
+    if (!a || !a->items.packed) return nullptr;
+    if (static_cast<size_t>(ref.refi) >= a->items.size()) rt_fatal("Invalid element reference");
+    return a;
+}
 static inline Box derefval(const Box& v) {
+    if (auto* a = packed_owner(v)) return a->items[(size_t)v.refi];
     Box* c = derefcell(const_cast<Box&>(v));
     return c ? *c : Box::null();
 }
@@ -465,8 +641,7 @@ static inline Box refalias(const Box& v) {
     return v;
 }
 
-// Виртуальные адреса для указателей на живые ячейки (аналог VirtualHeap high/slot
-// в интерпретаторе). Низкий диапазон [1..N] занят heap_arena/new; literal ptr(addr,T)
+// Виртуальные адреса для указателей на живые ячейки. Низкий диапазон [1..N] занят heap_arena/new; literal ptr(addr,T)
 // может указывать на произвольный адрес.
 static constexpr long long VAR_PTR_BASE = 0x1000000000000000LL;
 static constexpr long long FIELD_PTR_BASE = 0x2000000000000000LL;
@@ -476,7 +651,7 @@ static inline long long var_ptr_addr(Box& b) {
     static long long next = VAR_PTR_BASE;
     auto it = addrs.find(&b);
     if (it != addrs.end()) return it->second;
-    // Как в интерпретаторе VirtualHeap::allocate_high(): первый адрес = BASE + 1.
+    // Первый адрес = BASE + 1.
     long long addr = ++next;
     addrs.emplace(&b, addr);
     return addr;
@@ -488,7 +663,7 @@ static inline long long var_ptr_addr(Box& b) {
 // структуре - та же схема, что у T_REFI для a[i] (host + индекс, не готовая ячейка).
 static inline bool is_fieldptr(const Box& v) { return v.t == Box::T_PTR && v.heap && !v.s.empty(); }
 static inline Box fieldptr(Box& owner, const std::string& name) {
-    static long long seq = 0;   // каждый & - свой адрес, как слоты VirtualHeap в интерпретаторе
+    static long long seq = 0;   // каждый & - свой адрес
     Box v; v.t = Box::T_PTR;
     // Обёртка ref self живёт только до возврата из метода. Сохраняем
     // саму ссылку на владельца или путь к нему для индексного алиаса.
@@ -583,13 +758,14 @@ static inline Box* ptr_cell(const Box& v) {
     if (v.t == Box::T_PTR) {
         if (is_fieldptr(v)) return fieldpath(*(v.heap), {v.s});
         // P1-15: литерал ptr(addr,T) не владеет ячейкой. Адрес резолвится по
-        // виртуальной арене new (как VirtualHeap в интерпретаторе), а не по
+        // виртуальной арене new, а не по
         // heap-дескриптору типа. Иначе ptr(0,i64) «успешно» разыменовывался в 0.
         if (v.lit) {
             auto& arena = heap_arena();
             if (v.addr <= 0 || v.addr >= (long long)arena.size()) return nullptr;
             return arena[(size_t)v.addr].get();
         }
+        if (v.heap && v.heap->t == Box::T_REFI) return refi_cell(*v.heap);
         return v.heap ? v.heap.get() : nullptr;
     }
     return const_cast<Box*>(&v);
@@ -654,25 +830,19 @@ static inline Box* lvalue_cell(Box& v) {
 
 // --- append <контейнер>, <значение>; ----------------------------------------
 static inline Box& append_target(Box& target) { return *lvalue_cell(target); }
-// append: in-place push элемента (зеркало DeepAnalizer). Не-контейнер молча
-// пропускается (интерпретатор даёт статическую APPEND_TARGET_NOT_ARRAY).
-static inline Box& append_dispatch(Ctx& ctx, Box& target, Box val) {
-    Box& t = append_target(target);
-    if (is_sequence(t))
-        t.items.push_back(value_of(std::move(val)));
-    return t;
+static inline void require_resizable(const Box& v) {
+    if (v.t != Box::T_ARR || v.fixed_extent) rt_fatal("Expected a resizable array");
+    if (v.contract && v.contract->immutable) rt_fatal("Cannot resize a const array");
 }
-// reserve <контейнер>, <ёмкость>; --------------------------------------------
-// Предвыделение места под count элементов ВСЕГО (не «ещё count»). Длина не
-// меняется, усадки нет: count меньше текущего размера — no-op. Не-контейнер и
-// нецелое значение молча пропускаются (интерпретатор даёт статические
-// RESERVE_TARGET_NOT_ARRAY / RESERVE_COUNT_NOT_INTEGER).
-static inline Box& reserve_dispatch(Ctx& ctx, Box& target, Box count) {
+static inline Box& append_dispatch(Ctx&, Box&, Box);
+static inline Box array_literal(std::vector<Box> items);
+static inline Box tuple_literal(std::vector<Box> items);
+static inline Box& reserve_dispatch(Ctx&, Box& target, Box count) {
     Box& t = append_target(target);
-    if (is_sequence(t)) {
-        long long n;
-        if (to_index(count, n) && n > 0) t.items.reserve((size_t)n);
-    }
+    long long n;
+    if (t.t != Box::T_ARR || !to_index(count, n) || n < 0 ||
+            (size_t)n > t.items.boxed.max_size()) rt_fatal("Invalid array capacity");
+    t.items.reserve((size_t)n);
     return t;
 }
 // ячейка элемента контейнера по индексу (Box* прямо в std::vector) — для целей
@@ -681,9 +851,9 @@ static inline Box* arr_cell(Box& v, Box idx) {
     Box& t = append_target(v);
     long long i;
     if (to_index(idx, i) && is_sequence(t)) {
-        if (i >= 0 && i < (long long)t.items.size()) return &t.items[(size_t)i];
+        if (i >= 0 && i < (long long)t.items.size()) return &array_cells(t)[(size_t)i];
     }
-    return nullptr;
+    rt_fatal("Invalid array index");
 }
 // адрес ячейки-носителя указателя/ссылки (для `append *p, x;`).
 static inline Box* box_addr(const Box& v) {
@@ -765,7 +935,6 @@ static inline void require_same_numbers(const Box& l, const Box& r) {
                  " and " + tyname(r) + ". Convert explicitly with 'as'.");
 }
 
-// Зеркало DeepAnalizer::binaryMath для подмножества M0.
 static inline Box bin(char op, const Box& l, const Box& r) {
     if (op == '*' && (l.t == Box::T_STR || l.t == Box::T_CHAR)) {
         long long n;
@@ -777,10 +946,10 @@ static inline Box bin(char op, const Box& l, const Box& r) {
         for (long long k = 0; k < n; ++k) out += s;
         return Box::str(out);
     }
-    // Неявная арифметика с char запрещена (зеркало DeepAnalizer::binaryMath):
+    // Неявная арифметика с char запрещена:
     // требуется явный перевод '((c as i64) + 1) as char'. Диагностику выдаёт
-    // deep-проход при компиляции; здесь — заглушка, чтобы `-no-deep-analyze`
-    // не вернул молчаливый null. Строковые операции с char не затронуты.
+    // TypeAnalyzer при компиляции. При отключённой проверке типов
+    // возвращаем null. Строковые операции с char не затронуты.
     if ((op == '+' || op == '-') && (l.t == Box::T_CHAR || r.t == Box::T_CHAR)) {
         bool lc = (l.t == Box::T_CHAR), rc = (r.t == Box::T_CHAR);
         if ((op == '-' && lc && rc) || (lc && is_int_t(r)) || (rc && is_int_t(l) && op == '+'))
@@ -796,15 +965,22 @@ static inline Box bin(char op, const Box& l, const Box& r) {
             return Box::str(toS(l) + toS(r));
         return Box::null();
     }
-    // array + array / tuple + tuple → array (зеркало DeepAnalizer)
+    // array + array / tuple + tuple → array
     if (op == '+' && is_sequence(l) && is_sequence(r)) {
+        if (l.items.packed && r.items.packed && l.items.packed->tag == r.items.packed->tag) {
+            Box out = l;
+            out.fixed_extent = false;
+            out.contract.reset();
+            out.items.write().extend(*r.items.packed);
+            return out;
+        }
         std::vector<Box> res;
         res.reserve(l.items.size() + r.items.size());
-        for (auto& x : l.items) res.push_back(x);
-        for (auto& x : r.items) res.push_back(x);
-        return Box::arr(std::move(res));
+        for (size_t i = 0; i < l.items.size(); ++i) res.push_back(l.items[i]);
+        for (size_t i = 0; i < r.items.size(); ++i) res.push_back(r.items[i]);
+        return array_literal(std::move(res));
     }
-    // адресная арифметика указателей (зеркало DeepAnalizer): ptr ± n, ptr - ptr.
+    // адресная арифметика указателей: ptr ± n, ptr - ptr.
     // Адреса арены последовательны, поэтому `p+1` — следующая new-ячейка.
     if ((op == '+' || op == '-') && (l.t == Box::T_PTR || r.t == Box::T_PTR)) {
         bool lp = (l.t == Box::T_PTR), rp = (r.t == Box::T_PTR);
@@ -850,7 +1026,6 @@ static inline Box bin(char op, const Box& l, const Box& r) {
     return make_i(rt_, res);
 }
 
-// Зеркало DeepAnalizer::negationNumber.
 static inline Box neg(const Box& v) {
     switch (v.t) {
         case Box::T_i8:  return Box::i8 (-v.i);
@@ -896,7 +1071,7 @@ static inline bool truthyBool(Ctx& ctx, const Box& v0, bool& out) {
     return false;
 }
 
-// bool-результат приведения: не-bool значение -> null (как в интерпретаторе).
+// bool-результат приведения: не-bool значение -> null.
 static inline Box truthy_or_null(Ctx& ctx, const Box& v) {
     bool b = false;
     if (truthyBool(ctx, v, b)) return Box::boo(b);
@@ -904,7 +1079,7 @@ static inline Box truthy_or_null(Ctx& ctx, const Box& v) {
 }
 
 // Сравнение type-имён: юнионы ("i32 | f32") сравниваются как множества —
-// зеркало структурного сравнения Type в интерпретаторе (порядок не важен).
+// структурное сравнение Type (порядок не важен).
 static inline bool is_type_box(const Box& v) {
     return v.t == Box::T_TYPE || v.t == Box::T_STRUCTTYPE;
 }
@@ -1020,7 +1195,7 @@ static inline Box cmp(char op, const Box& l, const Box& r) {
         return Box::boo(op == 'e' ? eq : !eq);
     }
     // порядковые — только числа. Строки порядково НЕ сравниваются (только == / !=),
-    // как и в интерпретаторе: `"a" < "b"` — ошибка BINARY_COMPARE_INVALID_TYPE.
+    // `"a" < "b"` — ошибка BINARY_COMPARE_INVALID_TYPE.
     if (!is_num(l) || !is_num(r)) return Box::boo(false);
     auto compare = [op](auto a, auto b) {
         switch (op) {
@@ -1070,7 +1245,7 @@ static inline Box not_(Box v) {
     v = derefval(v);
     if (v.t == Box::T_BOOL) return Box::boo(!v.b);
     if (is_num(v)) return Box::boo(num(v) == 0);
-    if (v.t == Box::T_ARR)  return Box::tup(v.items);   // !{ ... } → tuple
+    if (v.t == Box::T_ARR)  return tuple_literal(v.items);   // !{ ... } → tuple
     return Box::null();
 }
 
@@ -1078,7 +1253,7 @@ static inline Box not_(Box v) {
 // индексов последовательными вызовами rt::index.
 static inline Box index(const Box& v, const Box& idx) {
     long long i;
-    if (!to_index(idx, i)) return Box::null();
+    if (!to_index(idx, i)) rt_fatal("Expected an integer index");
     if (v.t == Box::T_STR) {
         if (i < 0) rt_fatal("string index " + std::to_string(i) + " is out of range");
         bool found = false;
@@ -1094,19 +1269,17 @@ static inline Box index(const Box& v, const Box& idx) {
     return Box::null();
 }
 
-// del expr, idx — удаление элемента, возвращает новый array/tuple
-// (обратная запись в целевую ячейку выполняет emitStmt отдельно).
-static inline Box del(const Box& host, const Box& idx) {
+static inline void delete_index(Box& target, const Box& idx) {
+    Box& host = append_target(target);
+    require_resizable(host);
     long long i;
-    if (!to_index(idx, i)) return host;
-    if (!is_sequence(host)) return host;
-    if (i < 0 || i >= (long long)host.items.size()) return host;
-    std::vector<Box> res;
-    res.reserve(host.items.size() - 1);
-    for (long long k = 0; k < (long long)host.items.size(); ++k)
-        if (k != i) res.push_back(host.items[(size_t)k]);
-    if (host.t == Box::T_ARR) return Box::arr(std::move(res));
-    return Box::tup(std::move(res));
+    if (!to_index(idx, i) || i < 0 || (size_t)i >= host.items.size())
+        rt_fatal("Invalid array index for del");
+    host.items.erase((size_t)i);
+}
+static inline Box del(Box host, const Box& idx) {
+    delete_index(host, idx);
+    return host;
 }
 
 // sizeof — длина строки/массива/кортежа, 1 для char.
@@ -1118,7 +1291,7 @@ static inline Box szof(const Box& v) {
     return Box::null();
 }
 
-// cast(expr, "i64") — простые приведения как в interpreter (NodeCast → as)
+// cast(expr, "i64") — простые приведения (NodeCast → as)
 static inline Box cast(const Box& v, const std::string& tn) {
     if (v.t == Box::T_CHAR) {
         if (tn == "i8" || tn == "i16" || tn == "i32" || tn == "i64")
@@ -1294,7 +1467,7 @@ static inline Box call(Box f, Ctx& ctx, std::vector<Box> args) {
     }
     if (f.t == Box::T_CLOSURE && f.cl) return (*f.cl)(ctx, std::move(args));
     // Значение StructType (`let t: StructType = Test; t(name)`) вызывает
-    // статический __call__, как в интерпретаторе.
+    // статический __call__.
     if (f.t == Box::T_STRUCTTYPE) return static_call(ctx, f, "__call__", std::move(args));
     // __call__: объект структуры вызывается как функция.
     if (f.t == Box::T_STRUCT && !f.tname.empty()) {
@@ -1689,10 +1862,11 @@ static inline std::string tyname(const Box& v) {
         case Box::T_CHAR:   return "char";
         case Box::T_STR:    return "str";
         case Box::T_ARR: {
-            if (v.items.empty()) return "Array[...]";
+            if (v.items.empty()) return "Array[" + (v.element ? v.element->type : std::string("any")) + ", 0]";
             // Элементы могут иметь разные типы (Array[any]): typeof ищёт
             // рантайм-тип ЗНАЧЕНИЯ, поэтому собираем юнион всех элементов.
             std::string elem = tyname(v.items[0]);
+            if (v.items.packed) return "Array[" + elem + ", " + std::to_string(v.items.size()) + "]";
             for (size_t i = 1; i < v.items.size(); ++i) {
                 std::string next = tyname(v.items[i]);
                 elem = typename_of(typunion(Box::typ(elem), Box::typ(next)));
@@ -1875,26 +2049,37 @@ static inline bool cast_primitive_name(const std::string& tn) {
            tn == "f16" || tn == "f32" || tn == "f64" || tn == "bool" || tn == "char" || tn == "str";
 }
 // cast(expr, target) с диспетчеризацией __as__: `expr as T` -> `expr.__as__(T)`,
-// если у структуры есть метод (зеркало DeepAnalizer NodeCast). Неизвестная
-// динамическая цель (generic-параметр вроде "T"/"P") — тождество, как возврат lv
-// интерпретатором после INVALID_CAST.
+// если у структуры есть метод. Неизвестная
+// динамическая цель (generic-параметр вроде "T"/"P") сохраняет исходное значение.
 static inline Box checked(Box v, const std::string& type) {
     if (type.empty() || type == "any" || type == "auto") return v;
-    if (type.rfind("Array[", 0) == 0 && type.back() == ']') {
+    if (type.rfind("Array[", 0) == 0 && type.back() == ']' && split_union_top(type).size() == 1) {
         if (v.t != Box::T_ARR) rt_fatal("Type mismatch: expected " + type + ", got " + tyname(v));
+        // An explicitly dynamic annotation on a copy replaces its source extent.
+        v.fixed_extent = false;
         auto elem = type.substr(6, type.size() - 7);
         int depth = 0;
         for (size_t i = 0; i < elem.size(); ++i) {
             if (elem[i] == '[' || elem[i] == '(') ++depth;
             else if (elem[i] == ']' || elem[i] == ')') --depth;
-            else if (!depth && elem[i] == ',') { elem.resize(i); break; }
+            else if (!depth && elem[i] == ',') {
+                const auto count = elem.substr(i + 1);
+                if (std::to_string(v.items.size()) != count.substr(count.find_first_not_of(' ')))
+                    rt_fatal("Array length mismatch: expected " + type);
+                v.fixed_extent = true;
+                elem.resize(i);
+                break;
+            }
         }
         auto constraint = std::make_shared<Box::Contract>(Box::Contract{elem, false});
-        for (auto& item : v.items) {
+        v.element = constraint;
+        if (v.items.packed && !v.items.empty()) checked(v.items[0], elem);
+        for (auto& item : v.items.boxed) {
             if (item.t == Box::T_REF || item.t == Box::T_REFI) continue;
             item = checked(std::move(item), elem);
             item.contract = constraint;
         }
+        v.items.compact();
         return v;
     }
     const auto actual = tyname(v);
@@ -1906,15 +2091,92 @@ static inline Box checked(Box v, const std::string& type) {
     rt_fatal("Type mismatch: expected " + type + ", got " + actual + ". Convert explicitly with 'as'.");
 }
 
-// Preserve reference elements while checking their current numeric value.
+// Build element contracts once. Reading typeof still reports the actual length.
+static inline std::string storage_name(const Box& v) {
+    if (v.t != Box::T_ARR) return tyname(v);
+    std::string type = "Array[" + (v.element ? v.element->type : std::string("any"));
+    if (v.fixed_extent) type += ", " + std::to_string(v.items.size());
+    return type + "]";
+}
 static inline Box checked_element(Box v, const std::string& expected) {
     if (v.t == Box::T_REF || v.t == Box::T_REFI) {
-        Box item = derefval(v);
-        if (is_num(item)) checked(std::move(item), expected);
-    } else if (is_num(v)) {
-        return checked(std::move(v), expected);
+        checked(derefval(v), expected);
+    } else {
+        v = checked(std::move(v), expected);
+        v.contract = std::make_shared<Box::Contract>(Box::Contract{expected, false});
     }
     return v;
+}
+static inline Box tuple_literal(std::vector<Box> items) {
+    for (auto& item : items) {
+        if (item.t != Box::T_REF && item.t != Box::T_REFI)
+            item.contract = std::make_shared<Box::Contract>(Box::Contract{storage_name(item), false});
+    }
+    return Box::tup(std::move(items));
+}
+static inline Box array_literal(std::vector<Box> items) {
+    Box v = Box::arr(std::move(items));
+    if (v.items.empty()) return v;
+    std::string type;
+    for (const auto& item : v.items.boxed) {
+        auto next = (item.t == Box::T_REF || item.t == Box::T_REFI)
+            ? storage_name(derefval(item)) : storage_name(item);
+        if (type.empty()) type = next;
+        else if (type != next) type = typename_of(typunion(Box::typ(type), Box::typ(next)));
+    }
+    v.element = std::make_shared<Box::Contract>(Box::Contract{type, false});
+    v.items.compact();
+    for (auto& item : v.items.boxed)
+        if (item.t != Box::T_REF && item.t != Box::T_REFI) item.contract = v.element;
+    return v;
+}
+template<class T>
+static inline Box native_array(std::vector<T> values) {
+    constexpr auto tag = std::is_same_v<T, int64_t> ? Box::T_i64 :
+                         std::is_same_v<T, double> ? Box::T_f64 :
+                         std::is_same_v<T, uint8_t> ? Box::T_BOOL :
+                         std::is_same_v<T, char32_t> ? Box::T_CHAR :
+                         std::is_same_v<T, std::string> ? Box::T_STR : Box::T_NULL;
+    static_assert(tag != Box::T_NULL, "Unsupported array literal type");
+    Box v;
+    v.t = Box::T_ARR;
+    v.items.packed = std::make_shared<Buffer<T>>(tag, std::move(values));
+    Box sample;
+    sample.t = tag;
+    v.element = std::make_shared<Box::Contract>(Box::Contract{tyname(sample), false});
+    return v;
+}
+
+static inline Box typed_buffer(Box v, const std::string& elem, Box count) {
+    long long n;
+    if (!to_index(count, n) || n < -1 || (n >= 0 && (size_t)n != v.items.size()))
+        rt_fatal("Array length mismatch");
+    v = checked(std::move(v), "Array[" + elem + "]");
+    v.fixed_extent = n >= 0;
+    return v;
+}
+static inline Box typed_array(std::vector<Box> items, const std::string& elem, Box count) {
+    return typed_buffer(Box::arr(std::move(items)), elem, std::move(count));
+}
+static inline Box& append_dispatch(Ctx&, Box& target, Box val) {
+    Box& t = append_target(target);
+    require_resizable(t);
+    val = value_of(std::move(val));
+    if (!t.element)
+        t.element = std::make_shared<Box::Contract>(Box::Contract{storage_name(val), false});
+    val = checked(std::move(val), t.element->type);
+    val.contract = t.element;
+    if (t.items.empty() && (!t.items.packed || t.items.packed->tag != val.t)) {
+        t.items.packed = make_buffer(val.t);
+        if (t.items.packed) t.items.packed->reserve(t.items.reserved);
+        else t.items.boxed.reserve(t.items.reserved);
+    }
+    if (t.items.packed && t.items.packed->tag == val.t) {
+        t.items.write().store(t.items.size(), std::move(val));
+    } else {
+        array_cells(t).push_back(std::move(val));
+    }
+    return t;
 }
 
 // A generic field contract may still contain "T" until the instance is built.
@@ -1934,7 +2196,7 @@ inline void Box::check_numeric_fields(std::map<std::string, Box>& fields,
 }
 
 static inline Box bind_value(Box v, std::string type, bool immutable) {
-    if (type == "auto") type = tyname(v);
+    if (type == "auto") type = storage_name(v);
     v = checked(std::move(v), type);
     v.contract = std::make_shared<Box::Contract>(Box::Contract{std::move(type), immutable});
     return v;
@@ -1981,7 +2243,7 @@ static inline Box typeof_dispatch(Ctx& ctx, Box v) {
     }
     return Box::typ(tyname(v));
 }
-// ~x — битовое НЕ (только целые, как в DeepAnalizer)
+// ~x — битовое НЕ (только целые)
 static inline Box bnot(Box v) {
     if (v.t == Box::T_i8)  return Box::i8((char)~v.i);
     if (v.t == Box::T_i16) return Box::i16((short)~v.i);
@@ -2005,7 +2267,7 @@ static inline Box unary_dispatch(char op, Ctx& ctx, Box v) {
     v = derefval(v);
     std::string d = uname(op);
     if (op == '!') {
-        if (v.t == Box::T_ARR) return Box::tup(v.items); // !{...} -> tuple
+        if (v.t == Box::T_ARR) return tuple_literal(v.items); // !{...} -> tuple
         if (v.t == Box::T_STRUCT) {
             Box out;
             if (dunder_try(ctx, v.tname, "__bool__", {v}, out)) {
@@ -2074,9 +2336,18 @@ static inline Box setindex_dispatch(Ctx& ctx, Box& v, Box idx, Box val) {
         }
     }
     long long i;
-    if (to_index(idx, i) && is_sequence(*target)) {
-        if (i >= 0 && i < (long long)target->items.size()) {
-            Box& cell = target->items[(size_t)i];
+    if (is_sequence(*target)) {
+        if (!to_index(idx, i) || i < 0 || (size_t)i >= target->items.size())
+            rt_fatal("Invalid array index for assignment");
+        {
+            if (target->items.packed) {
+                if (target->element) val = checked(std::move(val), target->element->type);
+                if (val.t == target->items.packed->tag) {
+                    target->items.write().store((size_t)i, std::move(val));
+                    return *target;
+                }
+            }
+            Box& cell = array_cells(*target)[(size_t)i];
             // элемент присваивается «по текущему значению»: если текущий элемент — struct
             // с __assign__ (как и для поля/переменной), диспатчим его, иначе — замена.
             if (cell.t == Box::T_STRUCT) {
@@ -2106,11 +2377,11 @@ static inline Box setindex_chain(Ctx& ctx, Box& base, const std::vector<Box>& id
     Box* cur = lvalue_cell(base);
     for (size_t k = 0; k + 1 < idxs.size(); ++k) {
         long long i;
-        if (!to_index(idxs[k], i)) return *cur;
+        if (!to_index(idxs[k], i)) rt_fatal("Expected an integer index");
         if (!is_sequence(*cur)) return *cur;
         if (i < 0 || i >= (long long)cur->items.size())
             rt_fatal("array index " + std::to_string(i) + " is out of range (size " + std::to_string(cur->items.size()) + ")");
-        Box& cell = cur->items[(size_t)i];
+        Box& cell = array_cells(*cur)[(size_t)i];
         if (cell.t == Box::T_REF || cell.t == Box::T_REFI) {
             Box* c = derefcell(cell);
             if (!c) return *cur;
@@ -2161,9 +2432,17 @@ static inline Box assign_dispatch(Ctx& ctx, Box& v, Box val) {
 // другие копии переменных не разделяют items). RHS передаётся значением — `a += a`
 // безопасен. Не-массивы (числа/строки/кортежи) — прежняя семантика a = a + rhs.
 static inline Box arr_plus_assign(Ctx& ctx, Box& cell, Box rhs) {
-    if (cell.t == Box::T_ARR && rhs.t == Box::T_ARR) {
+    if (cell.t == Box::T_TUP) rt_fatal("Cannot resize a tuple");
+    if (cell.t == Box::T_ARR && is_sequence(rhs)) {
+        if (rhs.t == Box::T_TUP) rhs = array_literal(std::move(rhs.items.boxed));
+        require_resizable(cell);
+        if (!cell.element) cell.element = rhs.element;
+        if (cell.items.packed && rhs.items.packed && cell.items.packed->tag == rhs.items.packed->tag) {
+            cell.items.write().extend(*rhs.items.packed);
+            return cell;
+        }
         cell.items.reserve(cell.items.size() + rhs.items.size());
-        for (auto& e : rhs.items) cell.items.push_back(value_copy(std::move(e)));
+        for (size_t i = 0; i < rhs.items.size(); ++i) append_dispatch(ctx, cell, rhs.items[i]);
         return cell;
     }
     return assign_dispatch(ctx, cell, op_dispatch('+', ctx, cell, std::move(rhs)));
@@ -2181,6 +2460,11 @@ static inline Box setptr_dispatch(Ctx& ctx, Box ptr, Box val) {
     return assign_dispatch(ctx, ptr, std::move(val));
 }
 static inline Box setref_dispatch(Ctx& ctx, Box& slot, Box val) {
+    if (auto* a = packed_owner(slot)) {
+        const auto i = slot.refi;
+        setindex_dispatch(ctx, *a, Box::i64(i), std::move(val));
+        return a->items[(size_t)i];
+    }
     if (Box* c = ref_target_cell(slot)) {
         // Элемент контейнера сам может быть ссылкой (`ref let p` по кортежу/
         // массиву из ссылок: `!{r1, r2}`). Для T_REFI пишем СКВОЗЬ неё,
@@ -2241,12 +2525,19 @@ static inline void scope_put_or_set(Ctx& ctx, const Box& owner, const std::strin
 // переназначении/пересоздании контейнера (решает проблему повисающих shared_ptr-ов).
 static inline Box refindex_cell(const std::shared_ptr<Box>& host_cell, Box idx) {
     long long i;
-    if (!host_cell || !to_index(idx, i)) return Box::null();
-    Box& h = *host_cell;
-    if (!is_sequence(h)) return Box::null();
-    if (i < 0 || i >= (long long)h.items.size()) return Box::null();
+    auto* h = host_cell ? derefcell(*host_cell) : nullptr;
+    if (!h || !is_sequence(*h) || !to_index(idx, i) || i < 0 || (size_t)i >= h->items.size())
+        rt_fatal("Invalid element reference");
     Box v; v.t = Box::T_REFI; v.host = host_cell; v.refi = i;
     return v;
+}
+// Keep the owner and the index path, never a pointer into vector storage.
+static inline Box index_pointer(Box alias) {
+    auto* item = refi_cell(alias);
+    if (!item) rt_fatal("Invalid element address");
+    Box ptr = refptr(*item);
+    ptr.heap = std::make_shared<Box>(std::move(alias));
+    return ptr;
 }
 // ref на элемент поля-контейнера: obj.a[i] -> T_REFI(host, путь поля в s, индекс в refi).
 // Путь и индекс резолвятся заново при каждом доступе (fieldpath + items), поэтому

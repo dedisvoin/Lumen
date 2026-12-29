@@ -164,7 +164,7 @@ _DYNAMIC_PATTERNS = (
     (r"\blet\s+([a-zA-Z_][a-zA-Z0-9_]*)", 9),          # переменная
     (r"\bnamespace\s+([a-zA-Z_][a-zA-Z0-9_]*)", 12),    # namespace
     (r"\bfn\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(", 10),      # функция
-    (r"(?<!\w)#macro\s+([a-zA-Z_][a-zA-Z0-9_]*)", 8),    # макрос
+    (r"(?<!\w)#macro\s+(?P<macro>[a-zA-Z_][a-zA-Z0-9_]*)", 8),
     (r"(?<!\w)#define\s+([a-zA-Z_][a-zA-Z0-9_]*)", 8),   # макрос
     (r"\bstruct\s+([a-zA-Z_][a-zA-Z0-9_]*)", 7),        # структура
 )
@@ -1733,7 +1733,7 @@ class CompletionEngine:
                 for match in re.finditer(pattern, line):
                     name = match.group(1)
                     if name:
-                        identifiers[name] = kind_id
+                        identifiers["#" + name if match.lastgroup == "macro" else name] = kind_id
         return identifiers
 
     def _style_blocked(self, pos: int) -> bool:
