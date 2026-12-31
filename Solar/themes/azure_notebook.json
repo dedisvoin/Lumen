@@ -1,0 +1,168 @@
+{
+  "name": "Azure Notebook",
+  "dark": false,
+  "colors": {
+    "background": "#f1f7ff",
+    "editor_background": "#f1f7ff",
+    "foreground": "#182d49",
+    "caret": "#115fae",
+    "caret_line": "#e2edfa",
+    "selection": "#c2d7ee",
+    "accent": "#115fae",
+    "margin_background": "#f1f7ff",
+    "margin_foreground": "#5e6b7a",
+    "folding_background": "#f1f7ff",
+    "folding_foreground": "#5e6b7a",
+    "inlay_hint": "#606b79",
+    "border": "#cad3de",
+    "menu_background": "#e3eaf3",
+    "menu_foreground": "#182d49",
+    "title_bar_background": "#dde9f8",
+    "brace_match_background": "#c2d7ee",
+    "brace_match_foreground": "#182d49",
+    "brace_mismatch_background": "#dfcbd7",
+    "brace_mismatch_foreground": "#182d49",
+    "error": "#a02f48",
+    "warning": "#975206",
+    "doc_inline_code_background": "#cad9eb",
+    "inline_hint_background": "#dee7f2"
+  },
+  "terminal": {
+    "black": "#23262d",
+    "red": "#a02f48",
+    "green": "#1d6c41",
+    "yellow": "#975206",
+    "blue": "#334d98",
+    "magenta": "#644487",
+    "cyan": "#116674",
+    "white": "#182d49",
+    "bright_black": "#606b79",
+    "bright_red": "#83273b",
+    "bright_green": "#185935",
+    "bright_yellow": "#7c4305",
+    "bright_blue": "#2a3f7d",
+    "bright_magenta": "#52386f",
+    "bright_cyan": "#0e545f",
+    "bright_white": "#14253c"
+  },
+  "styles": {
+    "default": {
+      "color": "#182d49",
+      "background": "#f1f7ff",
+      "size": 11,
+      "bold": false,
+      "italic": false
+    },
+    "keyword": {
+      "color": "#135da2",
+      "bold": true
+    },
+    "self": {
+      "color": "#135da2"
+    },
+    "string": {
+      "color": "#15705b"
+    },
+    "string_char": {
+      "color": "#15705b"
+    },
+    "string_single": {
+      "color": "#15705b"
+    },
+    "string_triple": {
+      "color": "#15705b"
+    },
+    "string_tripledouble": {
+      "color": "#15705b"
+    },
+    "number": {
+      "color": "#ad4230"
+    },
+    "literal": {
+      "color": "#ad4230"
+    },
+    "escape": {
+      "color": "#ad4230"
+    },
+    "comment": {
+      "color": "#606b79",
+      "italic": true
+    },
+    "commentline": {
+      "color": "#606b79",
+      "italic": true
+    },
+    "commentblock": {
+      "color": "#606b79",
+      "italic": true
+    },
+    "comment_doc": {
+      "color": "#436588",
+      "italic": false
+    },
+    "commentdoc": {
+      "color": "#436588",
+      "italic": false
+    },
+    "commentlinedoc": {
+      "color": "#436588",
+      "italic": true
+    },
+    "comment_question": {
+      "color": "#436588",
+      "italic": true
+    },
+    "comment_warning": {
+      "color": "#975206"
+    },
+    "operator": {
+      "color": "#284260",
+      "normalize": false
+    },
+    "class_name": {
+      "color": "#065f79",
+      "bold": true
+    },
+    "type": {
+      "color": "#065f79"
+    },
+    "modifier": {
+      "color": "#065f79",
+      "italic": true
+    },
+    "type_parameter": {
+      "color": "#0c5e8e",
+      "italic": true
+    },
+    "function_name": {
+      "color": "#633b9e",
+      "bold": false
+    },
+    "dunder_method": {
+      "color": "#633b9e"
+    },
+    "namespace": {
+      "color": "#633b9e"
+    },
+    "variable": {
+      "color": "#182d49"
+    },
+    "special": {
+      "color": "#115fae"
+    },
+    "macro_function": {
+      "color": "#115fae",
+      "bold": true
+    },
+    "preprocessor": {
+      "color": "#115fae"
+    },
+    "directive": {
+      "color": "#115fae"
+    },
+    "define_macro": {
+      "color": "#115fae",
+      "underline": true
+    }
+  }
+}

@@ -6,7 +6,6 @@ import java.io.*
 import java.net.URI
 import java.nio.file.Files
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.*
@@ -30,16 +29,27 @@ internal fun hoverTip(contents:JsonElement?):HoverTip? {
         return fence+language+"\n"+text+"\n"+fence
     }
     val text=if(contents.isJsonArray) contents.asJsonArray.joinToString("\n\n",transform=::part) else part(contents)
-    return text.takeIf { it.isNotBlank() }?.let { HoverTip(it,markdown=markdown) }
+    return text.takeIf { it.isNotBlank() }?.let { HoverTip(it,if(markdown) HoverKind.Markdown else HoverKind.Plain) }
 }
-data class Insert(val at:Int,val text:String)
-data class Analysis(val marks:List<Mark> = emptyList(),val issues:List<Problem> = emptyList(),val hints:List<Insert> = emptyList())
+data class Insert(val at:Int,val text:String,val parameter:Boolean=false)
+// Snapshots use identity. Structural comparisons on the UI thread would force
+// the entire lazy token list to be resolved on every keystroke.
+class Analysis(val marks:List<Mark> = emptyList(),val issues:List<Problem> = emptyList(),val hints:List<Insert> = emptyList()) {
+    fun copy(issues:List<Problem> = this.issues,hints:List<Insert> = this.hints)=Analysis(marks,issues,hints)
+}
 data class Suggestion(
     val name:String,val detail:String,val kind:Int=0,
-    val insert:String=name,val suffix:String="",val match:Int=0
+    val insert:String=name,val suffix:String="",val match:Int=0,
+    val documentation:HoverTip?=null,val resolveItem:JsonObject?=null,val importEdits:List<SourceEdit> = emptyList()
 )
 
-internal fun completionItems(items:JsonArray,prefix:String):List<Suggestion> {
+private fun JsonObject.completionDoc():HoverTip? {
+    val doc=get("documentation") ?: return null
+    return if(doc.isJsonPrimitive) doc.asString.takeIf { it.isNotBlank() }?.let { HoverTip(it) }
+        else hoverTip(doc)
+}
+
+internal fun completionItems(items:JsonArray,prefix:String,resolve:Boolean=false,imports:Document?=null):List<Suggestion> {
     val result=linkedSetOf<Suggestion>()
     for(item in items) {
         if(!item.isJsonObject) continue
@@ -57,7 +67,10 @@ internal fun completionItems(items:JsonArray,prefix:String):List<Suggestion> {
         // The editor requests plain text. Never insert snippet placeholders or the display signature.
         val insert=if(obj.num("insertTextFormat")==2) title else
             obj.obj("textEdit").str("newText").ifEmpty {obj.str("insertText")}.ifEmpty {title}
-        result.add(Suggestion(title,detail,kind,insert,suffix,at))
+        val doc=obj.completionDoc()
+        result.add(Suggestion(title,detail,kind,insert,suffix,at,doc,
+            if(resolve && doc==null) obj else null,
+            imports?.readEdits(obj.array("additionalTextEdits")).orEmpty()))
     }
     // Preserve the server's ranking within each group, including overloads.
     return result.sortedBy { if(it.match==0) 0 else 1 }.take(80)
@@ -67,23 +80,112 @@ data class Location(val file:File?,val row:Int,val col:Int)
 
 private val roles = listOf("keyword","number","string","comment","operator","type","function_name","variable",
     "variable","namespace","define_macro","modifier","type_parameter","self","macro_function")
+
+// Edits are expressed in integers, relative to the previous stream, not to
+// the result of earlier edits. The server may also send an entire replacement.
+internal fun tokenData(previous:IntArray?,reply:JsonObject):IntArray? {
+    if(reply.has("data")) {
+        val data=reply.array("data")
+        return if(data.size()%5==0) IntArray(data.size()) { data[it].asInt } else null
+    }
+    if(previous==null || !reply.has("edits")) return null
+    val edits=reply.array("edits").map { it.asJsonObject }.sortedBy { it.num("start") }
+    if(edits.isEmpty()) return previous
+    var cursor=0
+    var count=previous.size
+    for(edit in edits) {
+        val at=edit.num("start",-1)
+        val removed=edit.num("deleteCount",-1)
+        if(at !in cursor..previous.size || removed !in 0..previous.size-at) return null
+        cursor=at+removed
+        count+=edit.array("data").size()-removed
+    }
+    if(count<0 || count%5!=0) return null
+    val data=IntArray(count)
+    var dest=0
+    cursor=0
+    for(edit in edits) {
+        val at=edit.num("start")
+        previous.copyInto(data,dest,cursor,at)
+        dest+=at-cursor
+        cursor=at+edit.num("deleteCount")
+        for(number in edit.array("data")) data[dest++]=number.asInt
+    }
+    return previous.copyInto(data,dest,cursor)
+}
+
+// Index relative positions on the LSP worker. Resolve roles and create Mark
+// objects only for the slice the editor actually reads. Never retain a Client.
+internal class SemanticMarks(
+    private val raw:IntArray, lines:IntArray, length:Int, private val legend:List<String>,
+    private val docMask:Int, private val warningMask:Int
+) : AbstractList<Mark>() {
+    private val positions=IntArray(raw.size/5)
+    private var validIndices:IntArray?=null
+    override val size:Int
+    init {
+        var line=0
+        var column=0
+        var count=0
+        for(i in raw.indices step 5) {
+            line+=raw[i]
+            column=raw[i+1]+(if(raw[i]==0) column else 0)
+            val from=if(line in lines.indices) lines[line]+column else -1
+            if(from<0 || raw[i+2] !in 1..length-from) {
+                if(validIndices==null) validIndices=IntArray(positions.size) { it*5 }
+                continue
+            }
+            positions[count]=from
+            validIndices?.set(count,i)
+            count++
+        }
+        size=count
+    }
+    override fun get(index:Int):Mark {
+        if(index !in 0 until size) throw IndexOutOfBoundsException(index)
+        val i=validIndices?.get(index) ?: index*5
+        val from=positions[index]
+        val kind=legend.getOrNull(raw[i+3]) ?: "default"
+        val style=when {
+            kind!="comment" -> kind
+            raw[i+4] and docMask!=0 -> "comment_doc"
+            raw[i+4] and warningMask!=0 -> "comment_warning"
+            else -> kind
+        }
+        return Mark(from,from+raw[i+2],style)
+    }
+}
+
+private data class TokenStream(val id:String,val data:IntArray)
 private fun position(line:Int,col:Int) = mapOf("line" to line,"character" to col)
+internal fun lspChange(old:String,new:String):Map<String,Any> {
+    val change=Change.between(old,new)
+    val lines=starts(old)
+    fun at(offset:Int)=lines.line(offset).let { position(it,offset-lines[it]) }
+    return mapOf("text" to change.inserted,"range" to mapOf("start" to at(change.start),"end" to at(change.end)))
+}
 private fun String.cleaned() = replace(Regex("\u001B\\[[0-9;]*[a-zA-Z]"),"")
 
-// One serialized stream. A complete response is consumed even if a newer edit supersedes it.
-private class Client(exe:List<String>, val root:File, val language:String, val scope:CoroutineScope) : AutoCloseable {
+// Writes are serialized. Independent requests can await their own responses concurrently.
+private class Client(exe:List<String>, val root:File, val language:String, val scope:CoroutineScope,options:ServerOptions) : AutoCloseable {
+    private val config=options.configuration()
+    private val initOptions=options.initialization()
     private val process=ProcessBuilder(exe).directory(root).redirectError(ProcessBuilder.Redirect.DISCARD).start()
     private val input=process.inputStream.buffered()
     private val output=process.outputStream.buffered()
-    private var seq=0
+    private val seq=AtomicInteger()
+    private var incremental=false
     private val documents=mutableMapOf<String,String>()
+    private val streams=ConcurrentHashMap<String,TokenStream>()
+    private var tokenDelta=false
     private val openDocs=ConcurrentHashMap<String,Pair<Document,Int>>()
-    private val pending=ConcurrentHashMap<Int,CompletableFuture<JsonElement>>()
+    private val pending=ConcurrentHashMap<Int,CompletableDeferred<JsonElement>>()
     val problems=ConcurrentHashMap<String,List<Problem>>()
     var legend=emptyList<String>()
     var docMask=0
     var warningMask=0
     var inlays=false
+    var resolveCompletion=false
     private fun normalized(s:String) = runCatching { File(URI(s)).absolutePath.lowercase() }.getOrDefault(s)
     fun issues(key:String)=problems[normalized(key)].orEmpty()
     private fun header():String {
@@ -114,17 +216,28 @@ private class Client(exe:List<String>, val root:File, val language:String, val s
     }
     @Synchronized private fun write(json:String) {
         val bytes=json.toByteArray()
-        output.write(("Content-Length: "+bytes.size+"\r\n\r\n").toByteArray())
-        output.write(bytes)
-        output.flush()
+        // A server that stopped reading can fill the pipe before request() reaches await().
+        val watchdog=scope.launch(Dispatchers.IO) { delay(12000);close() }
+        try {
+            output.write(("Content-Length: "+bytes.size+"\r\n\r\n").toByteArray())
+            output.write(bytes)
+            output.flush()
+        } finally { watchdog.cancel() }
     }
-    fun request(name:String,params:Any):JsonElement {
-        val id=++seq
-        val future=CompletableFuture<JsonElement>()
+    suspend fun request(name:String,params:Any):JsonElement {
+        currentCoroutineContext().ensureActive()
+        val id=seq.incrementAndGet()
+        val future=CompletableDeferred<JsonElement>()
         pending[id]=future
         try {
             send(name,params,id)
-            return future.get(12,TimeUnit.SECONDS)
+            return withTimeoutOrNull(12000) { future.await() }
+                ?: throw java.io.IOException("No response to "+name)
+        } catch(e:CancellationException) {
+            if(!future.isCompleted) scope.launch(Dispatchers.IO) {
+                runCatching { send("$/cancelRequest",mapOf("id" to id)) }
+            }
+            throw e
         } finally {pending.remove(id)}
     }
     private fun readMessages() {
@@ -138,7 +251,14 @@ private class Client(exe:List<String>, val root:File, val language:String, val s
                 val p=msg.obj("params")
                 if(msg.has("id")) {
                     val result=if(msg.str("method")=="workspace/configuration")
-                        gson.toJson(List(p.array("items").size()) { JsonObject() }) else "null"
+                        gson.toJson(p.array("items").map { item ->
+                            val section=item.asJsonObject.str("section")
+                            var entry:JsonElement=config
+                            if(section.isNotBlank()) for(part in section.split('.')) {
+                                entry=if(entry.isJsonObject) entry.asJsonObject.get(part) ?: JsonNull.INSTANCE else JsonNull.INSTANCE
+                            }
+                            entry
+                        }) else "null"
                     write("""{"jsonrpc":"2.0","id":${msg.get("id")},"result":$result}""")
                 }
                 if(msg.str("method")!="textDocument/publishDiagnostics") continue
@@ -162,18 +282,23 @@ private class Client(exe:List<String>, val root:File, val language:String, val s
             pending.values.forEach { it.completeExceptionally(e) }
         }
     }
-    fun start() {
+    suspend fun start() {
         kotlin.concurrent.thread(name="Solar-"+language+"-LSP",isDaemon=true) {readMessages()}
-        val capabilities=mapOf("textDocument" to mapOf(
-            "completion" to mapOf("completionItem" to mapOf("snippetSupport" to false,"labelDetailsSupport" to true)),
+        val capabilities=mapOf("workspace" to mapOf("configuration" to true),"textDocument" to mapOf(
+            "completion" to mapOf("completionItem" to mapOf("snippetSupport" to false,"labelDetailsSupport" to true,
+                "documentationFormat" to listOf("markdown","plaintext"),
+                "resolveSupport" to mapOf("properties" to listOf("documentation")))),
             "hover" to mapOf("contentFormat" to listOf("markdown","plaintext")),
-            "semanticTokens" to mapOf("requests" to mapOf("full" to true),"formats" to listOf("relative"),
+            "semanticTokens" to mapOf("requests" to mapOf("full" to mapOf("delta" to true)),"formats" to listOf("relative"),
                 "tokenTypes" to listOf("variable","function","class","type","method","keyword","parameter","property","comment"),
                 "tokenModifiers" to listOf("declaration","definition","static","documentation","warning"))))
         val init=request("initialize",mapOf("processId" to ProcessHandle.current().pid(),
-            "capabilities" to capabilities,"rootUri" to root.toPath().toUri().toASCIIString()))
+            "capabilities" to capabilities,"initializationOptions" to initOptions,"rootUri" to root.toPath().toUri().toASCIIString()))
         val caps=init.asJsonObject.obj("capabilities")
+        incremental=caps.num("textDocumentSync",caps.obj("textDocumentSync").num("change"))==2
         inlays=caps.has("inlayHintProvider")
+        tokenDelta=caps.obj("semanticTokensProvider").obj("full").flag("delta")
+        resolveCompletion=caps.obj("completionProvider").flag("resolveProvider")
         val tokens=caps.obj("semanticTokensProvider").obj("legend")
         val modifiers=tokens.array("tokenModifiers").map { it.asString }
         fun mask(name:String)=modifiers.indexOf(name).let { if(it in 0..30) 1 shl it else 0 }
@@ -190,17 +315,42 @@ private class Client(exe:List<String>, val root:File, val language:String, val s
             }
         }
         send("initialized",JsonObject())
+        if(config.size()>0) send("workspace/didChangeConfiguration",mapOf("settings" to config))
+    }
+    suspend fun semanticTokens(uri:String):IntArray? {
+        if(legend.isEmpty()) return IntArray(0)
+        val param=mapOf("textDocument" to mapOf("uri" to uri))
+        val previous=streams[uri]
+        suspend fun load(delta:Boolean):IntArray? {
+            val reply=if(delta) request("textDocument/semanticTokens/full/delta",
+                param+("previousResultId" to checkNotNull(previous).id))
+                else request("textDocument/semanticTokens/full",param)
+            if(!reply.isJsonObject) return null
+            val obj=reply.asJsonObject
+            val data=tokenData(if(delta) previous?.data else null,obj) ?: return null
+            val id=obj.str("resultId")
+            if(tokenDelta && id.isNotEmpty()) streams[uri]=TokenStream(id,data) else streams.remove(uri)
+            return data
+        }
+        return if(previous!=null) load(true) ?: load(false) else load(false)
+    }
+    fun saved(uri:String) {
+        send("textDocument/didSave",mapOf("textDocument" to mapOf("uri" to uri)))
     }
     fun sync(d:Document,uri:String,s:String,revision:Int) {
-        openDocs[normalized(uri)]=d to revision
-        if (documents[uri]==s) return
+        val key=normalized(uri)
+        val previous=openDocs.put(key,d to revision)
+        if(previous?.first===d && previous.second==revision && documents[uri]==s) return
+        problems.remove(key)
         val doc=mapOf("uri" to uri,"version" to revision)
-        if(uri in documents) send("textDocument/didChange",mapOf("textDocument" to doc,
-            "contentChanges" to listOf(mapOf("text" to s))))
+        val old=documents[uri]
+        if(old!=null) send("textDocument/didChange",mapOf("textDocument" to doc,
+            "contentChanges" to listOf(if(incremental) lspChange(old,s) else mapOf("text" to s))))
         else send("textDocument/didOpen",mapOf("textDocument" to doc+mapOf("languageId" to language,"text" to s)))
         documents[uri]=s
     }
     fun forget(uri:String) {
+        streams.remove(uri)
         if(documents.remove(uri)!=null) send("textDocument/didClose",mapOf("textDocument" to mapOf("uri" to uri)))
         problems.remove(normalized(uri))
         openDocs.remove(normalized(uri))
@@ -212,79 +362,97 @@ private class Client(exe:List<String>, val root:File, val language:String, val s
     }
 }
 
-class LanguageService(private val scope:CoroutineScope,private val prefs:Options,private val language:String) {
+class LanguageService(private val scope:CoroutineScope,private val prefs:Options,private val language:String,
+                      private val command:List<String> = prefs.serverCommand(language)) {
     private val mutex=Mutex()
     @Volatile private var client:Client?=null
     private val epochs=AtomicInteger()
     var state by mutableStateOf("Idle")
     private fun uri(d:Document,root:File)=(d.path ?: root.resolve(".solar-"+d.name)).toPath().toUri().toASCIIString()
-    private suspend fun <T> query(d:Document,root:File,action:(Client,String,String)->T):T? {
+    private suspend fun <T> query(d:Document,root:File,action:suspend (Client,String,String)->T):T? {
         if(!prefs.lsp || language.isEmpty()) return null
         val text=d.text
         val rev=d.revision
         val key=uri(d,root)
         val epoch=epochs.get()
+        var used:Client?=null
         return try {
-            val answer=mutex.withLock {
-                if(epoch!=epochs.get() || rev!=d.revision) return null
-                val timeout=scope.launch(Dispatchers.IO) { delay(12000); client?.close() }
-                try {
-                    withContext(Dispatchers.IO) {
-                        val c=client?.takeIf { it.root==root } ?: Client(prefs.serverCommand(language),root,language,scope).also {
-                            client?.close()
-                            client=it
-                            it.start()
+            val c=mutex.withLock {
+                if(epoch!=epochs.get() || rev!=d.revision || key!=uri(d,root)) return null
+                withContext(Dispatchers.IO) {
+                    val active=client?.takeIf { it.root==root } ?: Client(command,root,language,scope,prefs.server(language)).also {
+                        try {
+                            // Initialization belongs to the project, even when the first hover was cancelled.
+                            withContext(NonCancellable) { it.start() }
+                            if(epoch!=epochs.get()) throw CancellationException()
+                        } catch(t:Throwable) {
+                            it.close()
+                            throw t
                         }
-                        c.sync(d,key,text,rev)
-                        action(c,key,text)
+                        client?.close()
+                        client=it
                     }
-                } finally { timeout.cancel() }
+                    currentCoroutineContext().ensureActive()
+                    used=active
+                    active.sync(d,key,text,rev)
+                    active
+                }
             }
+            if(d.revision!=rev || client!==c) return null
+            val answer=withContext(Dispatchers.IO) { action(c,key,text) }
+            if(client!==c || epoch!=epochs.get()) return null
             state="Ready"
-            answer.takeIf { d.revision==rev && key==uri(d,root) && epoch==epochs.get() }
+            answer.takeIf { d.revision==rev && key==uri(d,root) }
         } catch(e:CancellationException) { throw e }
         catch(e:Exception) {
-            client?.close()
-            client=null
-            state="Offline · "+e.message
+            mutex.withLock {
+                if(epoch==epochs.get() && client===used) {
+                    client?.close()
+                    client=null
+                    state="Offline · "+e.message
+                }
+            }
             null
         }
     }
-    suspend fun analyze(d:Document,root:File) {
-        val result=query(d,root) { c,key,text ->
-            val starts=starts(text)
-            val param=mapOf("textDocument" to mapOf("uri" to key))
-            val raw=if(c.legend.isEmpty()) JsonArray() else c.request("textDocument/semanticTokens/full",param)
-                .takeIf { it.isJsonObject }?.asJsonObject?.array("data") ?: JsonArray()
-            val mapping=if(language=="lumen") roles else c.legend
-            val marks=mutableListOf<Mark>()
-            var line=0
-            var column=0
-            for (i in 0 until raw.size()-4 step 5) {
-                val delta=raw[i].asInt
-                line+=delta
-                column=raw[i+1].asInt+(if(delta==0) column else 0)
-                val from=(starts.getOrNull(line) ?: continue)+column
-                val end=from+raw[i+2].asInt
-                if(from<0 || end !in from+1..text.length) continue
-                val kind=mapping.getOrNull(raw[i+3].asInt) ?: "default"
-                val modifiers=raw[i+4].asInt
-                val style=when {
-                    kind!="comment" -> kind
-                    modifiers and c.docMask!=0 -> "comment_doc"
-                    modifiers and c.warningMask!=0 -> "comment_warning"
-                    else -> kind
-                }
-                marks.add(Mark(from,end,style))
+    suspend fun didSave(d:Document,root:File) {
+        if(d.dirty) return
+        query(d,root) {c,uri,_ -> c.saved(uri)}
+        if(language=="lumen" && !d.dirty) analyze(d,root)
+    }
+    suspend fun rename(d:Document,root:File,name:String):Boolean {
+        val pos=position(d.row,d.col)
+        val result=query(d,root) { c,uri,_ ->
+            val response=c.request("textDocument/rename",mapOf("textDocument" to mapOf("uri" to uri),
+                "position" to pos,"newName" to name))
+            if(!response.isJsonObject) return@query null
+            val obj=response.asJsonObject
+            val changes=obj.obj("changes")
+            val documents=obj.array("documentChanges")
+            when {
+                changes.size()==1 && changes.has(uri) -> changes.array(uri)
+                documents.size()==1 && documents[0].asJsonObject.obj("textDocument").str("uri")==uri ->
+                    documents[0].asJsonObject.array("edits")
+                else -> null
             }
-            val hints=if(!prefs.hints || !c.inlays) emptyList() else c.request("textDocument/inlayHint",param+
+        } ?: return false
+        return d.applyEdits(d.readEdits(result),d.value.selection.end)
+    }
+    suspend fun analyze(d:Document,root:File) {
+        val starts=d.offsets
+        val result=query(d,root) { c,key,text ->
+            val param=mapOf("textDocument" to mapOf("uri" to key))
+            val raw=c.semanticTokens(key) ?: return@query null
+            val mapping=if(language=="lumen") roles else c.legend
+            val marks=SemanticMarks(raw,starts,text.length,mapping,c.docMask,c.warningMask)
+            val hints=if(!prefs.server(language).hints || !c.inlays) emptyList() else c.request("textDocument/inlayHint",param+
                 ("range" to mapOf("start" to position(0,0),"end" to position(starts.lastIndex,text.length-starts.last()))))
                 .let { if(it.isJsonArray)it.asJsonArray else JsonArray() }.mapNotNull {
                     val h=it.asJsonObject
                     val pos=h.obj("position")
                     val at=(starts.getOrNull(pos.num("line")) ?: return@mapNotNull null)+pos.num("character")
                     val label=h.str("label").ifBlank { h.array("label").joinToString("") { it.asJsonObject.str("value") } }
-                    if(at !in 0..text.length || label.isBlank()) null else Insert(at," "+label.trim()+" ")
+                    if(at !in 0..text.length || label.isBlank()) null else Insert(at," "+label.trim()+" ",h.num("kind")==2)
                 }.sortedBy { it.at }
             Analysis(if(language=="lumen") marks else lexical(text)+marks,c.issues(key),hints)
         }
@@ -318,7 +486,31 @@ class LanguageService(private val scope:CoroutineScope,private val prefs:Options
             r.isJsonArray -> r.asJsonArray
             else -> return emptyList()
         }
-        return completionItems(items,d.prefix())
+        val supportsImports=language=="cpp" || language=="c" || language=="python"
+        val choices=completionItems(items,d.prefix(),client?.resolveCompletion==true,d.takeIf { supportsImports })
+        return if(supportsImports && !prefs.server(language).imports) choices.filter { it.importEdits.isEmpty() } else choices
+    }
+    suspend fun documentation(d:Document,root:File,item:Suggestion):HoverTip? {
+        item.documentation?.let { return it }
+        val raw=item.resolveItem ?: return null
+        val start=d.prefixStart()
+        val line=d.offsets.line(start)
+        val startPos=position(line,start-d.offsets[line])
+        var end=d.value.selection.max
+        // Lumen resolves a temporary complete word. Include the suffix when typing mid-identifier.
+        if(d.isLumen) while(end<d.text.length && (d.text[end].isLetterOrDigit() || d.text[end]=='_')) end++
+        return withTimeoutOrNull(2500) {
+            query(d,root) { c,uri,text ->
+                if(!c.resolveCompletion) return@query null
+                val request=if(language=="lumen") raw.deepCopy().apply {
+                    // repStart is an LSP position, prefixLen is a length in the server's UTF-8 buffer.
+                    add("data",gson.toJsonTree(mapOf("uri" to uri,"repStart" to startPos,
+                        "prefixLen" to text.substring(start,end).toByteArray().size)))
+                } else raw
+                c.request("completionItem/resolve",request).takeIf { it.isJsonObject }
+                    ?.asJsonObject?.completionDoc()
+            }
+        }
     }
     fun forget(d:Document) {
         val c=client ?: return
@@ -328,16 +520,28 @@ class LanguageService(private val scope:CoroutineScope,private val prefs:Options
     fun close() { epochs.incrementAndGet(); client?.close(); client=null; state="Idle" }
 }
 
-class Console(private val scope:CoroutineScope) {
+class Console(private val w:Workspace) {
+    private val scope get()=w.scope
     var text by mutableStateOf("")
-    var running by mutableStateOf(false)
+    private var executing by mutableStateOf(false)
+    var session by mutableStateOf<TerminalSession?>(null)
+        private set
+    val running get()=session?.running ?: executing
     @Volatile private var current:Process?=null
     private var generation=0
-    fun start(cmd:List<String>,dir:File) = sequence(listOf(Step.Run(cmd)),dir) {}
+    fun start(cmd:List<String>,interactiveTitle:String?) {
+        if(interactiveTitle==null || w.parent==null) {
+            sequence(listOf(Step.Run(cmd)),w.dir) {}
+            return
+        }
+        dispose()
+        text=""
+        session=TerminalSession(w,interactiveTitle) { cmd }.apply { focus() }
+    }
     fun sequence(steps:List<Step>,dir:File,open:(File)->Unit) {
-        stop()
+        dispose()
         val key=generation
-        running=true
+        executing=true
         text=""
         scope.launch {
             try {
@@ -350,7 +554,7 @@ class Console(private val scope:CoroutineScope) {
                     }
                 }
             } catch(e:IOException) { if(generation==key) text+="\n"+e.message }
-            finally { if(generation==key) { running=false;current=null } }
+            finally { if(generation==key) { executing=false;current=null } }
         }
     }
     private suspend fun execute(step:Step.Run,dir:File,key:Int):Int {
@@ -383,13 +587,19 @@ class Console(private val scope:CoroutineScope) {
     }
     fun stop() {
         generation++
+        session?.stop()
         current?.let { p ->
             p.descendants().use { children -> children.forEach { it.destroyForcibly() } }
             p.destroyForcibly()
             text+="\nStopped"
         }
         current=null
-        running=false
+        executing=false
+    }
+    fun dispose() {
+        stop()
+        session?.dispose()
+        session=null
     }
 }
 

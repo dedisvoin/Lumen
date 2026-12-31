@@ -21,6 +21,7 @@ import androidx.compose.ui.layout.*
 import androidx.compose.ui.platform.*
 import androidx.compose.ui.text.*
 import androidx.compose.ui.text.input.*
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.unit.*
 import androidx.compose.ui.window.Popup
 import kotlinx.coroutines.*
@@ -30,11 +31,17 @@ import org.jetbrains.jewel.ui.component.separator
 import kotlin.math.round
 import kotlin.math.roundToInt
 
+// BasicTextField requests the focused caret again whenever its bounds change.
+// The editor already handles explicit navigation, edits and selection changes.
 @OptIn(ExperimentalFoundationApi::class)
 private object EditorScroll : BringIntoViewSpec {
-    override fun calculateScrollDistance(offset:Float,size:Float,containerSize:Float):Float {
-        if(offset < -10000) println("Native scroll requested "+offset+" size "+size)
-        return 0f
+    override fun calculateScrollDistance(offset:Float,size:Float,containerSize:Float)=0f
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable private fun CodeViewport(modifier:Modifier,content:@Composable BoxScope.()->Unit) {
+    CompositionLocalProvider(LocalBringIntoViewSpec provides EditorScroll) {
+        Box(modifier,propagateMinConstraints=true,content=content)
     }
 }
 
@@ -59,10 +66,12 @@ private fun Modifier.zoomViewport(zoom:Float,frozen:IntSize,wrapWidth:Int) = lay
 }
 
 // Intercept Ctrl+wheel before the nested vertical and horizontal scroll handlers.
-fun Modifier.codeZoom(opts:Options)=onPointerEvent(PointerEventType.Scroll,PointerEventPass.Initial) { event ->
-    if(!event.keyboardModifiers.isCtrlPressed) return@onPointerEvent
+fun Modifier.codeZoom(opts:Options,local:MutableIntState?=null)=onPointerEvent(PointerEventType.Scroll,PointerEventPass.Initial) { event ->
+    if(!opts.wheelZoom || !event.keyboardModifiers.isCtrlPressed) return@onPointerEvent
     val wheel=event.changes.firstOrNull { !it.isConsumed && it.scrollDelta.y!=0f } ?: return@onPointerEvent
-    opts.zoomBy(if(wheel.scrollDelta.y<0f) 1 else -1)
+    val step=if(wheel.scrollDelta.y<0f) 1 else -1
+    if(opts.zoomAll || local==null) opts.zoomBy(step)
+    else local.intValue=(local.intValue+step).coerceIn(8,36)
     event.changes.forEach { it.consume() }
 }
 
@@ -81,14 +90,14 @@ private fun DrawScope.drawBlockCaret(layout:TextLayoutResult,offset:Int,cellWidt
 
 // Measure only the visible logical lines. Slice the document once per viewport,
 // then let TextMeasurer reuse unchanged lines across scrolls and folds.
-private fun DrawScope.drawCodeLines(result:TextLayoutResult,source:AnnotatedString,style:TextStyle,
+private fun DrawScope.drawCodeLines(result:TextLayoutResult,display:Display,style:TextStyle,
                                     measurer:TextMeasurer,first:Int,last:Int) {
-    val text=source.text
+    val text=display.annotated.text
     val from=text.lastIndexOf('\n',result.getLineStart(first)-1)+1
     val limit=result.getLineEnd(last)
     val end=if(limit>from && text[limit-1]=='\n') limit-1
         else text.indexOf('\n',limit).let { if(it<0) text.length else it }
-    val block=source.subSequence(from,end)
+    val block=display.section(from,end)
     val constraints=Constraints(maxWidth=result.layoutInput.constraints.maxWidth)
     var start=from
     while(start<end) {
@@ -96,10 +105,53 @@ private fun DrawScope.drawCodeLines(result:TextLayoutResult,source:AnnotatedStri
         if(stop>start) {
             val row=block.subSequence(start-from,stop-from)
             val line=measurer.measure(row,style,constraints=constraints)
-            val top=result.getLineTop(result.getLineForOffset(start))
+            // A standalone paragraph can have different leading from a line in
+            // the field. Keep its glyphs on the field's baseline, including inlays.
+            val top=result.getLineBaseline(result.getLineForOffset(start))-line.firstBaseline
             drawText(line,topLeft=Offset(0f,top))
         }
         start=stop+1
+    }
+}
+
+// Draw in the same coordinate system as the glyphs. The viewport applies
+// scrolling and zoom exactly once, without changing text layout or caret offsets.
+private fun DrawScope.drawLenses(layout:TextLayoutResult,display:Display,p:Palette,style:TextStyle,
+                                 measurer:TextMeasurer,first:Int,last:Int,right:Float,wrap:Boolean) {
+    if(display.lenses.isEmpty()) return
+    val text=display.annotated.text
+    var start=layout.getLineStart(first)
+    if(wrap) start=text.lastIndexOf('\n',start-1)+1
+    val ratio=.82f
+    for(line in first..last) {
+        val offset=layout.getLineStart(line)
+        if(!wrap || offset==0 || text[offset-1]=='\n') start=offset
+        val issues=display.lenses[start] ?: continue
+        val top=layout.getLineTop(line)
+        val bottom=layout.getLineBottom(line)
+        val tint=if(issues.first().warning) p.warn else p.red
+        drawRect(tint.copy(alpha=.11f),Offset(0f,top),Size(size.width,bottom-top))
+
+        // Only the last visual fragment has room after the logical line.
+        if(wrap && line+1<layout.lineCount && text.getOrNull(layout.getLineStart(line+1)-1)!='\n') continue
+        var left=layout.getLineRight(line)+style.fontSize.toPx()
+        val gap=12.dp.toPx()
+        val limit=right-if(line==first) 48.dp.toPx() else gap
+        val center=(top+bottom)*.5f
+        val baseline=center+(layout.getLineBaseline(line)-center)*ratio
+        for((index,issue) in issues.withIndex()) {
+            val remaining=issues.size-index
+            val width=((limit-left-gap*(remaining-1))/remaining).toInt()
+            if(width<style.fontSize.toPx()) break
+            val message=issue.message.trimStart().substringBefore('\n').trimEnd().take(240)
+            val label=measurer.measure(message,
+                TextStyle(fontFamily=style.fontFamily,fontSize=style.fontSize*ratio),
+                maxLines=1,overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                constraints=Constraints(maxWidth=width))
+            drawText(label,color=(if(issue.warning) p.warn else p.red).copy(.9f),
+                topLeft=Offset(left,baseline-label.firstBaseline))
+            left+=label.size.width+gap
+        }
     }
 }
 
@@ -145,17 +197,23 @@ fun Workspace.navigate(d:Document,offset:Int=d.value.selection.end) {
         if(d.revision!=revision || d.path!=path || root!=dir || (d!==active && d !in floating)) return@launch
         when {
             dest==null -> status="No definition found"
-            dest.file==null -> d.goto(dest.row,dest.col)
-            else -> open(dest.file,dest.row,dest.col)
+            else -> visitDefinition(d,offset,dest)
         }
     }
 }
 
 private fun Workspace.handle(d:Document,e:KeyEvent):Boolean {
+    // Compose Desktop maps AWT KEY_TYPED (the character after keyboard layout
+    // and modifiers) to Unknown. Keep paste, IME composition and key presses separate.
+    if(e.type==KeyEventType.Unknown) {
+        return prefs.autoPairs && d.value.composition==null && !e.isMetaPressed &&
+            (!e.isCtrlPressed || e.isAltPressed) && d.typePair(e.utf16CodePoint.toChar())
+    }
     if(e.type!=KeyEventType.KeyDown) return false
     val has=d.proposals.isNotEmpty()
-    val pos=d.value.selection.min
     when {
+        e.key==Key.Backspace && prefs.autoPairs && !e.isCtrlPressed && !e.isAltPressed &&
+            !e.isMetaPressed && d.value.composition==null -> return d.eraseEmptyPair()
         e.isCtrlPressed && e.key==Key.Spacebar -> d.suggestAt=d.value.selection.end
         e.key==Key.Escape -> { d.dismissCompletion();d.tip=null }
         has && e.key==Key.DirectionDown -> d.chosen=(d.chosen+1)%d.proposals.size
@@ -166,49 +224,48 @@ private fun Workspace.handle(d:Document,e:KeyEvent):Boolean {
             d.complete(d.proposals[d.chosen],replaceWord=e.key==Key.Tab)
         e.key==Key.Tab && !e.isCtrlPressed -> {
             val spaces=" ".repeat(prefs.tabSize)
-            if(e.isShiftPressed || !d.value.selection.collapsed) {
-                val first=d.offsets[d.offsets.line(pos)]
-                val last=d.text.indexOf('\n',d.value.selection.max).let { if(it<0)d.text.length else it }
-                val lines=d.text.substring(first,last).lines().joinToString("\n") {
-                    if(e.isShiftPressed) it.drop(it.takeWhile { c -> c==' ' }.length.coerceAtMost(prefs.tabSize)).removePrefix("\t")
-                    else spaces+it
-                }
-                d.replace(lines,first,last)
-                d.jump(first,first+lines.length)
-            } else d.replace(spaces)
+            if(e.isShiftPressed || !d.value.selection.collapsed) d.indentLines(prefs.tabSize,e.isShiftPressed)
+            else d.replace(spaces)
         }
-        e.key==Key.Enter && prefs.indent -> {
-            val line=d.text.substring(d.offsets[d.offsets.line(pos)],pos)
-            d.replace("\n"+line.takeWhile { it==' ' || it=='\t' }+
-                if(line.trimEnd().endsWith("{")) " ".repeat(prefs.tabSize) else "")
-        }
-        e.isCtrlPressed && e.key==Key.Slash -> {
-            val a=d.offsets[d.row]
-            val marker=if(d.name.endsWith(".py")) "# " else "// "
-            if(d.text.startsWith(marker,a)) d.replace("",a,a+marker.length) else d.replace(marker,a,a)
-        }
+        (e.key==Key.Enter || e.key==Key.NumPadEnter) && prefs.indent -> d.insertIndentedLine(prefs.tabSize)
+        e.isCtrlPressed && e.key==Key.Slash -> d.toggleComments()
         e.isCtrlPressed && e.key==Key.Z -> d.history(!e.isShiftPressed)
         e.isCtrlPressed && e.key==Key.Y -> d.history(false)
-        e.key==Key.F12 -> navigate(d)
-        e.key==Key.F2 -> d.bookmark()
         else -> return false
     }
     return true
 }
 
-@OptIn(ExperimentalFoundationApi::class)
-@Composable fun Editor(w:Workspace,d:Document,query:String="",secondary:Boolean=false,detached:Boolean=false) = key(d) {
+// Moving a tab to another branch recreates its composable. The scroll state
+// travels with the document, while a detached window gets an independent view.
+internal class EditorViewState {
+    private var sizeKey:Triple<Int,Int,Boolean>?=null
+    private var zoomSize=mutableIntStateOf(0)
+    fun fontSize(opts:Options):MutableIntState {
+        val key=Triple(opts.size,opts.zoomGeneration,opts.zoomAll)
+        if(sizeKey!=key) {
+            sizeKey=key
+            zoomSize=mutableIntStateOf(opts.size)
+        }
+        return zoomSize
+    }
+    val x=ScrollState(0)
+    val y=ScrollState(0)
+    var lastNavigation:Triple<Int,Int,Int>?=null
+}
+
+@Composable fun Editor(w:Workspace,d:Document,query:String="",detached:Boolean=false) = key(d) {
     val opts=w.prefs
+    val server=opts.server(d.language)
     val p=opts.colors
     val focus=remember { FocusRequester() }
-    val y=rememberScrollState(d.scrollY)
-    if(System.getenv("SOLAR_TEST_FOLD")!=null) LaunchedEffect(y) {
-        snapshotFlow { Pair(y.value,y.maxValue) }.collect { println("scroll "+it) }
-    }
-    val x=rememberScrollState(d.scrollX)
+    val view=if(detached) remember { EditorViewState() } else d.view
+    val y=view.y
+    val x=view.x
     val density=LocalDensity.current
     val large=d.text.length>=50_000 || d.offsets.size>=1500
-    val targetSize=opts.size
+    val localSize=view.fontSize(opts)
+    val targetSize=if(opts.zoomAll) opts.size else localSize.intValue
     var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
     var reflowAnchor by remember(d.revision,d.reveal,opts.wrap,d.collapsed) { mutableStateOf<Int?>(null) }
     fun firstVisibleOffset()=layout?.let { it.getLineStart(it.getLineForVerticalPosition(y.value.toFloat())) }
@@ -228,7 +285,7 @@ private fun Workspace.handle(d:Document,e:KeyEvent):Boolean {
         }
     }
     val zoom=targetSize.toFloat()/size
-    val height=size+4+opts.spacing
+    val height=opts.codeLineHeight(size)
     val lineHeight=with(density){height.sp.toPx()}
     var focused by remember { mutableStateOf(false) }
     var cursor by remember { mutableStateOf<Offset?>(null) }
@@ -237,22 +294,29 @@ private fun Workspace.handle(d:Document,e:KeyEvent):Boolean {
     var context by remember { mutableStateOf<IntOffset?>(null) }
     var viewport by remember { mutableStateOf(IntSize.Zero) }
     val viewportHeight by remember { derivedStateOf { viewport.height } }
-    val folds=remember(d.revision) { braces(d.text,d.offsets) }
-    val byRow=remember(folds) { folds.keys.associateBy { d.offsets.line(it) } }
-    val marks=remember(d.revision,d.analysis.marks) { d.analysis.marks.ifEmpty { lexical(d.text) } }
-    val viewportColors=large && d.value.composition==null
-    val display=remember(d.revision,p,d.analysis,opts.hints,d.collapsed,query,viewportColors) {
-        Display(d.text,p,d.offsets,d.analysis,opts.hints,folds,d.collapsed,query,viewportColors,marks)
+    val local=remember(d.revision) { d.syntax.get(d.text,d.offsets) }
+    val folds=local.folds
+    val byRow=remember(local) { folds.keys.associateBy { d.offsets.line(it) } }
+    val analysis=d.analysis
+    val marks=analysis.marks.ifEmpty { local.marks }
+    val hints=if(server.hints) analysis.hints else emptyList()
+    val projection=remember(d,d.revision,hints,d.collapsed) {
+        TextProjection(d.text,d.offsets,hints,folds,d.collapsed)
+    }
+    val viewportColors=(large || d.isLumen) && d.value.composition==null
+    val display=remember(projection,p,analysis,query,viewportColors,server.lens,opts.underline,d.language) {
+        Display(d.text,p,d.offsets,if(server.lens) analysis else analysis.copy(issues=emptyList()),
+            server.hints,folds,d.collapsed,query,viewportColors,marks,opts.underline && (d.language=="cpp" || d.language=="c"),
+            projection,orderedMarks=d.isLumen || analysis.marks.isEmpty())
     }
     val visible=display.visibleRows
-    val warningRows=remember(d.analysis.issues) {
-        d.analysis.issues.groupBy { it.row }.filterValues { issues -> issues.all { it.warning } }.keys
-    }
-    val style=TextStyle(color=p.fg,fontFamily=codeFont,fontSize=size.sp,lineHeight=height.sp)
-    val measurer=rememberTextMeasurer(cacheSize=if(large) 160 else 8)
+    val style=TextStyle(color=p.fg,fontFamily=codeFont,fontSize=size.sp,lineHeight=height.sp,
+        lineHeightStyle=LineHeightStyle(LineHeightStyle.Alignment.Center,LineHeightStyle.Trim.None))
+    val measurer=rememberTextMeasurer(cacheSize=if(viewportColors) 160 else 8)
     val cellWidth=remember(measurer,style) { measurer.measure("0",style).getBoundingBox(0).width }
     val digitWidth=maxOf(10.dp,with(density) { (cellWidth*zoom).toDp() })
-    val gutter=if(opts.lines) 42.dp+digitWidth*d.offsets.size.toString().length else 26.dp
+    val margin=if(opts.foldMargin) 24.dp else 8.dp
+    val gutter=margin+if(opts.lines) 18.dp+digitWidth*d.offsets.size.toString().length else 2.dp
     val showCaret=focused && LocalWindowInfo.current.isWindowFocused && d.value.selection.collapsed && context==null
     var blinkOn by remember { mutableStateOf(true) }
     LaunchedEffect(showCaret,d.value.selection,d.revision) {
@@ -280,12 +344,15 @@ private fun Workspace.handle(d:Document,e:KeyEvent):Boolean {
     fun caret()=layout?.takeIf { it.layoutInput.text.text==display.annotated.text }
         ?.getCursorRect(display.originalToTransformed(d.value.selection.end))
     val focusManager=LocalFocusManager.current
-    LaunchedEffect(d.focus,w.settings) {
-        if(!detached && w.settings && focused) focusManager.clearFocus()
-        else if(!detached && !w.settings && w.active===d && !w.search && !w.finder) focus.requestFocus()
+    LaunchedEffect(d.focus,w.settings,w.active==null) {
+        if(!detached && (w.settings || w.active==null) && focused) focusManager.clearFocus()
+        else if(!detached && !w.settings && w.active===d && !w.search && !w.finder && w.terminal.focusTarget==null) focus.requestFocus()
     }
-    DisposableEffect(Unit) { onDispose { d.scrollY=y.value;d.scrollX=x.value } }
-    LaunchedEffect(d.revision,d.path,opts.lsp,opts.hints,w.dir) {
+    LaunchedEffect(opts.foldMargin) { if(!opts.foldMargin) d.collapsed=emptySet() }
+    LaunchedEffect(d.revision,d.path?.path,opts.lsp,w.serverGeneration,w.dir,server.checkDelay) {
+        if(d.language=="lisp" && opts.lsp) {delay(server.checkDelay.toLong());w.checkLisp(d,false)}
+    }
+    LaunchedEffect(d.revision,d.path?.path,opts.lsp,server.hints,w.dir,w.serverGeneration) {
         if(d.language.isNotEmpty() && opts.lsp) { delay(190);w.service(d).analyze(d,w.dir) }
         else d.analysis=Analysis()
     }
@@ -307,13 +374,15 @@ private fun Workspace.handle(d:Document,e:KeyEvent):Boolean {
         d.proposals=if(path!=null) choices else choices.filterNot { it.insert==prefix && d.value.selection.collapsed && !suffix }
         d.chosen=if(selected==null) 0 else d.proposals.indexOf(selected).coerceAtLeast(0)
     }
-    LaunchedEffect(cursor,d.revision,opts.hover,display,x.value,y.value,overDocs,ctrl) {
+    val completing=d.proposals.isNotEmpty()
+    LaunchedEffect(cursor,d.revision,server.hover,display,x.value,y.value,overDocs,ctrl,completing) {
+        if(completing) { d.tip=null;return@LaunchedEffect }
         // Keep the popup stationary while the pointer crosses the gap to scroll or copy text.
         if(overDocs) return@LaunchedEffect
-        if(d.tip?.markdown==true) delay(180)
+        if(d.tip?.kind==HoverKind.Markdown) delay(180)
         d.tip=null
         val pt=cursor ?: return@LaunchedEffect
-        if(ctrl || !opts.hover || d.language.isEmpty()) return@LaunchedEffect
+        if(ctrl || !server.hover || d.language.isEmpty()) return@LaunchedEffect
         delay(450)
         val result=layout?.takeIf { it.layoutInput.text==display.fieldText } ?: return@LaunchedEffect
         val glyph=result.glyphAt(pt) ?: run {
@@ -324,7 +393,7 @@ private fun Workspace.handle(d:Document,e:KeyEvent):Boolean {
         }
         val offset=display.transformedToOriginal(glyph)
         val issue=display.issueAt(glyph)
-        val tip=if(issue!=null) HoverTip(issue.message,error=!issue.warning)
+        val tip=if(issue!=null) HoverTip(issue.message,if(issue.warning) HoverKind.Warning else HoverKind.Error)
                 else w.service(d).hover(d,w.dir,offset)
         if(isActive) {
             tipAnchor=pt
@@ -341,14 +410,13 @@ private fun Workspace.handle(d:Document,e:KeyEvent):Boolean {
     var foldAnchor by remember(d.revision,d.reveal,caretOffset) { mutableStateOf<Pair<Int,Int>?>(null) }
     // A single navigation/edit can produce several layouts (folds, then LSP inlays).
     // Only the first matching layout should scroll to the requested caret.
-    var revealPending by remember(d.revision,d.reveal,caretOffset) { mutableStateOf(true) }
-    LaunchedEffect(d.revision,d.reveal,layout,caretOffset,viewportHeight>0) {
-        if(System.getenv("SOLAR_TEST_FOLD")!=null) println("layout "+y.value+" offset "+caretOffset+" pending "+revealPending+" anchor "+foldAnchor)
+    val navigation=Triple(d.revision,d.reveal,caretOffset)
+    LaunchedEffect(navigation,layout,viewportHeight>0) {
         val result=layout ?: return@LaunchedEffect
         if(viewport.height<=0 || result.layoutInput.text!=display.fieldText) return@LaunchedEffect
         foldAnchor?.let { (offset,screenY) ->
             foldAnchor=null
-            revealPending=false
+            view.lastNavigation=navigation
             val line=result.getLineForOffset(display.originalToTransformed(offset))
             val target=result.getLineTop(line).roundToInt()-screenY
             if(target!=y.value) y.scrollTo(target)
@@ -361,18 +429,17 @@ private fun Workspace.handle(d:Document,e:KeyEvent):Boolean {
             y.scrollTo(result.getLineTop(line).roundToInt())
             return@LaunchedEffect
         }
-        if(!revealPending) return@LaunchedEffect
-        revealPending=false
+        if(view.lastNavigation==navigation) return@LaunchedEffect
+        view.lastNavigation=navigation
         val r=result.getCursorRect(display.originalToTransformed(caretOffset))
         val h=viewport.height-lineHeight
         if(r.top<y.value+(if(stickyRow!=null) lineHeight else 0f) || r.bottom>y.value+h) y.scrollTo((r.top-h*.4f).toInt().coerceAtLeast(0))
         if(!opts.wrap && (r.left<x.value || r.right>x.value+viewport.width-36))
             x.scrollTo((r.left-viewport.width*.55f).toInt().coerceAtLeast(0))
     }
-    CompositionLocalProvider(LocalTextSelectionColors provides TextSelectionColors(p.accent,p.selection),
-        LocalBringIntoViewSpec provides EditorScroll) {
-        CompletionHost(d,opts,focused && context==null,layout,display,gutter,cellWidth,x,y,zoom) {
-            Row(Modifier.fillMaxSize().codeZoom(opts).background(p.bg).padding(top=7.dp)) {
+    CompositionLocalProvider(LocalTextSelectionColors provides TextSelectionColors(p.accent,p.selection)) {
+        CompletionHost(w,d,focused && context==null,layout,display,gutter,cellWidth,x,y,zoom,targetSize) {
+            Row(Modifier.fillMaxSize().codeZoom(opts,localSize).background(p.bg).padding(top=7.dp)) {
                 Box(Modifier.width(gutter).fillMaxHeight().clipToBounds()) {
                     val top=y.value
                     // onTextLayout follows composition. Keep using the last measured
@@ -396,8 +463,7 @@ private fun Workspace.handle(d:Document,e:KeyEvent):Boolean {
                             .height(with(density){(rowHeight*zoom).toDp()}),verticalAlignment=Alignment.CenterVertically) {
                             if(opts.lines) {
                                 Box(Modifier.width(10.dp)) {
-                                    if(mark || row in warningRows) Box(Modifier.size(7.dp).background(
-                                        if(mark) p.accent else p.warn,
+                                    if(mark) Box(Modifier.size(7.dp).background(p.accent,
                                         androidx.compose.foundation.shape.CircleShape))
                                 }
                                 Text((row+1).toString(),Modifier.weight(1f).clickable {
@@ -405,8 +471,8 @@ private fun Workspace.handle(d:Document,e:KeyEvent):Boolean {
                                 },color=if(row==d.row)p.fg else p.muted,fontSize=(targetSize-1).sp,fontFamily=codeFont,
                                     textAlign=androidx.compose.ui.text.style.TextAlign.End)
                             }
-                            val brace=byRow[row]
-                            Box(Modifier.width(24.dp).fillMaxHeight().then(if(brace!=null) Modifier.testTag("fold:"+row)
+                            val brace=if(opts.foldMargin) byRow[row] else null
+                            Box(Modifier.width(margin).fillMaxHeight().then(if(brace!=null) Modifier.testTag("fold:"+row)
                                 .focusProperties { canFocus=false }.clickable {
                                     foldAnchor=d.offsets[row] to (py.roundToInt()-top)
                                     d.collapsed=if(brace in d.collapsed)d.collapsed-brace else d.collapsed+brace
@@ -417,7 +483,7 @@ private fun Workspace.handle(d:Document,e:KeyEvent):Boolean {
                     }
                     if(stickyRow!=null) {
                         Box(Modifier.fillMaxWidth().height(height.dp*zoom).background(p.bg).clickable {d.goto(stickyRow)}) {
-                            Text((stickyRow+1).toString(),Modifier.align(Alignment.CenterEnd).padding(end=24.dp),
+                            if(opts.lines) Text((stickyRow+1).toString(),Modifier.align(Alignment.CenterEnd).padding(end=margin),
                                 color=p.muted,fontSize=(targetSize-1).sp,fontFamily=codeFont)
                             Box(Modifier.fillMaxWidth().height(1.dp).background(p.line).align(Alignment.BottomCenter))
                         }
@@ -444,8 +510,8 @@ private fun Workspace.handle(d:Document,e:KeyEvent):Boolean {
                     val frozen=if(opts.wrap && zoom!=1f) viewport else IntSize.Zero
                     val scale=if(large || opts.wrap) Modifier.zoomViewport(zoom,frozen,wrapWidth) else Modifier
                     val codeScroll=if(opts.wrap) Modifier.fillMaxWidth() else Modifier.horizontalScroll(x)
-                    Box(Modifier.fillMaxSize().then(resize).then(scale).onSizeChanged { viewport=it }.verticalScroll(y).then(codeScroll),
-                        propagateMinConstraints=true) {
+                    CodeViewport(Modifier.fillMaxSize().then(resize).then(scale).onSizeChanged { viewport=it }
+                        .verticalScroll(y).then(codeScroll)) {
                         BasicTextField(value=d.value,onValueChange=d::onEditorInput,
                             textStyle=if(viewportColors) style.copy(color=Color.Transparent) else style,
                             visualTransformation=display.transformation,
@@ -457,8 +523,9 @@ private fun Workspace.handle(d:Document,e:KeyEvent):Boolean {
                                 if(focused && !it.isFocused) d.dismissCompletion()
                                 focused=it.isFocused
                                 if(focused) {
-                                    w.focused=d
-                                    if(!detached && w.settingsInSide) w.settings=false
+                                    // Reparenting a Swing terminal briefly returns focus to Skia.
+                                    // Only an explicit editor press may cancel that pending transfer.
+                                    if(!detached && w.terminal.focusTarget==null) w.focusEditor(d)
                                 }
                             }.onPreviewKeyEvent { w.handle(d,it) }
                                 .pointerHoverIcon(if(link) PointerIcon.Hand else PointerIcon.Text,overrideDescendants=link)
@@ -468,6 +535,7 @@ private fun Workspace.handle(d:Document,e:KeyEvent):Boolean {
                                 // Intercept navigation before BasicTextField changes the selection.
                                 .onPointerEvent(PointerEventType.Press,PointerEventPass.Initial) { event ->
                                     if(event.button==PointerButton.Primary) {
+                                        if(!detached) w.focusEditor(d)
                                         d.dismissCompletion()
                                         if(event.keyboardModifiers.isCtrlPressed) {
                                             val change=event.changes.first()
@@ -499,10 +567,30 @@ private fun Workspace.handle(d:Document,e:KeyEvent):Boolean {
                                     } else {
                                         val first=result.getLineForVerticalPosition(y.value.toFloat())
                                         val last=result.getLineForVerticalPosition((y.value+viewport.height).toFloat())
+                                        val right=viewport.width.toFloat()+(if(opts.wrap) 0 else x.value)
+                                        drawLenses(result,display,p,style,measurer,first,last,right,opts.wrap)
                                         val text=display.annotated.text
                                         for(line in first..last) {
                                             val start=result.getLineStart(line)
                                             val stop=result.getLineEnd(line)
+                                            if(opts.whitespace) {
+                                                val left=x.value.toFloat()
+                                                val mid=(result.getLineTop(line)+result.getLineBottom(line))/2
+                                                val a=maxOf(start,result.getOffsetForPosition(Offset(left,mid))-1)
+                                                val b=minOf(stop,result.getOffsetForPosition(Offset(left+viewport.width/zoom,mid))+2)
+                                                for(j in a until b) {
+                                                    if(text[j]!=' ' && text[j]!='\t') continue
+                                                    val box=result.getBoundingBox(j)
+                                                    val ink=p.muted.copy(.52f)
+                                                    if(text[j]==' ') drawCircle(ink,1.dp.toPx(),box.center)
+                                                    else {
+                                                        val tip=Offset(box.right-2,mid)
+                                                        drawLine(ink,Offset(box.left+2,mid),tip)
+                                                        drawLine(ink,tip,tip-Offset(3f,3f))
+                                                        drawLine(ink,tip,tip-Offset(3f,-3f))
+                                                    }
+                                                }
+                                            }
                                             var i=start
                                             var depth=0
                                             while(i<stop && depth<80) {
@@ -520,8 +608,11 @@ private fun Workspace.handle(d:Document,e:KeyEvent):Boolean {
                                         }
                                         val from=result.getLineStart(first)
                                         val end=result.getLineEnd(last)
-                                        for(span in display.inlineSpans) {
-                                            if(span.last<from) continue
+                                        val spans=display.inlineSpans
+                                        val spanIndex=spans.binarySearchBy(from) { it.last }
+                                        var nextSpan=if(spanIndex<0) -spanIndex-1 else spanIndex
+                                        while(nextSpan<spans.size) {
+                                            val span=spans[nextSpan++]
                                             if(span.first>=end) break
                                             val a=result.getBoundingBox(span.first)
                                             val b=result.getBoundingBox(span.last)
@@ -532,7 +623,7 @@ private fun Workspace.handle(d:Document,e:KeyEvent):Boolean {
                                         }
                                         if(viewportColors) {
                                             if(!d.value.selection.collapsed) drawContent()
-                                            drawCodeLines(result,display.annotated,style,measurer,first,last)
+                                            drawCodeLines(result,display,style,measurer,first,last)
                                         } else drawContent()
                                         if(showCaret && blinkOn)
                                             drawBlockCaret(result,display.originalToTransformed(d.value.selection.end),cellWidth)
@@ -544,7 +635,7 @@ private fun Workspace.handle(d:Document,e:KeyEvent):Boolean {
                         val from=display.originalToTransformed(d.offsets[stickyRow])
                         val until=display.originalToTransformed(d.offsets[stickyRow+1]-1)
                         Box(Modifier.fillMaxWidth().height(height.dp*zoom).background(p.bg).clickable {d.goto(stickyRow)}) {
-                            Text(display.annotated.subSequence(from,until),Modifier.offset {IntOffset((-x.value*zoom).roundToInt(),0)},
+                            Text(display.section(from,until),Modifier.offset {IntOffset((-x.value*zoom).roundToInt(),0)},
                                 style=style.copy(fontSize=targetSize.sp,lineHeight=(height*zoom).sp),softWrap=false,maxLines=1)
                             Box(Modifier.fillMaxWidth().height(1.dp).background(p.line).align(Alignment.BottomCenter))
                         }
@@ -559,25 +650,29 @@ private fun Workspace.handle(d:Document,e:KeyEvent):Boolean {
                             }
                         }
                     }
-                    VerticalScrollbar(rememberScrollbarAdapter(y),Modifier.align(Alignment.CenterEnd).fillMaxHeight())
-                    if(!opts.wrap) HorizontalScrollbar(rememberScrollbarAdapter(x),Modifier.align(Alignment.BottomCenter).fillMaxWidth())
+                    EditorScrollbars(opts,x,y)
                     val tip=d.tip
                     val pt=tipAnchor
                     if(d.proposals.isEmpty() && tip!=null && pt!=null && context==null) {
                         Popup(offset=IntOffset(((pt.x-x.value)*zoom).roundToInt(),((pt.y-y.value)*zoom).roundToInt()+22),
                             onDismissRequest={d.tip=null}) {
-                            if(tip.markdown) {
+                            if(tip.kind==HoverKind.Markdown) {
                                 DisposableEffect(Unit) { onDispose { overDocs=false } }
                                 Box(Modifier.onPointerEvent(PointerEventType.Enter) { overDocs=true }
                                     .onPointerEvent(PointerEventType.Move,PointerEventPass.Initial) { overDocs=true }
                                     .onPointerEvent(PointerEventType.Exit) { overDocs=false }) {
                                     HoverDocs(tip.text,p,d.isLumen)
                                 }
-                            } else CardPanel(Modifier.widthIn(max=485.dp),
-                                background=if(tip.error) p.errorBackground else palette.panel,
-                                border=if(tip.error) p.red else palette.line) {
-                                Text(tip.text,Modifier.padding(7.dp),fontFamily=codeFont,
-                                    color=if(tip.error) p.errorText else p.fg,maxLines=14)
+                            } else {
+                                val colors=when(tip.kind) {
+                                    HoverKind.Warning -> p.warningHover
+                                    HoverKind.Error -> p.errorHover
+                                    else -> p.plainHover
+                                }
+                                CardPanel(Modifier.widthIn(max=485.dp).testTag("hover-message"),
+                                    background=colors.background,border=colors.border) {
+                                    Text(tip.text,Modifier.padding(7.dp),fontFamily=codeFont,color=colors.text,maxLines=14)
+                                }
                             }
                         }
                     }
@@ -599,9 +694,9 @@ private fun Workspace.handle(d:Document,e:KeyEvent):Boolean {
                                 command("Paste","Ctrl+V") { runCatching { d.replace(clip.getData(java.awt.datatransfer.DataFlavor.stringFlavor) as String) };context=null }
                                 command("Select all","Ctrl+A") { d.jump(0,d.text.length);context=null }
                                 separator()
-                                command("Toggle bookmark","F2") { d.bookmark();context=null }
-                                if(d.language.isNotEmpty()) command("Go to definition","F12") { w.navigate(d);context=null }
-                                if(!secondary) {
+                                command("Toggle bookmark",w.prefs.keyLabel("bookmarks.toggle")) { d.bookmark();context=null }
+                                if(d.language.isNotEmpty()) command("Go to definition",w.prefs.keyLabel("view.goto_definition")) { w.navigate(d);context=null }
+                                if(!detached) {
                                     command("Open CodeSnap") { w.preview(Extra.Snap);context=null }
                                     if(d.isLumen) command("Show C++ for line") { w.preview(Extra.Cpp);context=null }
                                 }
@@ -612,4 +707,23 @@ private fun Workspace.handle(d:Document,e:KeyEvent):Boolean {
             }
         }
     }
+}
+
+@Composable private fun BoxScope.EditorScrollbars(opts:Options,x:ScrollState,y:ScrollState) {
+    var visible by remember { mutableStateOf(true) }
+    var over by remember { mutableStateOf(false) }
+    LaunchedEffect(opts.hideBars,opts.barDelay,over,opts.wrap) {
+        visible=true
+        if(!opts.hideBars || over) return@LaunchedEffect
+        snapshotFlow { Triple(x.value,y.value,x.isScrollInProgress || y.isScrollInProgress) }.collectLatest {
+            visible=true
+            if(!it.third) { delay(opts.barDelay.toLong());visible=false }
+        }
+    }
+    val opacity by androidx.compose.animation.core.animateFloatAsState(if(visible) 1f else 0f,
+        androidx.compose.animation.core.tween(if(visible || !opts.fadeBars) 0 else 210))
+    val bar=Modifier.onPointerEvent(PointerEventType.Enter) {over=true}
+        .onPointerEvent(PointerEventType.Exit) {over=false}.graphicsLayer { alpha=opacity }
+    VerticalScrollbar(rememberScrollbarAdapter(y),Modifier.align(Alignment.CenterEnd).fillMaxHeight().then(bar))
+    if(!opts.wrap) HorizontalScrollbar(rememberScrollbarAdapter(x),Modifier.align(Alignment.BottomCenter).fillMaxWidth().then(bar))
 }

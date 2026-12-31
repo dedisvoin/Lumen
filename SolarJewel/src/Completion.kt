@@ -20,7 +20,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import org.jetbrains.jewel.ui.component.Text
 
-private val menuShape=RoundedCornerShape(8.dp)
 private val tips=listOf(
     "Enter inserts, Tab replaces",
     "↑ and ↓ to select",
@@ -34,12 +33,13 @@ private val detailGap=16.dp
 // Keep the menu in the editor layer so its position follows scrolling, folding
 // and inlay hints, without taking text input away from the editor.
 @Composable fun CompletionHost(
-    d:Document,opts:Options,active:Boolean,layout:TextLayoutResult?,display:Display,
-    gutter:Dp,cellWidth:Float,x:ScrollState,y:ScrollState,zoom:Float,content:@Composable ()->Unit
+    w:Workspace,d:Document,active:Boolean,layout:TextLayoutResult?,display:Display,
+    gutter:Dp,cellWidth:Float,x:ScrollState,y:ScrollState,zoom:Float,targetSize:Int,content:@Composable ()->Unit
 ) {
     Box(Modifier.fillMaxSize()) {
         content()
         if(!active || d.proposals.isEmpty() || layout==null || layout.layoutInput.text.text!=display.annotated.text) return@Box
+        val opts=w.prefs
         val caret=layout.getCursorRect(display.originalToTransformed(d.value.selection.end))
         val start=layout.getCursorRect(display.originalToTransformed(d.prefixStart()))
         val anchor=if(start.top==caret.top) start.left else caret.left
@@ -47,8 +47,8 @@ private val detailGap=16.dp
         val left=gutter+with(density){ ((anchor-x.value)*zoom).toDp() }
         val top=7.dp+with(density){ ((caret.top-y.value)*zoom).toDp() }
         val bottom=7.dp+with(density){ ((caret.bottom-y.value)*zoom).toDp() }
-        val fontSize=opts.size.coerceIn(11,24)
-        val cell=with(density) { (cellWidth*zoom*fontSize/opts.size).toDp() }
+        val fontSize=targetSize.coerceIn(11,24)
+        val cell=with(density) { (cellWidth*zoom*fontSize/targetSize).toDp() }
         val indent=if(opts.completionIcons) 34.dp else 12.dp
         // Use the entire result set so scrolling the list never changes its width.
         val widest=d.proposals.maxOf { item ->
@@ -70,14 +70,62 @@ private val detailGap=16.dp
             val count=((room-reserved-8.dp)/rowHeight).toInt().coerceIn(1,desired)
             val height=rowHeight*count+reserved+8.dp
             val dx=(left-indent).coerceIn(6.dp,maxOf(6.dp,maxWidth-width-6.dp))
-            val dy=if(up) top-height-2.dp else bottom+2.dp
-            Column(Modifier.offset(dx,dy.coerceIn(0.dp,maxOf(0.dp,maxHeight-height)))
-                .width(width).testTag("completion-popup").shadow(13.dp,menuShape).clip(menuShape)
-                .background(palette.panel).border(1.dp,palette.line,menuShape)) {
+            val dy=(if(up) top-height-2.dp else bottom+2.dp).coerceIn(0.dp,maxOf(0.dp,maxHeight-height))
+            Column(Modifier.offset(dx,dy)
+                .width(width).testTag("completion-popup").popupSurface(palette.panel,palette.line)) {
                 CompletionRows(d,opts,fontSize,rowHeight,count,width-indent-16.dp,cell)
                 if(showFooter) CompletionFooter(opts,width,footer,d.includePrefix()!=null)
             }
+            val selected=d.proposals.getOrNull(d.chosen)
+            if(opts.lsp && opts.completionDocs && selected!=null && (selected.documentation!=null || selected.resolveItem!=null)) {
+                CompletionDocs(w,d,selected,dx,dy,width,height,top,bottom,up)
+            }
         }
+    }
+}
+
+@Composable private fun BoxWithConstraintsScope.CompletionDocs(
+    w:Workspace,d:Document,item:Suggestion,x:Dp,y:Dp,width:Dp,height:Dp,top:Dp,bottom:Dp,up:Boolean
+) {
+    val root=w.dir
+    val cache=remember(d,root,d.path,d.revision,d.suggestAt) { mutableMapOf<Suggestion,HoverTip>() }
+    // Key the whole state so an old reply is never shown under a different selection.
+    val tip=key(d,root,d.path,d.revision,d.suggestAt,item) {
+        val doc by produceState(item.documentation ?: cache[item]) {
+            if(value==null) w.service(d).documentation(d,root,item)?.let {
+                cache[item]=it
+                value=it
+            }
+        }
+        doc
+    } ?: return
+
+    val gap=6.dp
+    val right=maxWidth-x-width-gap*2
+    val left=x-gap*2
+    val side=maxOf(left,right)>=210.dp
+    val onRight=right>=minOf(320.dp,left)
+    val cardWidth=minOf(380.dp,if(!side) maxWidth-gap*2 else if(onRight) right else left)
+    val dx=when {
+        !side -> x.coerceAtMost(maxWidth-cardWidth-gap)
+        onRight -> x+width+gap
+        else -> x-gap-cardWidth
+    }
+    // A narrow split can still show docs above or below the list without covering the typed line.
+    val above=minOf(y,top)-gap
+    val below=maxOf(y+height,bottom)+gap
+    val anchorBottom=if(side) up else above>maxHeight-below
+    val edge=when {
+        !side -> if(anchorBottom) above else below
+        anchorBottom -> maxOf(y+height,minOf(200.dp,maxHeight-gap))
+        else -> minOf(y,maxOf(gap,maxHeight-200.dp))
+    }
+    val available=minOf(340.dp,(if(anchorBottom) edge else maxHeight-edge)-gap)
+    if(available<55.dp) return
+    Box(Modifier.offset(dx,if(anchorBottom) edge-available else edge).size(cardWidth,available),
+        contentAlignment=if(anchorBottom) Alignment.BottomStart else Alignment.TopStart) {
+        DocumentationCard(tip,palette,d.isLumen,Modifier.fillMaxWidth().testTag("completion-docs")
+            .focusProperties { canFocus=false },selectable=false)
     }
 }
 
@@ -98,7 +146,7 @@ private val detailGap=16.dp
             itemsIndexed(items) { index,item ->
                 val selected=index==d.chosen
                 Row(Modifier.fillMaxWidth().height(rowHeight).clip(RoundedCornerShape(4.dp))
-                    .background(if(selected) p.tab else Color.Transparent)
+                    .background(if(selected) p.listHighlight else Color.Transparent)
                     .onPointerEvent(PointerEventType.Move) { d.chosen=index }
                     .completionClick { d.complete(item) }
                     .padding(start=7.dp,end=if(items.size>count) 11.dp else 6.dp),

@@ -157,7 +157,7 @@ static JsonValue diagnosticFromError(const BaseError& err, const string& uri) {
     d.object["severity"] = JNumber(err.is_warning ? 2 : 1);
 
     string msg = err.message.to_utf8();
-    if (!err.special_message.empty())
+    if (!err.special_message.empty() && err.special_message != err.message)
         msg += ": " + err.special_message.to_utf8();
     d.object["message"] = JString(msg);
 
@@ -215,7 +215,7 @@ static void orderInlayHints(std::vector<InlayHintData>& hints, const string& tex
     }
 }
 
-static void analyzeAndPublish(const string& uri, const string& text) {
+static void analyzeAndPublish(const string& uri, const string& text, const JsonValue& version = JsonValue{}) {
     string path = pathFromUri(uri);
 
     ErrorContainer ec;
@@ -314,6 +314,7 @@ static void analyzeAndPublish(const string& uri, const string& text) {
     JsonValue params = JObject();
     params.object["uri"] = JString(uri);
     params.object["diagnostics"] = diags;
+    if (!version.isNull()) params.object["version"] = version;
 
     JsonValue msg = JObject();
     msg.object["jsonrpc"] = JString("2.0");
@@ -334,7 +335,7 @@ static void sendResult(const JsonValue& id, const JsonValue& result) {
 
 static void sendInitializeResult(const JsonValue& id) {
     JsonValue caps = JObject();
-    caps.object["textDocumentSync"] = JNumber(1); // full sync
+    caps.object["textDocumentSync"] = JNumber(2); // incremental UTF-16 ranges, full replacement also accepted
     caps.object["inlayHintProvider"] = JObject(); // textDocument/inlayHint
     caps.object["hoverProvider"] = JBool(true);   // textDocument/hover
     caps.object["documentSymbolProvider"] = JBool(true); // textDocument/documentSymbol
@@ -378,6 +379,7 @@ static void sendInitializeResult(const JsonValue& id) {
         legend.object["tokenModifiers"].array.push_back(JString("warning"));
         semanticTokensProvider.object["legend"] = legend;
         semanticTokensProvider.object["full"] = JObject();
+        semanticTokensProvider.object["full"].object["delta"] = JBool(true);
     }
     caps.object["semanticTokensProvider"] = semanticTokensProvider;
 
@@ -3481,12 +3483,59 @@ static std::vector<size_t> buildLineStarts(const std::string& text) {
     return starts;
 }
 
-static JsonValue buildSemanticTokens(const std::vector<Token>& tokens,
+// Keep only the most recently returned stream per document. Position deltas
+// let an insertion shift a long suffix without retransmitting it.
+struct TokenResult {
+    string id;
+    std::vector<int> data;
+};
+static std::map<string, TokenResult> g_tokenResults;
+
+static JsonValue semanticResult(const string& uri, const string& previousId, std::vector<int> data) {
+    static unsigned long long serial = 0;
+    auto& previous = g_tokenResults[uri];
+    JsonValue result = JObject();
+    auto slice = [&](size_t begin, size_t end) {
+        JsonValue values = JArray();
+        values.array.reserve(end - begin);
+        for (size_t i = begin; i < end; ++i) values.array.push_back(JNumber(data[i]));
+        return values;
+    };
+    if (!previousId.empty() && previousId == previous.id) {
+        const auto& old = previous.data;
+        size_t first = 0, last = data.size(), oldLast = old.size();
+        // Keep edits aligned to five-integer token records.
+        while (first < last && first < oldLast &&
+               std::equal(data.begin()+first, data.begin()+first+5, old.begin()+first)) first += 5;
+        while (last > first && oldLast > first &&
+               std::equal(data.begin()+last-5, data.begin()+last, old.begin()+oldLast-5)) {
+            last -= 5;
+            oldLast -= 5;
+        }
+        auto edits = JArray();
+        if (last != first || oldLast != first) {
+            auto edit = JObject();
+            edit.object["start"] = JNumber(first);
+            edit.object["deleteCount"] = JNumber(oldLast - first);
+            edit.object["data"] = slice(first, last);
+            edits.array.push_back(std::move(edit));
+        }
+        result.object["edits"] = std::move(edits);
+    } else {
+        result.object["data"] = slice(0, data.size());
+    }
+    previous = {std::to_string(++serial), std::move(data)};
+    result.object["resultId"] = JString(previous.id);
+    return result;
+}
+
+static std::vector<int> buildSemanticTokens(const std::vector<Token>& tokens,
                                      const SymbolScope& ctx,
                                      const std::vector<Node*>& tree,
                                      const std::vector<size_t>& lineStarts,
                                      const std::vector<Macro>& macros) {
-    JsonValue data = JArray();
+    std::vector<int> data;
+    data.reserve(tokens.size()*5);
 
     // 0. Р С›Р В±Р В»Р В°РЎРѓРЎвЂљР С‘ Р Р†Р С‘Р Т‘Р С‘Р СР С•РЎРѓРЎвЂљР С‘ Р С–Р ВµР Р…Р ВµРЎР‚Р С‘Р С”-Р С—Р В°РЎР‚Р В°Р СР ВµРЎвЂљРЎР‚Р С•Р Р†
     std::vector<GenericScope> genericScopes;
@@ -3520,11 +3569,8 @@ static JsonValue buildSemanticTokens(const std::vector<Token>& tokens,
     int prevLine = 0, prevStart = 0;
     auto emit = [&](int line, int start, int length, int kind, int modifiers) {
         if (length <= 0) return;
-        data.array.push_back(JNumber(line - prevLine));
-        data.array.push_back(JNumber(line == prevLine ? start - prevStart : start));
-        data.array.push_back(JNumber(length));
-        data.array.push_back(JNumber(kind));
-        data.array.push_back(JNumber(modifiers));
+        data.insert(data.end(), {line - prevLine, line == prevLine ? start - prevStart : start,
+                                 length, kind, modifiers});
         prevLine = line;
         prevStart = start;
     };
@@ -4120,7 +4166,7 @@ int main() {
             if (method == "textDocument/didOpen") {
                 string text = td["text"].asString();
                 g_docs[uri] = text;
-                analyzeAndPublish(uri, text);
+                analyzeAndPublish(uri, text, td["version"]);
             } else {
                 JsonValue changes = req["params"]["contentChanges"];
                 if (changes.isArray()) {
@@ -4137,12 +4183,12 @@ int main() {
                             size_t eo = lspPosToByteOffset(doc, el, ec);
                             if (so > doc.size()) so = doc.size();
                             if (eo < so) eo = so;
-                            doc = doc.substr(0, so) + ctext + doc.substr(eo);
+                            doc.replace(so, eo - so, ctext);
                         } else {
                             doc = ctext; // РЎвЂћР С•Р В»Р В±РЎРЊР С”: Р С—Р С•Р В»Р Р…Р В°РЎРЏ Р С—Р ВµРЎР‚Р ВµРЎРѓР С‘Р Р…РЎвЂ¦РЎР‚Р С•Р Р…Р С‘Р В·Р В°РЎвЂ Р С‘РЎРЏ
                         }
                     }
-                    analyzeAndPublish(uri, doc);
+                    analyzeAndPublish(uri, doc, td["version"]);
                 }
             }
         }
@@ -4151,6 +4197,7 @@ int main() {
             g_docs.erase(uri);
             analyzeAndPublish(uri, ""); // clear published diagnostics
             g_inlayHints.erase(uri);
+            g_tokenResults.erase(uri);
             g_flowHints.erase(uri);
             g_aliasHints.erase(uri);
             g_methodHovers.erase(uri);
@@ -4189,29 +4236,23 @@ int main() {
             sendResult(id, arr);
             responded = true;
         }
-        else if (method == "textDocument/semanticTokens/full") {
-            JsonValue params = req["params"];
-            string uri = params["textDocument"]["uri"].asString();
-
-            JsonValue result = JObject();
-            JsonValue data = JArray();
-
-            auto tokIt = g_tokens.find(uri);
-            auto ctxIt = g_contexts.find(uri);
-            auto treeIt = g_trees.find(uri);
-            auto docIt = g_docs.find(uri);
-            if (tokIt != g_tokens.end() && ctxIt != g_contexts.end() && treeIt != g_trees.end()) {
-                std::vector<size_t> lineStarts = buildLineStarts(
-                    docIt != g_docs.end() ? docIt->second : "");
-            std::vector<Macro> macBuf;
-            auto macIt = g_macros.find(uri);
-            if (macIt != g_macros.end()) macBuf = macIt->second;
-            data = buildSemanticTokens(tokIt->second, ctxIt->second,
-                                       treeIt->second, lineStarts, macBuf);
+        else if (method == "textDocument/semanticTokens/full" ||
+                 method == "textDocument/semanticTokens/full/delta") {
+            const auto& params = req["params"];
+            const string uri = params["textDocument"]["uri"].asString();
+            const auto doc = g_docs.find(uri);
+            if (doc == g_docs.end() || !g_tokens.count(uri) || !g_contexts.count(uri) ||
+                !g_trees.count(uri) || !g_macros.count(uri)) {
+                auto result = JObject();
+                result.object["data"] = JArray();
+                sendResult(id, result);
+            } else {
+                const auto previous = method == "textDocument/semanticTokens/full/delta"
+                    ? params["previousResultId"].asString() : string();
+                auto data = buildSemanticTokens(g_tokens.at(uri), g_contexts.at(uri), g_trees.at(uri),
+                                                buildLineStarts(doc->second), g_macros.at(uri));
+                sendResult(id, semanticResult(uri, previous, std::move(data)));
             }
-
-            result.object["data"] = data;
-            sendResult(id, result);
             responded = true;
         }
         else if (method == "textDocument/completion") {

@@ -3,11 +3,9 @@ package solar
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.*
 import androidx.compose.ui.text.font.*
@@ -99,12 +97,9 @@ private fun inlineText(parent:Node,font:FontFamily,p:Palette)=buildAnnotatedStri
 }
 
 @Composable private fun Example(source:String,scheme:Palette) {
-    val shape=RoundedCornerShape(6.dp)
-    Box(Modifier.fillMaxWidth().clip(shape).background(scheme.bg).border(1.dp,palette.line,shape)
-        .padding(horizontal=10.dp,vertical=8.dp)) {
-        Text(remember(source,scheme) { colored(source.removeSuffix("\n"),scheme) },
-            fontFamily=codeFont,color=scheme.fg,fontSize=13.sp,lineHeight=19.sp)
-    }
+    Text(remember(source,scheme) { colored(source.removeSuffix("\n"),scheme) },
+        modifier=Modifier.fillMaxWidth().padding(horizontal=10.dp,vertical=8.dp),
+        fontFamily=codeFont,color=scheme.fg,fontSize=13.sp,lineHeight=19.sp)
 }
 
 @Composable private fun DocBlock(node:Node,scheme:Palette,depth:Int=0) {
@@ -151,14 +146,22 @@ private fun inlineText(parent:Node,font:FontFamily,p:Palette)=buildAnnotatedStri
     }
 }
 
-@Composable fun HoverDocs(markdown:String,scheme:Palette,lumen:Boolean) = key(markdown,lumen) {
+@Composable fun HoverDocs(markdown:String,scheme:Palette,lumen:Boolean) {
+    DocumentationCard(HoverTip(markdown,HoverKind.Markdown),scheme,lumen,Modifier.widthIn(max=530.dp).testTag("hover-docs"))
+}
+
+@Composable internal fun DocumentationCard(tip:HoverTip,scheme:Palette,lumen:Boolean,modifier:Modifier,
+                                           selectable:Boolean=true) = key(tip,lumen) {
     val blocks by produceState<List<Node>>(emptyList()) {
-        value=withContext(Dispatchers.Default) { parseDocs(markdown,lumen) }
+        value=withContext(Dispatchers.Default) {
+            if(tip.kind==HoverKind.Markdown) parseDocs(tip.text,lumen)
+            else listOf(org.commonmark.node.Paragraph().apply { appendChild(MarkdownText(tip.text)) })
+        }
     }
-    if(blocks.isNotEmpty()) CardPanel(Modifier.widthIn(max=530.dp).testTag("hover-docs")) {
+    if(blocks.isNotEmpty()) CardPanel(modifier) {
         val scroll=rememberLazyListState()
         Box(Modifier.heightIn(max=360.dp)) {
-            SelectionContainer {
+            val body:@Composable ()->Unit={
                 // Keep the popup under the pointer when the widest paragraph scrolls out.
                 LazyColumn(modifier=if(blocks.size>1) Modifier.fillMaxWidth() else Modifier,
                     state=scroll,contentPadding=PaddingValues(horizontal=9.dp,vertical=7.dp),
@@ -166,6 +169,7 @@ private fun inlineText(parent:Node,font:FontFamily,p:Palette)=buildAnnotatedStri
                     items(blocks) { DocBlock(it,scheme) }
                 }
             }
+            if(selectable) SelectionContainer(content=body) else body()
             if(scroll.canScrollForward || scroll.canScrollBackward) Box(Modifier.matchParentSize()) {
                 VerticalScrollbar(rememberScrollbarAdapter(scroll),Modifier.align(Alignment.CenterEnd).fillMaxHeight())
             }

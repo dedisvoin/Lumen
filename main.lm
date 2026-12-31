@@ -1,4 +1,8 @@
-#include "std/Types.lm"
+final fn create_person(name: str, age: i64) -> Namespace : {
+    ret namespace {};
+}
 
-strict let n: Numeric = 10;
+let p1 = create_person("Ivan", 10);
 
+outln p1::name;
+outln p1::age;

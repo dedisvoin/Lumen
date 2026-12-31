@@ -31,6 +31,7 @@ $version='0.41.0-262.10968.63'
 $jewel="$out\jewel-int-ui-standalone-$version.jar"
 Get-SolarArtifact $jewel "org/jetbrains/jewel/jewel-int-ui-standalone/$version/jewel-int-ui-standalone-$version.jar" '590EE8D840B16340EF599AEC81806C23F8621C6B7D0041F8DCDB3089ABB542E9'
 $deps=@('intellij.libraries.jbr','intellij.platform.jewel.foundation','intellij.platform.jewel.ui',
+    'intellij.libraries.jediterm.ui','intellij.libraries.jediterm.core','intellij.libraries.pty4j',
     'intellij.platform.jewel.markdown.core','intellij.platform.jewel.markdown.extensions.gfmTables',
     'intellij.platform.jewel.markdown.extensions.gfmStrikethrough',
     'intellij.libraries.compose.foundation.desktop','intellij.libraries.compose.runtime.desktop',
@@ -53,7 +54,7 @@ if (!$Project) { $Project=$root }
 $swing = "$out\kotlinx-coroutines-swing-1.10.2.jar"
 Get-SolarArtifact $swing 'org/jetbrains/kotlinx/kotlinx-coroutines-swing/1.10.2/kotlinx-coroutines-swing-1.10.2.jar' '02BDB85F20EC08004429ABF6887E8D0E40F3AB637D7462F817F0F8ABBE7D1EB5'
 $argList=@("-Dsolar.icons=$lib\intellij.platform.ide.jar","-Dsolar.home=$root","-Dskiko.library.path=$lib\skiko-awt-runtime-all","-Djava.library.path=$lib\skiko-awt-runtime-all","--enable-native-access=ALL-UNNAMED",'-cp',"$jar;$cp;$swing",'solar.MainKt',(Resolve-Path -LiteralPath $Project).Path)
-$argList=@("-Djna.boot.library.path=$lib\jna\amd64")+$argList
+$argList=@("-Djna.boot.library.path=$lib\jna\amd64","-Dpty4j.preferred.native.folder=$lib\pty4j")+$argList
 if ($Check) { $argList+='--check' }
 if ($Smoke) {
     if ($env:SOLAR_CAPTURE -eq '1' -or $env:SOLAR_CAPTURE_MENUS -eq '1' -or $env:SOLAR_CAPTURE_DOCS -eq '1') {

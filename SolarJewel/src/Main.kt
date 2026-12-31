@@ -23,9 +23,10 @@ import java.io.File
 import java.nio.file.Files
 import javax.swing.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.collectLatest
 
 @OptIn(androidx.compose.ui.text.ExperimentalTextApi::class)
-private fun editorFont(name:String):FontFamily {
+internal fun editorFont(name:String):FontFamily {
     val normalized=name.replace(" ","")
     val bundled=File(System.getProperty("java.home"),"lib/fonts/"+normalized+"-Regular.ttf")
     if(bundled.isFile) return FontFamily(Font(bundled))
@@ -46,6 +47,7 @@ fun main(args:Array<String>) {
     val temp=if(smoke)Files.createTempDirectory("solar-ui-test").toFile() else null
     val data=temp ?: File(System.getenv("LOCALAPPDATA") ?: System.getProperty("user.home"),"SolarJewel")
     data.mkdirs()
+    if(smoke) Options(data,defaults=true).save()
     val target=File(args.firstOrNull() ?: home.path).canonicalFile
     val root=if(target.isFile)target.parentFile else target
     UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName())
@@ -57,6 +59,7 @@ fun main(args:Array<String>) {
             if (w==null || w.tabs.toList().all { w.confirm(it) }) {
                 if(w!=null) {
                     runCatching { w.persist() }.onFailure { JOptionPane.showMessageDialog(w.parent,it.message) }
+                    w.recovery.finish()
                     w.dispose()
                 }
                 exitApplication()
@@ -73,7 +76,7 @@ fun main(args:Array<String>) {
                 titleBar=if(com.jetbrains.JBR.isWindowDecorationsSupported()) {
                     val decorations=com.jetbrains.JBR.getWindowDecorations()!!
                     decorations.createCustomTitleBar().apply {
-                        height=44f
+                        height=Ui.titleHeight.value
                         putProperty("controls.dark",true)
                         decorations.setCustomTitleBar(this@frame,this)
                     }
@@ -89,8 +92,20 @@ fun main(args:Array<String>) {
             }
         },dispose={ testPattern?.dispose();it.dispose() },update={ it.title=caption },
             onPreviewKeyEvent={ app?.shortcuts(it)==true }) {
-            val w=remember { Workspace(root,data,scope,window) }
+            val w=remember {
+                Workspace(root,data,scope,window).also {
+                    // UI scenarios deliberately undo edits after waiting for LSP responses.
+                    if(smoke) it.prefs.autosave=false
+                }
+            }
             val p=w.prefs.colors
+            // A resized Swing cutout exposes the native host before the next Swing repaint.
+            LaunchedEffect(p.bg) {
+                val background=java.awt.Color(p.bg.toArgb())
+                window.background=background
+                window.contentPane.background=background
+                window.rootPane.background=background
+            }
             LaunchedEffect(titleBar,p.dark) { titleBar?.putProperty("controls.dark",p.dark) }
             val family=remember(w.prefs.font) { editorFont(w.prefs.font) }
             for (document in w.floating.toList()) key(document) {
@@ -98,21 +113,25 @@ fun main(args:Array<String>) {
                     title=(if(document.dirty) "● " else "")+document.name+"   ·   Solar",
                     state=rememberWindowState(width=900.dp,height=650.dp),
                     onPreviewKeyEvent={ e ->
-                        if(e.isCtrlPressed && e.type==KeyEventType.KeyDown) when(e.key) {
-                            Key.S -> {w.save(document,e.isShiftPressed);true}
-                            Key.W -> {w.floating.remove(document);true}
-                            else -> false
-                        } else false
+                        if(e.isCtrlPressed && e.isShiftPressed && e.key==Key.S && e.type==KeyEventType.KeyDown) {
+                            w.save(document,true);true
+                        } else w.dispatchKey(e,document)
                     }) {
-                    SolarTheme(p) {
+                    SolarTheme(p,w.prefs) {
                         CompositionLocalProvider(LocalCodeFont provides family) {
-                            Editor(w,document,secondary=true,detached=true)
+                            Editor(w,document,detached=true)
                         }
                     }
                 }
             }
             DisposableEffect(Unit) {
                 app=w
+                val blur=object:java.awt.event.WindowAdapter() {
+                    override fun windowLostFocus(e:java.awt.event.WindowEvent) {
+                        if(e.oppositeWindow==null && w.autosaveOnBlur) w.autosaveFiles()
+                    }
+                }
+                window.addWindowFocusListener(blur)
                 window.minimumSize=Dimension(840,540)
                 window.rootPane.transferHandler=object:TransferHandler() {
                     override fun canImport(s:TransferSupport)=s.isDataFlavorSupported(DataFlavor.javaFileListFlavor)
@@ -123,11 +142,11 @@ fun main(args:Array<String>) {
                         return true
                     }
                 }
-                onDispose { w.dispose() }
+                onDispose { window.removeWindowFocusListener(blur);w.dispose() }
             }
             val acrylic by rememberUpdatedState(rememberBackdrop(window,p.dark,titleBar!=null))
             val layer=if(smoke && System.getenv("SOLAR_CAPTURE")=="1") rememberGraphicsLayer() else null
-            SolarTheme(p) {
+            SolarTheme(p,w.prefs) {
                 CompositionLocalProvider(LocalCodeFont provides family) {
                     if(layer==null) Studio(w,titleBar,acrylic)
                     else Box(Modifier.fillMaxSize().drawWithContent {
@@ -142,6 +161,19 @@ fun main(args:Array<String>) {
                         suspend fun capture(name:String) {
                             val image=layer?.toImageBitmap()?.toAwtImage() ?: return
                             javax.imageio.ImageIO.write(image,"png",home.resolve("build_input/jewel-"+name+".png"))
+                        }
+                        if(System.getenv("SOLAR_TEST_SETTINGS")=="1") {
+                            delay(650)
+                            verifySettingsUI(window,w,::capture)
+                            exitApplication()
+                            return@LaunchedEffect
+                        }
+                        val terminalTest=System.getenv("SOLAR_TEST_TERMINAL")
+                        if(terminalTest=="1" || terminalTest=="resize") {
+                            if(terminalTest=="resize") verifyTerminalResize(window,w)
+                            else verifyTerminal(window,w)
+                            exitApplication()
+                            return@LaunchedEffect
                         }
                         if(System.getenv("SOLAR_TEST_FOLD") in listOf("1","clangd")) {
                             verifyLargeFolding(window,w,::capture)
@@ -167,6 +199,19 @@ fun main(args:Array<String>) {
                         println("Backdrop: acrylic="+acrylic+", renderer="+window.renderApi)
                         capture("editor")
                         if(layer!=null) {
+                            val originalSize=w.prefs.size
+                            val originalSpacing=w.prefs.spacing
+                            val call=d.text.indexOf("outln sum")
+                            try {
+                                w.prefs.spacing=6
+                                w.prefs.zoomBy(24-originalSize)
+                                d.jump(call,d.text.indexOf('\n',call))
+                                delay(350)
+                                capture("selected-inlays")
+                            } finally {
+                                w.prefs.zoomBy(originalSize-w.prefs.size)
+                                w.prefs.spacing=originalSpacing
+                            }
                             val eol=d.text.indexOf('\n')
                             for((pos,name) in listOf(1 to "glyph",eol to "eol",eol+1 to "blank",0 to "start")) {
                                 d.jump(pos)
@@ -222,13 +267,13 @@ fun main(args:Array<String>) {
                         w.taskPanel=false
                         w.open(home.resolve("all_in_one.lm"))
                         delay(800)
-                        w.preview(Extra.Split)
+                        w.split()
                         delay(700)
                         capture("split")
                         w.floating.add(d)
                         delay(450)
                         w.floating.clear()
-                        w.closeSide()
+                        w.unsplit(w.panes.current)
                         w.projectQuery="ptr_to"
                         w.bottom=Bottom.Find
                         withTimeout(20000) { while(w.foundCount==0) delay(100) }
@@ -258,6 +303,8 @@ fun main(args:Array<String>) {
                 } else {
                     w.restore()
                     if(target.isFile) w.open(target)
+                    launch { snapshotFlow { w.recovery }.collectLatest { it.run() } }
+                    w.watchFiles()
                 }
             }
         }

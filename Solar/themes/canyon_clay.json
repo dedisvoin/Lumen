@@ -1,0 +1,168 @@
+{
+  "name": "Canyon Clay",
+  "dark": true,
+  "colors": {
+    "background": "#2b1d1b",
+    "editor_background": "#2b1d1b",
+    "foreground": "#f1dfcf",
+    "caret": "#ff9879",
+    "caret_line": "#3d2723",
+    "selection": "#663f35",
+    "accent": "#ff9879",
+    "margin_background": "#2b1d1b",
+    "margin_foreground": "#a19187",
+    "folding_background": "#2b1d1b",
+    "folding_foreground": "#a19187",
+    "inlay_hint": "#a09187",
+    "border": "#4f403b",
+    "menu_background": "#382a27",
+    "menu_foreground": "#f1dfcf",
+    "title_bar_background": "#3e2823",
+    "brace_match_background": "#663f35",
+    "brace_match_foreground": "#f1dfcf",
+    "brace_mismatch_background": "#5a3433",
+    "brace_mismatch_foreground": "#f1dfcf",
+    "error": "#ff8487",
+    "warning": "#fcbd69",
+    "doc_inline_code_background": "#503731",
+    "inline_hint_background": "#3d2d28"
+  },
+  "terminal": {
+    "black": "#1c1312",
+    "red": "#ff8487",
+    "green": "#99d89a",
+    "yellow": "#fcbd69",
+    "blue": "#a8bed7",
+    "magenta": "#cbabea",
+    "cyan": "#82cfc4",
+    "white": "#f1dfcf",
+    "bright_black": "#a09187",
+    "bright_red": "#ff9a9d",
+    "bright_green": "#abdfac",
+    "bright_yellow": "#fdc984",
+    "bright_blue": "#b8cade",
+    "bright_magenta": "#d4baee",
+    "bright_cyan": "#98d8cf",
+    "bright_white": "#f4e5d8"
+  },
+  "styles": {
+    "default": {
+      "color": "#f1dfcf",
+      "background": "#2b1d1b",
+      "size": 11,
+      "bold": false,
+      "italic": false
+    },
+    "keyword": {
+      "color": "#ff9c7d",
+      "bold": true
+    },
+    "self": {
+      "color": "#ff9c7d"
+    },
+    "string": {
+      "color": "#b4d59a"
+    },
+    "string_char": {
+      "color": "#b4d59a"
+    },
+    "string_single": {
+      "color": "#b4d59a"
+    },
+    "string_triple": {
+      "color": "#b4d59a"
+    },
+    "string_tripledouble": {
+      "color": "#b4d59a"
+    },
+    "number": {
+      "color": "#e7aff1"
+    },
+    "literal": {
+      "color": "#e7aff1"
+    },
+    "escape": {
+      "color": "#e7aff1"
+    },
+    "comment": {
+      "color": "#a09187",
+      "italic": true
+    },
+    "commentline": {
+      "color": "#a09187",
+      "italic": true
+    },
+    "commentblock": {
+      "color": "#a09187",
+      "italic": true
+    },
+    "comment_doc": {
+      "color": "#d2b295",
+      "italic": false
+    },
+    "commentdoc": {
+      "color": "#d2b295",
+      "italic": false
+    },
+    "commentlinedoc": {
+      "color": "#d2b295",
+      "italic": true
+    },
+    "comment_question": {
+      "color": "#d2b295",
+      "italic": true
+    },
+    "comment_warning": {
+      "color": "#fcbd69"
+    },
+    "operator": {
+      "color": "#e6ceba",
+      "normalize": false
+    },
+    "class_name": {
+      "color": "#89d4c9",
+      "bold": true
+    },
+    "type": {
+      "color": "#89d4c9"
+    },
+    "modifier": {
+      "color": "#89d4c9",
+      "italic": true
+    },
+    "type_parameter": {
+      "color": "#c4b8a3",
+      "italic": true
+    },
+    "function_name": {
+      "color": "#f5c882",
+      "bold": false
+    },
+    "dunder_method": {
+      "color": "#f5c882"
+    },
+    "namespace": {
+      "color": "#f5c882"
+    },
+    "variable": {
+      "color": "#f1dfcf"
+    },
+    "special": {
+      "color": "#ff9879"
+    },
+    "macro_function": {
+      "color": "#ff9879",
+      "bold": true
+    },
+    "preprocessor": {
+      "color": "#ff9879"
+    },
+    "directive": {
+      "color": "#ff9879"
+    },
+    "define_macro": {
+      "color": "#ff9879",
+      "underline": true
+    }
+  }
+}

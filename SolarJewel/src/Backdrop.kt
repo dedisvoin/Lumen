@@ -18,6 +18,7 @@ import java.awt.Canvas
 import java.awt.Color
 import java.awt.Container
 import java.awt.EventQueue
+import java.awt.Rectangle
 import java.awt.event.AWTEventListener
 import java.awt.event.ComponentAdapter
 import java.awt.event.ComponentEvent
@@ -67,6 +68,7 @@ private class Acrylic(private val window:ComposeWindow,private val canvas:Canvas
     private val gdi by lazy { Native.load("gdi32",Gdi::class.java) }
     private val user=User32.INSTANCE
     private var queued=false
+    private var dirty:Rectangle?=null
     private var frameHeight=0
 
     // Skiko enables WS_EX_TRANSPARENT on its Direct3D child. Keep the alpha
@@ -113,34 +115,47 @@ private class Acrylic(private val window:ComposeWindow,private val canvas:Canvas
 
     // The AWT canvas has its own GDI backing below Skia. A zeroed backing lets
     // DWM show through the transparent areas even after the canvas is resized.
-    private fun clearUnderlay():Boolean {
+    private fun clearUnderlay(area:Rectangle?=null):Boolean {
         if(!canvas.isShowing) return false
         val child=inputCanvas()
         val bounds=RECT()
         if(!user.GetClientRect(child,bounds)) return false
         if(bounds.bottom>frameHeight && !extendFromBottom(bounds.bottom)) return false
+        val pixels=Rectangle(bounds.right,bounds.bottom)
+        if(area!=null) {
+            // AWT reports logical units. Round outwards to cover fractional DPI edges.
+            val rect=canvas.graphicsConfiguration.defaultTransform.createTransformedShape(area).bounds
+            rect.grow(1,1)
+            Rectangle.intersect(pixels,rect,pixels)
+            if(pixels.isEmpty) return true
+        }
         val dc=user.GetDC(child) ?: return false
-        return try { gdi.PatBlt(dc,0,0,bounds.right,bounds.bottom,BLACKNESS) }
+        return try { gdi.PatBlt(dc,pixels.x,pixels.y,pixels.width,pixels.height,BLACKNESS) }
         finally { user.ReleaseDC(child,dc) }
     }
 
     override fun componentShown(e:ComponentEvent) = refresh()
     override fun componentResized(e:ComponentEvent) = refresh()
-    // Windows can repaint the top frame over the GDI backing without resizing
-    // the canvas. Clear it after the native paint, independent of Compose frames.
+    // Swing leaves its previous pixels under the transparent Skia surface when
+    // a terminal moves or shrinks. Clear each exposed strip after native paint.
     override fun eventDispatched(event:AWTEvent) {
         when(event.id) {
-            PaintEvent.PAINT -> if(event.source===canvas && (event as PaintEvent).updateRect.y==0) refresh()
+            PaintEvent.PAINT -> if(event.source===canvas) refresh((event as PaintEvent).updateRect)
             WindowEvent.WINDOW_ACTIVATED,WindowEvent.WINDOW_DEACTIVATED -> if(event.source===window) refresh()
         }
     }
 
-    fun refresh() {
-        if(queued) return
+    fun refresh(area:Rectangle?=null) {
+        if(queued) {
+            // A full refresh takes precedence over pending partial repaints.
+            dirty=if(area==null) null else dirty?.union(area)
+            return
+        }
+        dirty=area?.let { Rectangle(it) }
         queued=true
         EventQueue.invokeLater {
             queued=false
-            if(canvas.isShowing) clearUnderlay()
+            if(canvas.isShowing) clearUnderlay(dirty)
         }
     }
 }

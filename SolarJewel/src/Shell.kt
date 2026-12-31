@@ -16,6 +16,7 @@ import androidx.compose.ui.focus.*
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.*
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.*
 import org.jetbrains.jewel.ui.component.separator
 import kotlinx.coroutines.*
@@ -25,36 +26,30 @@ import org.jetbrains.jewel.ui.component.rememberSplitLayoutState
 
 fun Workspace.shortcuts(e:KeyEvent):Boolean {
     if(e.type!=KeyEventType.KeyDown) return false
+    if(dispatchKey(e)) return true
     val ctrl=e.isCtrlPressed
     val shift=e.isShiftPressed
     when {
         e.key==Key.Escape && finder -> finder=false
         e.key==Key.Escape && taskPanel -> taskPanel=false
-        e.isAltPressed && e.key==Key.T -> {taskPanel=true;settings=false}
+        e.isAltPressed && !ctrl && !settings && !search && !finder && !taskPanel &&
+            (e.key==Key.DirectionLeft || e.key==Key.DirectionRight) -> return navigateHistory(e.key==Key.DirectionLeft)
         e.key==Key.Escape && search -> { search=false;doc?.focus++ }
-        e.key==Key.Escape && settings -> closeActive()
-        e.key==Key.F3 -> find(needle,shift)
+        e.key==Key.Escape && settings -> {
+            val state=settingsState ?: return false
+            if(state.filter.isNotEmpty()) state.filter="" else closeSettings(cancel=true)
+        }
+        settings && e.isAltPressed && !ctrl && (e.key==Key.DirectionLeft || e.key==Key.DirectionRight) ->
+            settingsState?.travel(e.key==Key.DirectionLeft)
         e.key==Key.F5 -> if(shift) output.stop() else run()
         e.key==Key.F6 -> run("-build")
         !ctrl -> return false
-        e.key==Key.N -> newFile()
-        e.key==Key.O -> if(shift) pickDir() else choose()?.let {open(it)}
-        e.key==Key.S -> if(settings) {
-            runCatching { prefs.save() }.onSuccess { closeActive() }.onFailure { status=it.message.orEmpty() }
-        } else active?.let { save(it,shift) }
-        e.key==Key.W -> closeActive()
-        e.key==Key.Comma -> settingsTab()
-        shift && e.key==Key.F -> { bottom=Bottom.Find;projectFocus++ }
+        shift && e.key==Key.O -> pickDir()
+        shift && e.key==Key.S -> active?.let { save(it,true) }
         e.key==Key.P -> finder=true
-        e.key==Key.F || e.key==Key.H -> {active?.let(::show);search=true;replace=e.key==Key.H}
-        e.key==Key.B -> toggle(if(shift) Drawer.Bookmarks else Drawer.Files)
-        e.key==Key.Q -> toggle(Drawer.Symbols)
-        e.key==Key.M -> toggle(Bottom.Problems)
-        e.key==Key.Grave -> toggle(Bottom.Terminal)
-        e.key==Key.Tab && tabs.isNotEmpty() -> show(tabs[(tabs.indexOf(doc)+(if(shift)-1 else 1)).mod(tabs.size)])
+        e.key==Key.H -> {active?.let(::show);search=true;replace=true}
         e.key==Key.Equals || e.key==Key.Plus -> prefs.zoomBy(1)
         e.key==Key.Minus -> prefs.zoomBy(-1)
-        e.key==Key.Zero -> prefs.size=14
         else -> return false
     }
     return true
@@ -63,7 +58,7 @@ fun Workspace.shortcuts(e:KeyEvent):Boolean {
 @Composable fun AppMenu(w:Workspace) {
     MenuList({w.menu=false}) {
         fun cmd(name:String,shortcut:String="",action:()->Unit) {
-            command(name,shortcut) {w.menu=false;action()}
+            command(name,w.prefs.keyFor(shortcut)) {w.menu=false;action()}
         }
         cmd("New file","Ctrl+N") { w.newFile() }
         cmd("Open file…","Ctrl+O") { w.choose()?.let {w.open(it)} }
@@ -73,7 +68,7 @@ fun Workspace.shortcuts(e:KeyEvent):Boolean {
         separator()
         cmd("Find in files","Ctrl+Shift+F") {w.bottom=Bottom.Find;w.projectFocus++}
         cmd("Find and replace","Ctrl+H") {w.search=true;w.replace=true}
-        cmd("Split editor") {w.preview(Extra.Split)}
+        cmd("Split editor") { w.split() }
         cmd("Open in second window") {w.active?.let {if(it !in w.floating) w.floating.add(it)}}
         cmd("CodeSnap") {w.preview(Extra.Snap)}
         cmd("C++ preview") {w.preview(Extra.Cpp)}
@@ -82,75 +77,98 @@ fun Workspace.shortcuts(e:KeyEvent):Boolean {
         cmd("Build executable","F6") {w.run("-build")}
         cmd("Build and run","F5") {w.run()}
         cmd("Benchmark") {w.run("-bench")}
-        cmd("Tasks…","Alt+T") {w.taskPanel=true;w.settings=false}
+        cmd("Tasks…","Alt+Shift+T") {w.taskPanel=true}
         separator()
         cmd("Settings","Ctrl+,") {w.settingsTab()}
     }
 }
 
-@Composable fun Tabs(w:Workspace,drag:TabDrag,secondary:Boolean=false) {
+@Composable fun Tabs(w:Workspace,drag:TabDrag,group:TabGroup) {
     val p=palette
     val style=remember(p) {
         // The rounded row draws its own hover, selection and outline.
         val clear=Color.Transparent
         val colors=TabColors(clear,clear,clear,clear,clear,p.fg,p.muted,p.fg,p.fg,p.accent,clear,clear,clear,clear,clear)
-        val metrics=TabMetrics.defaults(underlineThickness=0.dp,tabHeight=40.dp,tabPadding=PaddingValues(horizontal=1.dp))
+        val metrics=TabMetrics.defaults(underlineThickness=0.dp,tabHeight=Ui.headerHeight,tabPadding=PaddingValues(horizontal=1.dp))
         if(p.dark) TabStyle.Editor.dark(colors=colors,metrics=metrics)
         else TabStyle.Editor.light(colors=colors,metrics=metrics)
     }
     fun tab(item:EditorTab):TabData {
         val d=item as? Document
-        val current=secondary || (if(d==null) w.settingsInMain else w.doc==d && !w.settingsInMain && !w.taskPanel)
-        fun close() {if(d==null) w.closeSettings() else w.closeTab(d)}
+        val current=group.selected===item && !(group===w.panes.current && w.taskPanel)
+        fun close() {
+            when(item) {
+                is TerminalSession -> w.terminal.close(item)
+                is Document -> w.closeTab(item)
+                SettingsTab -> w.closeSettings()
+            }
+        }
         return TabData.Editor(selected=current,closable=false,onClick={
-            if(d==null) w.settingsTab()
-            else if(secondary) { w.focused=d;d.focus++ }
-            else w.show(d)
+            when(item) {
+                is Document -> w.show(item)
+                is TerminalSession -> w.terminal.select(item)
+                SettingsTab -> w.settingsTab()
+            }
         },
             content={state ->
-                val shape=RoundedCornerShape(6.dp)
-                Row(drag.source(item,secondary).height(29.dp).clip(shape).background(when {
-                    current -> p.tab
-                    state.isHovered -> p.hover
-                    else -> Color.Transparent
-                }).then(if(current) Modifier.border(1.dp,p.accent.copy(.36f),shape) else Modifier)
+                val highlighted=current && group===w.panes.current && (w.terminal.focusTarget==null || w.terminal.focusTarget===item)
+                Row(drag.source(item).tabSurface(current,highlighted,state.isHovered)
                     .onPointerEvent(PointerEventType.Press) { if(it.buttons.isTertiaryPressed) close() }
                     .padding(start=9.dp,end=4.dp),verticalAlignment=Alignment.CenterVertically,
                     horizontalArrangement=Arrangement.spacedBy(6.dp)) {
-                    if(d!=null) FileBadge(d.name) else IconLine(Glyph.Gear)
-                    val highlighted=current && (if(d==null) w.settings else !w.settings && w.active===d)
-                    Txt(item.name,Modifier.widthIn(max=if(secondary && !w.splitEdge.stacked) 128.dp else 195.dp),if(highlighted)p.accent else p.fg)
+                    when(item) {
+                        is Document -> FileBadge(item.name)
+                        is TerminalSession -> IconLine(Glyph.Terminal,if(item.running)p.green else p.muted)
+                        SettingsTab -> IconLine(Glyph.Gear)
+                    }
+                    Txt(item.name,Modifier.widthIn(max=if(w.panes.root is PaneSplit) 135.dp else 195.dp),if(highlighted)p.accent else p.fg)
                     if(d?.dirty==true) Box(Modifier.size(5.dp).background(p.accent,CircleShape))
-                    if(current || state.isHovered) Tool(Glyph.Close,"Close",dim=18,color=p.muted,hoverColor=p.accent) { close() }
-                    else Spacer(Modifier.width(18.dp))
+                    if(current || state.isHovered) Tool(Glyph.Close,"Close",dim=Ui.closeButton,color=p.muted,hoverColor=p.accent) { close() }
+                    else Spacer(Modifier.width(Ui.closeButton.dp))
+                    if(item is TerminalSession) drag.TerminalMenu(item)
                 }
             })
     }
-    var actions by remember { mutableStateOf(false) }
-    Row(Modifier.height(41.dp).fillMaxWidth().padding(horizontal=6.dp),verticalAlignment=Alignment.CenterVertically) {
-        val tabs=buildList {
-            if(secondary) w.secondaryTab?.let { add(tab(it)) }
-            else {
-                w.tabs.forEach { if(it!==w.secondary || w.settingsInMain || w.taskPanel) add(tab(it)) }
-                if(w.settingsOpen && (!w.settingsInSide || w.taskPanel)) add(tab(SettingsTab))
-            }
-        }
+    DisposableEffect(group) {
+        onDispose { if(drag.menuGroup===group) drag.menuGroup=null }
+    }
+    Row(Modifier.panelHeader(Ui.gap),verticalAlignment=Alignment.CenterVertically) {
+        val tabs=group.items.map { tab(it) }
         if(tabs.isNotEmpty()) TabStrip(tabs,style,Modifier.weight(1f)) else Spacer(Modifier.weight(1f))
-        if(secondary) {
-            Tool(Glyph.Split,"Unsplit editor",dim=26) { w.closeSide() }
-            return@Row
+        val terminal=group.selected as? TerminalSession
+        if(terminal!=null) {
+            HeaderTool(Glyph.Down,"Move to Terminal panel") { w.terminal.dock(terminal) }
         }
-        Tool(Glyph.Plus,"New file  Ctrl+N",dim=26) { w.newFile() }
+        HeaderTool(Glyph.Plus,"New file  "+w.prefs.keyLabel("file.new")) { w.newFile(group) }
         Box {
-            Tool(Glyph.More,"Editor actions",dim=26){actions=true}
-            if(actions) MenuList({actions=false}) {
-                if(w.active!=null) {
-                    command("Save","Ctrl+S"){ actions=false;w.active?.let { w.save(it) } }
-                    command("Split editor"){actions=false;w.preview(Extra.Split)}
-                    command("Open in second window"){actions=false;w.active?.let { if(it !in w.floating) w.floating.add(it) }}
+            HeaderTool(Glyph.More,"Editor actions"){drag.menuGroup=group}
+            if(drag.menuGroup===group) MenuList({drag.menuGroup=null}) {
+                fun cmd(name:String,shortcut:String="",action:()->Unit) {
+                    command(name,w.prefs.keyFor(shortcut)) { drag.menuGroup=null;action() }
                 }
-                command("Open file…","Ctrl+O"){actions=false;w.choose()?.let {w.open(it)}}
-                command("Close tab","Ctrl+W"){actions=false;w.closeActive()}
+                val d=group.selected as? Document
+                if(terminal!=null) {
+                    cmd("Move to Terminal panel") { w.terminal.dock(terminal) }
+                    if(terminal.running) cmd("Stop shell") { terminal.stop() }
+                    cmd("Restart shell") { w.terminal.restart(terminal) }
+                    cmd("New terminal","Ctrl+Shift+T") { w.terminal.open(group=group) }
+                    separator()
+                }
+                if(d!=null) {
+                    cmd("Save","Ctrl+S") { w.save(d) }
+                    cmd("Open in second window") { if(d !in w.floating) w.floating.add(d) }
+                }
+                cmd("Open file…","Ctrl+O") { w.choose()?.let {w.focusGroup(group);w.open(it) }}
+                if(group.items.isNotEmpty()) {
+                    separator()
+                    cmd("Split left") { w.split(group,SplitEdge.Left) }
+                    cmd("Split right") { w.split(group,SplitEdge.Right) }
+                    cmd("Split up") { w.split(group,SplitEdge.Top) }
+                    cmd("Split down") { w.split(group,SplitEdge.Bottom) }
+                }
+                if(w.panes.root is PaneSplit) cmd("Unsplit editor") { w.unsplit(group) }
+                separator()
+                cmd("Close tab",if(terminal==null)"Ctrl+W" else "Ctrl+Shift+W") { w.focusGroup(group);w.closeActive() }
             }
         }
     }
@@ -175,105 +193,159 @@ fun Workspace.shortcuts(e:KeyEvent):Boolean {
         Tool(Glyph.Close,"Close search"){w.search=false;d.focus++}
     }
 }
-@Composable fun Center(w:Workspace,drag:TabDrag) {
+@Composable private fun Modifier.spotlight(w:Workspace,inactive:Boolean):Modifier {
+    val opts=w.prefs
+    if(!opts.spotlight) return this
     val p=palette
-    Column(Modifier.fillMaxSize().background(p.bg)) {
-        Tabs(w,drag)
+    val target=if(!inactive) 0f else (if(p.dark) opts.dimDark else opts.dimLight)/255f
+    val alpha by androidx.compose.animation.core.animateFloatAsState(target)
+    return drawWithContent { drawContent();if(alpha>0) drawRect(p.bg.copy(alpha)) }
+}
+
+@Composable fun Center(w:Workspace,drag:TabDrag,group:TabGroup) {
+    val p=palette
+    val dim=(group!==w.panes.current || w.bottomFocused) &&
+        !(w.prefs.keepTerminal && group.selected is TerminalSession)
+    Column(Modifier.fillMaxSize().background(p.bg).spotlight(w,dim)) {
+        Tabs(w,drag,group)
         HRule()
-        val d=w.doc
+        val current=group===w.panes.current
+        val d=group.selected as? Document
+        val terminal=group.selected as? TerminalSession
         when {
-            w.taskPanel -> Tasks(w)
-            w.settingsInMain -> Preferences(w)
-            d==null -> Column(Modifier.fillMaxSize(),verticalArrangement=Arrangement.Center,
+            current && w.taskPanel -> Tasks(w)
+            group.selected===SettingsTab -> Preferences(w)
+            terminal!=null -> TerminalViewport(w,drag,terminal,group=group)
+            d==null -> Column(Modifier.fillMaxSize().onPointerEvent(PointerEventType.Press,PointerEventPass.Initial) {
+                w.focusGroup(group)
+            },verticalArrangement=Arrangement.Center,
                 horizontalAlignment=Alignment.CenterHorizontally) {
                 Column(Modifier.width(264.dp)) {
-                    Option("New file","Ctrl+N"){w.newFile()}
-                    Option("Open file…","Ctrl+O"){w.choose()?.let {w.open(it)}}
+                    Option("New file",w.prefs.keyFor("Ctrl+N")){w.newFile(group)}
+                    Option("Open file…",w.prefs.keyFor("Ctrl+O")){w.choose()?.let {w.focusGroup(group);w.open(it)}}
                     Option("Open folder…","Ctrl+Shift+O"){w.pickDir()}
                 }
             }
             else -> {
-                if(w.search) SearchBar(w,d,w.needle) {w.needle=it}
-                Editor(w,d,if(w.search)w.needle else "")
+                if(current && w.search) SearchBar(w,d,w.needle) {w.needle=it}
+                Editor(w,d,if(current && w.search)w.needle else "")
             }
         }
     }
 }
 
 @Composable fun SurfacePanel(content:@Composable ()->Unit) {
-    Box(Modifier.fillMaxSize().clip(RoundedCornerShape(11.dp)).background(palette.bg)) {content()}
+    Box(Modifier.fillMaxSize().clip(Ui.surfaceShape).background(palette.toolWindow)) {content()}
+}
+
+@Composable private fun PaneContent(w:Workspace,drag:TabDrag,node:EditorPane,gap:DividerStyle) {
+    key(node) {
+        when(node) {
+            is TabGroup -> Box(drag.target(node).fillMaxSize()) {
+                SurfacePanel { Center(w,drag,node) }
+            }
+            is PaneSplit -> {
+                val split=rememberSplitLayoutState(node.ratio)
+                LaunchedEffect(split) {
+                    snapshotFlow { split.dividerPosition }.collect {
+                        node.ratio=it
+                        if(node===w.panes.root) {
+                            if(node.stacked) w.prefs.stackedRatio=it else w.prefs.splitRatio=it
+                        }
+                    }
+                }
+                val first:@Composable ()->Unit={ PaneContent(w,drag,node.first,gap) }
+                val second:@Composable ()->Unit={ PaneContent(w,drag,node.second,gap) }
+                BoxWithConstraints(Modifier.fillMaxSize()) {
+                    if(node.stacked) {
+                        val min=minOf(120.dp,maxHeight*.4f)
+                        VerticalSplitLayout(first=first,second=second,state=split,dividerStyle=gap,
+                            firstPaneMinWidth=min,secondPaneMinWidth=min)
+                    } else {
+                        val min=minOf(190.dp,maxWidth*.4f)
+                        HorizontalSplitLayout(first=first,second=second,state=split,dividerStyle=gap,
+                            firstPaneMinWidth=min,secondPaneMinWidth=min)
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable fun Studio(w:Workspace,bar:com.jetbrains.WindowDecorations.CustomTitleBar?,acrylic:Boolean) {
-    val gap=DividerStyle(Color.Transparent,DividerMetrics(5.dp,0.dp))
+    val gap=DividerStyle(Color.Transparent,DividerMetrics(Ui.gap,0.dp))
     val p=palette
     val d=w.doc
     val split=rememberSplitLayoutState(w.prefs.splitRatio)
-    val stacked=rememberSplitLayoutState(w.prefs.stackedRatio)
-    LaunchedEffect(stacked) {
-        snapshotFlow { stacked.dividerPosition }.collect { w.prefs.stackedRatio=it }
-    }
     val drag=remember(w) { TabDrag(w) }
     val files=rememberSplitLayoutState(w.prefs.filesRatio)
     val tools=rememberSplitLayoutState(w.prefs.toolsRatio)
-    LaunchedEffect(split,files,tools) {
-        snapshotFlow { Triple(split.dividerPosition,files.dividerPosition,tools.dividerPosition) }.collect { (s,f,t) ->
-            w.prefs.splitRatio=s
+    LaunchedEffect(files,tools) {
+        snapshotFlow { files.dividerPosition to tools.dividerPosition }.collect { (f,t) ->
             w.prefs.filesRatio=f
             w.prefs.toolsRatio=t
         }
     }
     val edit:@Composable ()->Unit={
         val mode=w.extra
-        drag.Host {
-            val primary:@Composable ()->Unit={ SurfacePanel { Center(w,drag) } }
-            if(mode!=null && !w.settingsInMain && !w.taskPanel && d!=null) {
-                val secondary:@Composable ()->Unit={
-                    Box(drag.secondaryPane) { SurfacePanel {SideEditor(w,d,mode,drag)} }
-                }
-                val edge=if(mode==Extra.Split) w.splitEdge else SplitEdge.Right
-                val first=if(edge.first) secondary else primary
-                val second=if(edge.first) primary else secondary
-                if(edge.stacked) VerticalSplitLayout(first=first,second=second,state=stacked,
-                    dividerStyle=gap,firstPaneMinWidth=120.dp,secondPaneMinWidth=120.dp)
-                else HorizontalSplitLayout(first=first,second=second,state=split,dividerStyle=gap,
-                    firstPaneMinWidth=if(edge.first) 210.dp else 235.dp,
-                    secondPaneMinWidth=if(edge.first) 235.dp else 210.dp)
+        Box(Modifier.fillMaxSize().testTag("editor-area")) {
+            val primary:@Composable ()->Unit={ PaneContent(w,drag,w.panes.root,gap) }
+            if(mode!=null && !w.settings && !w.taskPanel && d!=null) {
+                HorizontalSplitLayout(first=primary,second={ SurfacePanel {SideEditor(w,d,mode)} },
+                    state=split,dividerStyle=gap,firstPaneMinWidth=220.dp,secondPaneMinWidth=180.dp)
             } else primary()
         }
     }
+    LaunchedEffect(w.bottom) { if(w.bottom==null) w.bottomFocused=false }
     val body:@Composable ()->Unit={
         val mode=w.bottom
-        if(mode!=null) VerticalSplitLayout(first=edit,second={SurfacePanel {BottomPanel(w,mode)}},state=tools,dividerStyle=gap,
+        if(mode!=null) VerticalSplitLayout(first=edit,second={
+            val skip=when(mode) {
+                Bottom.Problems -> w.prefs.keepProblems
+                Bottom.Terminal,Bottom.Output -> w.prefs.keepTerminal
+                else -> false
+            }
+            SurfacePanel {
+                Box(Modifier.fillMaxSize().onPointerEvent(PointerEventType.Press,PointerEventPass.Initial) {
+                    w.bottomFocused=true
+                }.spotlight(w,!skip && !w.bottomFocused)) { BottomPanel(w,mode,drag) }
+            }
+        },state=tools,dividerStyle=gap,
             firstPaneMinWidth=180.dp,secondPaneMinWidth=110.dp)
         else edit()
     }
     LaunchedEffect(w.status) { if(w.status.isNotBlank()) {delay(5200);w.status=""} }
-    LaunchedEffect(w.prefs.autosave) {
-        while(w.prefs.autosave) {
-            delay(20000)
-            for(tab in w.tabs.toList()) if(tab.dirty && tab.path!=null) w.save(tab,auto=true)
+    LaunchedEffect(w.autosaveEnabled,w.autosaveInterval) {
+        while(w.autosaveEnabled) {
+            delay(w.autosaveInterval*1000L)
+            w.autosaveFiles()
         }
     }
     // One continuous wash underneath the rails, toolbar and all split gaps.
     Box(Modifier.fillMaxSize().drawBehind {
-        drawRect(if(acrylic) p.title.copy(alpha=if(p.dark) .79f else .89f) else p.title)
+        // Let more desktop colour through the system blur while keeping the panels opaque.
+        drawRect(if(acrylic) p.title.copy(alpha=if(p.dark) .58f else .73f) else p.title)
+        val glow=if(acrylic) .24f else .15f
         drawRect(Brush.radialGradient(
-            colors=listOf(p.accent.copy(.15f),p.accent.copy(.06f),p.accent.copy(0f)),
+            colors=listOf(p.accent.copy(glow),p.accent.copy(glow*.4f),p.accent.copy(0f)),
             center=androidx.compose.ui.geometry.Offset(145.dp.toPx(),-12.dp.toPx()),
             radius=455.dp.toPx()))
     }) {
         Column {
             Toolbar(w,bar)
-            Row(Modifier.weight(1f)) {
-                Rail(w)
-                Box(Modifier.weight(1f)) {
-                    val drawer=w.drawer
-                    if(drawer!=null) HorizontalSplitLayout(first={SurfacePanel {ProjectPanel(w,drawer)}},
-                        second=body,state=files,dividerStyle=gap,firstPaneMinWidth=165.dp,secondPaneMinWidth=380.dp)
-                    else body()
+            Box(Modifier.weight(1f)) {
+                drag.Host {
+                    Row(Modifier.fillMaxSize()) {
+                        CompositionLocalProvider(LocalOnBackdrop provides true) { Rail(w,drag) }
+                        Box(Modifier.weight(1f)) {
+                            val drawer=w.drawer
+                            if(drawer!=null) HorizontalSplitLayout(first={SurfacePanel {ProjectPanel(w,drawer,drag)}},
+                                second=body,state=files,dividerStyle=gap,firstPaneMinWidth=165.dp,secondPaneMinWidth=380.dp)
+                            else body()
+                        }
+                        CompositionLocalProvider(LocalOnBackdrop provides true) { Rail(w,drag,right=true) }
+                    }
                 }
-                Rail(w,right=true)
             }
             Status(w)
         }

@@ -38,6 +38,7 @@ val codeFont:FontFamily @Composable get()=LocalCodeFont.current
 val LocalCodeFont=staticCompositionLocalOf<FontFamily> { FontFamily.Monospace }
 
 enum class Glyph(val path:String) {
+    Back("general/left"), Forward("general/right"), Pin("general/pin"), Pinned("general/pinSelected"),
     Menu("general/menu"), Folder("nodes/folder"), Files("toolwindows/project"),
     Search("general/search"), Find("toolwindows/find"), Bookmark("toolwindows/bookmarks"),
     Gear("general/settings"), Terminal(""), Plus("general/add"), Minus("general/remove"),
@@ -67,7 +68,7 @@ private fun painter(g:Glyph,density:Density,dark:Boolean) = iconCache.getOrPut(T
     iconArchive.getInputStream(entry).use { androidx.compose.ui.res.loadSvgPainter(it,density) }
 }
 
-@Composable fun IconLine(g:Glyph,tint:Color=Color.Unspecified,size:Int=16) {
+@Composable fun IconLine(g:Glyph,tint:Color=Color.Unspecified,size:Int=Ui.icon) {
     if(g.path.isNotEmpty()) {
         val density=androidx.compose.ui.platform.LocalDensity.current
         val p=palette
@@ -98,7 +99,7 @@ private fun painter(g:Glyph,density:Density,dark:Boolean) = iconCache.getOrPut(T
 }
 
 @Composable fun Txt(s:String,mod:Modifier=Modifier,c:Color=palette.fg,size:Int=13,bold:Boolean=false) {
-    Text(s,mod,color=c,fontSize=size.sp,fontWeight=if(bold) FontWeight.SemiBold else FontWeight.Normal,
+    Text(s,mod,color=c,fontSize=(size+LocalUiSize.current-13).sp,fontWeight=if(bold) FontWeight.SemiBold else FontWeight.Normal,
         maxLines=1,overflow=TextOverflow.Ellipsis)
 }
 @Composable fun HRule()=Box(Modifier.fillMaxWidth().height(1.dp).background(palette.line))
@@ -108,32 +109,56 @@ private fun painter(g:Glyph,density:Density,dark:Boolean) = iconCache.getOrPut(T
     val interaction=remember { MutableInteractionSource() }
     val hot by interaction.collectIsHoveredAsState()
     val p=palette
-    val bg by animateColorAsState(when { active -> p.accent.copy(.15f); hot -> p.fg.copy(.085f);else -> Color.Transparent })
+    val bg by animateColorAsState(when { active -> p.listHighlight; hot -> p.hover;else -> Color.Transparent })
     return this.background(bg).hoverable(interaction).clickable(interaction,null,onClick=action)
 }
 
-@Composable fun Tool(g:Glyph,label:String,active:Boolean=false,dim:Int=30,color:Color=Color.Unspecified,
-                     hoverColor:Color=Color.Unspecified,action:()->Unit) {
+internal val LocalOnBackdrop=staticCompositionLocalOf { false }
+
+@Composable internal fun toolButtonStyle(active:Boolean=false,overBlur:Boolean=LocalOnBackdrop.current):IconButtonStyle {
     val base=JewelTheme.iconButtonStyle
-    val dark=palette.dark
-    val style=if(hoverColor==Color.Unspecified) base else remember(base,dark,hoverColor) {
-        val hover=hoverColor.copy(alpha=.16f)
-        val press=hoverColor.copy(alpha=.26f)
-        val colors=if(dark) IconButtonColors.dark(backgroundHovered=hover,backgroundPressed=press)
-            else IconButtonColors.light(backgroundHovered=hover,backgroundPressed=press)
+    val p=palette
+    if(!active && !overBlur) return base
+    return remember(base,p,active,overBlur) {
+        val normal=if(active) p.accent else Color.Transparent
+        // Keep the acrylic visible under Jewel's hover fill without fading the glyph.
+        val hover=when {
+            !active -> p.fg.copy(if(p.dark) .12f else .09f)
+            overBlur -> p.accent.copy(.86f)
+            else -> p.onAccent.copy(.08f).compositeOver(normal)
+        }
+        val press=when {
+            !active -> p.fg.copy(if(p.dark) .19f else .15f)
+            overBlur -> p.accent.copy(.76f)
+            else -> p.onAccent.copy(.14f).compositeOver(normal)
+        }
+        val hoverBorder=if(overBlur) Color.Transparent else base.colors.borderHovered
+        val pressBorder=if(overBlur) Color.Transparent else base.colors.borderPressed
+        val colors=if(p.dark) IconButtonColors.dark(background=normal,backgroundFocused=normal,
+            backgroundHovered=hover,backgroundPressed=press,borderHovered=hoverBorder,borderPressed=pressBorder)
+        else IconButtonColors.light(background=normal,backgroundFocused=normal,
+            backgroundHovered=hover,backgroundPressed=press,borderHovered=hoverBorder,borderPressed=pressBorder)
         IconButtonStyle(colors,base.metrics)
     }
+}
+
+@Composable internal fun HeaderTool(g:Glyph,label:String,action:()->Unit) {
+    Tool(g,label,style=toolButtonStyle(overBlur=true),action=action)
+}
+
+@Composable fun Tool(g:Glyph,label:String,active:Boolean=false,dim:Int=Ui.toolButton,color:Color=Color.Unspecified,
+                     hoverColor:Color=Color.Unspecified,style:IconButtonStyle=toolButtonStyle(active),action:()->Unit) {
+    val p=palette
     Tooltip(tooltip={ Text(label) }) {
         org.jetbrains.jewel.ui.component.IconButton(onClick=action,focusable=false,style=style,
-            modifier=Modifier.size(dim.dp).clip(RoundedCornerShape(6.dp))
-                .background(if(active) palette.accent else Color.Transparent)
+            modifier=Modifier.size(dim.dp).clip(Ui.controlShape)
                 .semantics { contentDescription=label }) { state ->
             val ink=when {
-                active -> palette.onAccent
+                active -> p.onAccent
                 hoverColor!=Color.Unspecified && (state.isHovered || state.isPressed) -> hoverColor
                 else -> color
             }
-            IconLine(g,ink,when { dim>=32 -> 20;dim<26 -> 14;else -> 16 })
+            IconLine(g,ink,when { dim>=Ui.toolbarButton -> 20;dim<Ui.toolButton -> 14;else -> Ui.icon })
         }
     }
 }
@@ -146,8 +171,7 @@ private fun painter(g:Glyph,density:Density,dark:Boolean) = iconCache.getOrPut(T
 }
 @Composable fun CardPanel(mod:Modifier,background:Color=palette.panel,border:Color=palette.line,
                           content:@Composable ColumnScope.()->Unit) {
-    val shape=RoundedCornerShape(9.dp)
-    Column(mod.shadow(12.dp,shape).background(background,shape).border(1.dp,border,shape).padding(6.dp),content=content)
+    Column(mod.popupSurface(background,border).padding(Ui.gap),content=content)
 }
 @Composable fun MenuList(close:()->Unit,content:MenuScope.()->Unit) {
     PopupMenu(onDismissRequest={ close();true },horizontalAlignment=Alignment.Start,content=content)

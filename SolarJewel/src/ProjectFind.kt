@@ -128,7 +128,7 @@ private fun highlight(line:String,col:Int,q:String,p:Palette,compact:Boolean):An
             else -> false
         }
     }) {
-        Row(Modifier.fillMaxWidth().height(42.dp).padding(horizontal=10.dp),
+        Row(Modifier.panelHeader(),
             verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(9.dp)) {
             Txt("Find",bold=true)
             Box(Modifier.weight(1f)) {
@@ -139,15 +139,15 @@ private fun highlight(line:String,col:Int,q:String,p:Palette,compact:Boolean):An
                 hits.size==limit -> "First $limit results"
                 else -> hits.size.toString()+" in "+groups.size+" files"
             },c=p.muted,size=12)
-            Tool(Glyph.Minus,"Hide Find",dim=25){close()}
+            Tool(Glyph.Minus,"Hide Find"){close()}
         }
         HRule()
         Row(Modifier.weight(1f)) {
             Column(Modifier.padding(5.dp),verticalArrangement=Arrangement.spacedBy(3.dp)) {
-                Tool(Glyph.Refresh,"Search again",dim=26){refresh++}
-                Tool(Glyph.Up,"Previous match",dim=26){move(-1)}
-                Tool(Glyph.Down,"Next match",dim=26){move(1)}
-                Tool(Glyph.Collapse,"Collapse or expand all",dim=26){hidden=if(hidden.isEmpty()) groups.keys else emptySet()}
+                Tool(Glyph.Refresh,"Search again"){refresh++}
+                Tool(Glyph.Up,"Previous match"){move(-1)}
+                Tool(Glyph.Down,"Next match"){move(1)}
+                Tool(Glyph.Collapse,"Collapse or expand all"){hidden=if(hidden.isEmpty()) groups.keys else emptySet()}
             }
             VRule()
             if(hits.isEmpty()) {
@@ -173,7 +173,7 @@ private fun highlight(line:String,col:Int,q:String,p:Palette,compact:Boolean):An
                             }
                             if(file !in hidden) items(group) { (i,h) ->
                                 Row(Modifier.fillMaxWidth().height(25.dp).clip(RoundedCornerShape(4.dp))
-                                    .background(if(i==selected)p.active else Color.Transparent)
+                                    .background(if(i==selected)p.listHighlight else Color.Transparent)
                                     .pick { selected=i }.padding(start=19.dp,end=4.dp),
                                     verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                                     Txt((h.row+1).toString().padStart(3),c=p.muted,size=12)
@@ -218,7 +218,7 @@ private fun highlight(line:String,col:Int,q:String,p:Palette,compact:Boolean):An
         }
         HRule()
         Row(Modifier.fillMaxWidth().height(36.dp).padding(horizontal=7.dp),verticalAlignment=Alignment.CenterVertically) {
-            Txt("Preview",Modifier.background(palette.selection,RoundedCornerShape(5.dp)).padding(horizontal=9.dp,vertical=5.dp))
+            Txt("Preview",Modifier.background(palette.listHighlight,Ui.controlShape).padding(horizontal=9.dp,vertical=5.dp))
             Spacer(Modifier.width(8.dp))
             Txt(hit.file.name,Modifier.weight(1f),palette.muted,12)
             Txt("Open ↵",Modifier.clip(RoundedCornerShape(4.dp)).pick(action=open).padding(6.dp),palette.accent,12)

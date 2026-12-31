@@ -2,11 +2,14 @@ package solar
 
 import java.nio.file.Files
 import java.io.File
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import java.awt.event.KeyEvent
 import java.awt.event.MouseEvent
 import java.awt.event.MouseWheelEvent
 import com.sun.jna.Native
@@ -14,6 +17,302 @@ import com.sun.jna.platform.win32.User32
 import com.sun.jna.platform.win32.WinDef.HWND
 import com.sun.jna.platform.win32.WinUser
 import kotlinx.coroutines.*
+import kotlin.math.roundToInt
+
+// Opt-in desktop test. The marks live in the native window backing and do not
+// appear in a Compose layer capture.
+suspend fun verifyTerminalResize(window:androidx.compose.ui.awt.ComposeWindow,w:Workspace) {
+    w.drawer=null
+    w.prefs.size=20
+    val robot=java.awt.Robot(window.graphicsConfiguration.device)
+    val scale=window.graphicsConfiguration.defaultTransform.scaleY.toFloat()
+    fun divider()=checkNotNull(window.findControl("Terminal")).boundsInWindow.center +
+        androidx.compose.ui.geometry.Offset(200f,-(Ui.headerHeight.value+Ui.gap.value)*.5f*scale)
+
+    fun checkPixels(view:java.awt.Component) {
+        check(window.isActive) { "Keep the terminal test window visible and active" }
+        val pos=view.locationOnScreen
+        // CMD can start its prompt one line below the code-page change.
+        val rect=java.awt.Rectangle(pos.x-4,pos.y-60,view.width+8,60+minOf(view.height,80))
+        val image=robot.createMultiResolutionScreenCapture(rect).resolutionVariants.last() as java.awt.image.BufferedImage
+        val gap=(divider().y-(rect.y-window.contentPane.locationOnScreen.y)*scale).roundToInt()
+        // The tint can vary gradually across the divider. Stale glyphs have sharp edges.
+        for(y in gap-1..gap+1) {
+            for(x in 32 until image.width-36) {
+                val a=image.getRGB(x,y) and 255
+                val b=image.getRGB(x+4,y) and 255
+                check(kotlin.math.abs(a-b)<20) { "Stale terminal pixels in divider at $x, $y" }
+            }
+        }
+        fun white(x:Int,y:Int)=(image.getRGB(x,y) and 0xffffff)==0xffffff
+        val top=(60*scale).roundToInt()
+        val left=(4*scale).roundToInt()
+        check((top+4 until image.height).any { y ->
+            (left+4 until image.width/2).any { x -> (image.getRGB(x,y) and 255)>145 }
+        }) { "Terminal prompt is not visible at $pos" }
+        check((top-2..top+2).none { y -> (32 until image.width-32 step 16).all { x -> white(x,y) } }) {
+            "White line above terminal at $pos"
+        }
+        check((left-2..left+2).none { x -> (top+3 until image.height).all { y -> white(x,y) } }) {
+            "White line beside terminal at $pos"
+        }
+    }
+
+    w.toggle(Bottom.Terminal)
+    for(profile in ShellProfile.entries) {
+        if(profile==ShellProfile.Cmd) {
+            window.extendedState=java.awt.Frame.MAXIMIZED_BOTH
+            delay(700)
+            w.terminal.open(profile)
+        }
+        val session=checkNotNull(w.terminal.selected)
+        withTimeout(15000) {
+            while(session.widget?.terminalTextBuffer?.getScreenLines()?.contains(w.dir.name)!=true) {
+                check(session.error==null) { session.error.orEmpty() }
+                delay(50)
+            }
+        }
+        val view=checkNotNull(session.widget)
+        delay(300)
+        checkPixels(view)
+        for(dy in listOf(-85f,124f,-87f,33f)) {
+            val start=divider()
+            val old=view.height
+            // Check the actual desktop during the gesture, including the first
+            // exposed strip and mouse-up. A settled Swing frame can hide a flash.
+            val pos=view.locationOnScreen
+            val strip=java.awt.Rectangle(pos.x+view.width/2,pos.y-110,100,110+minOf(view.height,140))
+            coroutineScope {
+                var count=0
+                val recording=launch(Dispatchers.IO) {
+                    while(isActive) {
+                        val image=robot.createMultiResolutionScreenCapture(strip).resolutionVariants.last() as java.awt.image.BufferedImage
+                        val whiteRow=(0 until image.height).firstOrNull { y ->
+                            (8 until image.width-8 step 8).all { x ->
+                                val pixel=image.getRGB(x,y)
+                                (pixel and 255)>235 && (pixel shr 8 and 255)>235 && (pixel shr 16 and 255)>235
+                            }
+                        }
+                        check(whiteRow==null) { "$profile white flash during resize, row=$whiteRow frame=$count" }
+                        count++
+                        delay(4)
+                    }
+                }
+                try {
+                    window.clickAt(start,MouseEvent.BUTTON1,start+androidx.compose.ui.geometry.Offset(0f,dy*scale)) {
+                        check(view.isShowing && old!=view.height) { "Terminal did not resize live at $start" }
+                        checkPixels(view)
+                    }
+                } finally { recording.cancelAndJoin() }
+                check(count>0) { "No frames captured for $profile" }
+            }
+            check(old!=view.height && session.running) { "Terminal did not resize at $start" }
+            checkPixels(view)
+        }
+        println("PASS  "+profile.label+" terminal resize at "+scale+"x without stale text or white edges")
+    }
+}
+
+suspend fun verifyTerminal(window:androidx.compose.ui.awt.ComposeWindow,w:Workspace) {
+    val tabs=w.terminal
+    w.dir=w.data
+    fun TerminalSession.screen()=widget?.terminalTextBuffer?.getScreenLines().orEmpty()
+    suspend fun TerminalSession.expect(reason:String,condition:()->Boolean) {
+        val ok=withTimeoutOrNull(15000) {
+            while(!condition()) { check(error==null) { error.orEmpty() };delay(50) }
+            true
+        }
+        check(ok==true) { "$reason failed for $title current=${w.panes.current.selected?.name} target=${tabs.focusTarget?.name}, exit=$exitCode, focus="+window.focusOwner?.javaClass?.name+"\n"+screen() }
+    }
+    suspend fun TerminalSession.focused()=expect("terminal focus") { widget?.terminalPanel?.hasFocus()==true }
+    fun TerminalSession.key(code:Int,c:Char=KeyEvent.CHAR_UNDEFINED,modifiers:Int=0) {
+        val panel=checkNotNull(widget).terminalPanel
+        check(panel.hasFocus())
+        for(id in listOf(KeyEvent.KEY_PRESSED,KeyEvent.KEY_TYPED,KeyEvent.KEY_RELEASED)) {
+            if(c==KeyEvent.CHAR_UNDEFINED && id==KeyEvent.KEY_TYPED) continue
+            val key=if(id==KeyEvent.KEY_TYPED) KeyEvent.VK_UNDEFINED else code
+            val event=KeyEvent(panel,id,System.currentTimeMillis(),modifiers,key,c)
+            java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().dispatchEvent(event)
+        }
+    }
+    fun TerminalSession.type(s:String) {
+        for(c in s) key(KeyEvent.getExtendedKeyCodeForChar(c.code),c)
+    }
+    fun TerminalSession.process()=(widget!!.ttyConnector as com.jediterm.terminal.ProcessTtyConnector).process as com.pty4j.PtyProcess
+
+    w.toggle(Bottom.Terminal)
+    val ps=checkNotNull(tabs.selected)
+    ps.focused()
+    ps.expect("project prompt") { w.dir.name in ps.screen() }
+    ps.type("echo (20+22)\n")
+    ps.expect("PowerShell keyboard input") { ps.screen().lines().any { it.trim()=="42" } }
+    println("PASS  PowerShell in the project directory and direct keyboard input")
+    ps.type("echo ('привет'.ToUpper())\n")
+    ps.expect("Cyrillic I/O") { "ПРИВЕТ" in ps.screen() }
+    ps.type("[Console]::WriteLine(([char]27).ToString()+'[31mSolarRed'+[char]27+'[0m')\n")
+    ps.expect("ANSI text") { ps.screen().lines().any { it.trim()=="SolarRed" } }
+    val redRow=ps.screen().lines().indexOfFirst { it.trim()=="SolarRed" }
+    check(ps.widget!!.terminalTextBuffer.getLine(redRow).getStyleAt(0)?.foreground!=null)
+    ps.type("Start-Sleep 30\n")
+    delay(400)
+    ps.key(KeyEvent.VK_C,'\u0003',KeyEvent.CTRL_DOWN_MASK)
+    delay(200)
+    ps.type("echo (610+7)\n")
+    ps.expect("Ctrl+C") { ps.screen().lines().any { it.trim()=="617" } }
+    val width=ps.process().winSize.columns
+    w.drawer=null
+    ps.expect("resize") { ps.process().winSize.columns>width }
+    ps.focused()
+    println("PASS  Cyrillic, ANSI colors, Ctrl+C and live ConPTY resize")
+    window.clickControl("Choose shell")
+    delay(250)
+    window.clickControl("CMD")
+    ps.expect("CMD tab") { tabs.selected!==ps }
+    val cmd=checkNotNull(tabs.selected)
+    cmd.focused()
+    cmd.expect("CMD prompt") { w.dir.name in cmd.screen() }
+    cmd.type("set /a 6*9\n")
+    cmd.expect("CMD keyboard input") { cmd.screen().lines().any { it.trim()=="54" } }
+    cmd.key(KeyEvent.VK_UP)
+    cmd.type("\n")
+    cmd.expect("command history") { cmd.screen().lines().count { "set /a 6*9" in it }>=2 }
+    w.prefs.colors=w.prefs.themes.first { it.name=="Moss & Honey" }
+    w.prefs.size=16
+    delay(350)
+    window.clickControl("Find in console  Ctrl+F")
+    cmd.expect("search field") { window.focusOwner is javax.swing.JTextField }
+    val owner=checkNotNull(window.focusOwner)
+    java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().dispatchEvent(
+        KeyEvent(owner,KeyEvent.KEY_PRESSED,System.currentTimeMillis(),0,KeyEvent.VK_ESCAPE,'\u001b'))
+    cmd.focused()
+    cmd.key(KeyEvent.VK_BACK_QUOTE,modifiers=KeyEvent.CTRL_DOWN_MASK)
+    delay(250)
+    check(!cmd.widget!!.isShowing && cmd.running && ps.running)
+    w.toggle(Bottom.Terminal)
+    cmd.focused()
+    check("54" in cmd.screen())
+    cmd.type("exit 7\n")
+    cmd.expect("CMD exit") { cmd.exitCode==7 }
+    window.clickControl("Restart shell")
+    cmd.expect("restart shell") { tabs.selected!==cmd }
+    val fresh=checkNotNull(tabs.selected)
+    fresh.focused()
+    fresh.expect("new shell prompt") { w.dir.name in fresh.screen() }
+    val newProcess=fresh.process()
+    fresh.key(KeyEvent.VK_W,modifiers=KeyEvent.CTRL_DOWN_MASK or KeyEvent.SHIFT_DOWN_MASK)
+    ps.focused()
+    ps.expect("close shell") { !newProcess.isAlive && tabs.items.size==1 }
+    check("617" in ps.screen())
+    println("PASS  CMD, history, console search, independent sessions, theme switch, hide, restore, restart and close")
+
+    w.newFile()
+    val doc=checkNotNull(w.doc)
+    val psProcess=ps.process()
+    tabs.open(ShellProfile.Cmd)
+    val second=checkNotNull(tabs.selected)
+    second.focused()
+    second.expect("second prompt") { w.dir.name in second.screen() }
+    val cmdProcess=second.process()
+    second.type("set SOLAR_DOCK=9281\n")
+    fun bounds(label:String)=checkNotNull(window.findControl(label)) { "Missing "+label }.boundsInWindow
+    fun point(x:Float,y:Float)=bounds("editor-area").let {
+        androidx.compose.ui.geometry.Offset(it.left+it.width*x,it.top+it.height*y)
+    }
+    suspend fun move(tab:TerminalSession,to:androidx.compose.ui.geometry.Offset,source:String="tab:"+tab.name) {
+        val from=bounds(source).center
+        window.clickAt(from,MouseEvent.BUTTON1,to) {
+            val zone=window.findControl("tab-drop-zone")?.boundsInWindow
+            check(zone?.contains(to)==true) { "Wrong drop zone $zone for $source from $from to $to, current=${w.panes.current.selected?.name} dock=${tabs.selected?.name}" }
+        }
+        delay(180)
+        check(tab.running && tab.widget?.isShowing==true) { "Session lost: ${tab.name}" }
+        tab.focused()
+    }
+    move(second,point(.94f,.5f))
+    check(tabs.selected===ps && ps.widget!!.isShowing && w.panes.current.selected===second)
+    move(ps,point(.78f,.94f))
+    check(tabs.selected==null && w.bottom==null && w.panes.owner(ps)!==w.panes.owner(second))
+    check(doc===w.panes.owner(doc)?.selected && second.widget!!.isShowing)
+    move(second,point(.78f,.8f))
+    check(w.panes.owner(ps)===w.panes.owner(second) && !ps.widget!!.isShowing)
+    second.type("echo %SOLAR_DOCK%\n")
+    second.expect("state after docking") { second.screen().lines().any { it.trim()=="9281" } }
+    move(second,bounds("Terminal  Ctrl+backtick").center)
+    check(tabs.selected===second && w.bottom==Bottom.Terminal && ps.widget!!.isShowing)
+    move(ps,bounds("Terminal").center)
+    check(tabs.selected===ps && w.panes.root is TabGroup && w.doc===doc)
+    check(ps.process()===psProcess && second.process()===cmdProcess)
+    move(ps,point(.5f,.5f),"terminal-title")
+    check(w.panes.owner(ps)===w.panes.owner(doc))
+    window.clickControl("tab:"+doc.name)
+    check(w.doc===doc && ps.running && !ps.widget!!.isShowing)
+    window.clickControl("tab:"+ps.title)
+    ps.focused()
+    check(ps.process()===psProcess)
+    window.clickControl("Editor actions")
+    delay(250)
+    window.clickControl("New terminal")
+    val extra=w.panes.current.selected as TerminalSession
+    check(extra!==ps && tabs.selected===second)
+    extra.focused()
+    val extraProcess=extra.process()
+    extra.key(KeyEvent.VK_W,modifiers=KeyEvent.CTRL_DOWN_MASK or KeyEvent.SHIFT_DOWN_MASK)
+    ps.focused()
+    ps.expect("close editor terminal") { !extraProcess.isAlive && extra !in tabs.items }
+    window.clickControl("Move to Terminal panel")
+    ps.focused()
+    check(tabs.selected===ps && w.doc===doc)
+    suspend fun menuCommand(tab:TerminalSession,name:String) {
+        window.clickAt(bounds("tab:"+tab.name).center,MouseEvent.BUTTON3)
+        delay(220)
+        window.clickControl(name)
+        delay(180)
+        tab.focused()
+    }
+    menuCommand(ps,"Open as Editor Tab")
+    check(w.panes.owner(ps)===w.panes.owner(doc) && tabs.selected===second)
+    menuCommand(ps,"Return to Tool Window")
+    check(tabs.selected===ps && w.doc===doc)
+    ps.key(KeyEvent.VK_ENTER,modifiers=KeyEvent.ALT_DOWN_MASK or KeyEvent.SHIFT_DOWN_MASK)
+    ps.expect("open terminal in editor") { w.panes.current.selected===ps && tabs.selected===second }
+    delay(240)
+    ps.focused()
+    window.clickControl("Move to Terminal panel")
+    ps.focused()
+    check(tabs.selected===ps && ps.process()===psProcess)
+    tabs.close(second)
+    ps.type("echo (678+2)\n")
+    ps.expect("input after moving") { ps.screen().lines().any { it.trim()=="680" } && !cmdProcess.isAlive }
+    println("PASS  Live terminal tabs split, merge and return to dock with focus, process and shell state intact")
+
+    val file=w.data.resolve("interactive.lm").apply { writeText("let answer = input(\"Value? \"); outln \"Got \" + answer;") }
+    w.open(file)
+    delay(350)
+    w.run()
+    val run=checkNotNull(w.output.session)
+    run.focused()
+    run.expect("Lumen input prompt") { "Value?" in run.screen() }
+    run.type("123\n")
+    run.expect("Lumen result") { "Got 123" in run.screen() && run.exitCode==0 }
+    check(!w.output.running && ps.running)
+    println("PASS  Interactive Lumen program under F5")
+    w.run()
+    val waiting=checkNotNull(w.output.session)
+    waiting.focused()
+    waiting.expect("second prompt") { "Value?" in waiting.screen() }
+    val children=ProcessHandle.of(waiting.process().pid()).get().descendants().use { it.toList() }
+    check(children.isNotEmpty())
+    waiting.key(KeyEvent.VK_F5,modifiers=KeyEvent.SHIFT_DOWN_MASK)
+    waiting.expect("Shift+F5 stops the running program") { children.none { it.isAlive } && !w.output.running }
+    println("PASS  Shift+F5 terminates the program and compiler")
+    w.toggle(Bottom.Terminal)
+    ps.focused()
+    val process=ps.process()
+    tabs.close(ps)
+    withTimeout(5000) { while(process.isAlive) delay(50) }
+    check(tabs.items.isEmpty() && w.bottom==null)
+    println("PASS  Closing the last tab terminates its shell")
+}
 
 private fun verifyHighlighting() {
     check(isLumenSignature("const strict let x: *i64") && isLumenSignature("typeof"))
@@ -49,9 +348,46 @@ private fun verifyHighlighting() {
     val marked=Analysis(issues=listOf(error,warning),hints=listOf(Insert(1,"hint")))
     val view=render("let",marked)
     check(view.annotated==render("let",marked.copy(issues=emptyList())).annotated)
+    check(view.lenses==mapOf(0 to listOf(error,warning)))
+    val pair=render("a\nb\n",Analysis(issues=listOf(missing,missing.copy(row=1))))
+    check(pair.lenses.keys==setOf(0,2))
     check(view.issueAt(0)==error && view.issueAt(2)==null && view.issueAt(5)==error)
     check(render("",Analysis(issues=listOf(error))).underlines.single().start==0)
     println("PASS  Diagnostic underlines preserve syntax colors and handle EOF, line breaks and hints")
+
+    val sample="sum(10, 20);\nlet x: auto = 1;"
+    val doc=Document(null,"sample.lm",sample)
+    val params=listOf(Insert(4," a: ",true),Insert(8," b: ",true),Insert(sample.indexOf(" =")," i64 "))
+    doc.analysis=Analysis(lexical(sample),listOf(missing.copy(row=1)),params)
+    doc.replace("",5,6)
+    check(doc.analysis.marks==lexical(doc.text))
+    check(doc.analysis.hints[0]==params[0] && doc.analysis.hints[1].at==7)
+    doc.replace("42",4,5)
+    check(doc.analysis.hints==params && doc.analysis.marks==lexical(doc.text))
+    doc.replace("\n  ",4,4)
+    check(doc.analysis.hints.first().at==7 && doc.analysis.issues.single().row==2)
+    doc.replace("",7,9)
+    check(doc.analysis.hints.size==2 && doc.analysis.hints[0].text==" b: ")
+    val auto=doc.text.indexOf("auto")
+    doc.replace("str",auto,auto+4)
+    check(doc.analysis.hints.single().text==" b: ")
+
+    // Count token reads rather than timing the test on a particular GPU.
+    val big="let x = 1;\n".repeat(10000)
+    var reads=0
+    val counting=object:AbstractList<Mark>() {
+        override val size=10000
+        override fun get(index:Int):Mark {
+            reads++
+            return Mark(index*11,index*11+3,"keyword")
+        }
+    }
+    val screen=Display(big,jetBrainsDark,starts(big),Analysis(counting),true,emptyMap(),emptySet(),
+        viewportColors=true,orderedMarks=true)
+    val painted=screen.section(99000,99110)
+    check(painted.spanStyles.size==10 && reads<40) { "Read $reads marks" }
+    check(screen.section(99000,99110)===painted)
+    println("PASS  Local edits retain parameter hints and painting reads only visible tokens")
 }
 
 private suspend fun verifyIncludes(root:File) {
@@ -92,15 +428,36 @@ fun verify() = runBlocking {
     val plain=com.google.gson.JsonParser.parseString("""{"kind":"plaintext","value":"**raw**"}""")
     check(hoverTip(plain)==HoverTip("**raw**"))
     val marked=com.google.gson.JsonParser.parseString("""[{"language":"cpp","value":"int x;"},"**info**"]""")
-    check(hoverTip(marked)==HoverTip("```cpp\nint x;\n```\n\n**info**",markdown=true))
+    check(hoverTip(marked)==HoverTip("```cpp\nint x;\n```\n\n**info**",HoverKind.Markdown))
     println("PASS  LSP plaintext and legacy Markdown hover formats")
     val root=Files.createTempDirectory("solar-check-").toFile()
     val app=Workspace(root,root,this)
     try {
-        check(app.prefs.colors===jetBrainsDark && app.prefs.font=="JetBrains Mono")
+        verifyEditing(root.resolve("editing"))
+        verifyPreferences(root.resolve("options"))
+        check(Options(root,defaults=true).colors===jetBrainsDark && Options(root,defaults=true).font=="JetBrains Mono")
+        check(app.prefs.themes.zipWithNext().all { (a,b) ->
+            if(a.dark==b.dark) a.name.compareTo(b.name,ignoreCase=true)<=0 else a.dark
+        }) { "Expected dark schemes first and alphabetical order within each group" }
         for(p in app.prefs.themes) {
+            check(p.toolWindow!=p.bg && p.tab!=p.inactiveTab && p.focusBorder!=p.tab) { p.name }
+            for(surface in listOf(p.bg,p.toolWindow,p.panel,p.tab,p.inactiveTab)) {
+                val fill=surface.luminance()+.05f
+                for(color in listOf(p.fg,p.muted,p.accent)) {
+                    val ink=color.luminance()+.05f
+                    check(maxOf(ink,fill)/minOf(ink,fill)>=4.5f) { "Low text contrast in "+p.name+" on "+surface }
+                }
+            }
+            for((hover,color) in listOf(p.warningHover to p.warn,p.errorHover to p.red)) {
+                check(hover.border==color) { p.name }
+                check(hover.background==color.copy(if(p.dark) .42f else .17f).compositeOver(p.panel)) { p.name }
+                val fgLight=hover.text.luminance()+.05f
+                val bgLight=hover.background.luminance()+.05f
+                check(maxOf(fgLight,bgLight)/minOf(fgLight,bgLight)>=4.5f) { p.name }
+            }
             check(setOf(p.style("comment"),p.style("comment_doc"),p.style("comment_warning")).size==3) { p.name }
         }
+        println("PASS  Warning and error hover colors and contrast in ${app.prefs.themes.size} themes")
         val golden=app.prefs.themes.first { it.name=="Golden Hour" }
         check(!golden.dark && golden.bg==androidx.compose.ui.graphics.Color(0xfff5ede6))
         app.prefs.colors=golden
@@ -140,9 +497,30 @@ fun verify() = runBlocking {
         check(d.analysis.marks.any { it.kind=="macro_function" }) { app.service(d).state }
         check(d.analysis.issues.none { !it.warning }) { d.analysis.issues }
         check(d.analysis.hints.isNotEmpty())
+        val before=d.analysis
+        val header="// test 🙂\n"
+        d.replace(header,0,0)
+        val shifted=before.hints.map { it.copy(at=it.at+header.length) }
+        check(d.analysis.hints==shifted)
+        val oldMacro=before.marks.first { it.kind=="macro_function" }
+        check(d.analysis.marks.any { it.from==oldMacro.from+header.length && it.kind==oldMacro.kind })
+        app.service(d).analyze(d,root)
+        check(d.analysis.hints==shifted)
+        d.history(true)
+        check(d.analysis.hints==before.hints)
+        app.service(d).analyze(d,root)
+        check(d.analysis.marks==before.marks && d.analysis.hints==before.hints)
+        val oldTokens=intArrayOf(0,0,3,0,0,0,4,1,7,0)
+        val edit=com.google.gson.JsonParser.parseString("""{"edits":[{"start":6,"deleteCount":1,"data":[7]}]}""").asJsonObject
+        check(tokenData(oldTokens,edit)!!.contentEquals(intArrayOf(0,0,3,0,0,0,7,1,7,0)))
+        check(tokenData(null,edit)==null)
+        println("PASS  Live Lumen highlights and inlays survive edits, UTF-16 shifts and undo")
         val folds=braces(code,d.offsets)
         val display=Display(code,app.prefs.colors,d.offsets,d.analysis,true,folds,emptySet())
         val visual=display.annotated.text
+        val windowed=Display(code,app.prefs.colors,d.offsets,d.analysis,true,folds,emptySet(),
+            viewportColors=true,orderedMarks=true)
+        check(windowed.section(0,visual.length)==display.annotated)
         check(visual.length>code.length)
         for(i in 0..code.length) {
             val mapped=display.originalToTransformed(i)
@@ -169,6 +547,12 @@ fun verify() = runBlocking {
              {"label":"start(str)","kind":3,"detail":"void","insertText":"start"}]
         """).asJsonArray,"sta")
         check(suggestions.map {it.name}==listOf("static","start","start","va_start"))
+        val docs=completionItems(com.google.gson.JsonParser.parseString("""
+            [{"label":"one","documentation":{"kind":"markdown","value":"**one**"}},
+             {"label":"two","documentation":"*plain*"},{"label":"three","data":{"id":17}}]
+        """).asJsonArray,"",resolve=true)
+        check(docs[0].documentation==HoverTip("**one**",HoverKind.Markdown) && docs[0].resolveItem==null)
+        check(docs[1].documentation==HoverTip("*plain*") && docs[2].resolveItem?.obj("data")?.num("id")==17)
         check(suggestions.last().match==3 && suggestions[1].suffix=="(i64)")
         val mid=Document(null,"test.lm","obj.staTail();")
         mid.jump(7)
@@ -201,29 +585,50 @@ fun verify() = runBlocking {
         println("PASS  Real Lumen LSP tokens, hints, hover, completion, F12 and diagnostics")
         val cpp=translate(app.prefs.compiler,root,code)
         check(cpp.code.isNotBlank() && cpp.match(3)!=null)
-        val run=root.resolve("run.lm").apply { writeText("outln 42;") }
+        val dep=root.resolve("run-dependency.lm").apply { writeText("let answer = 1;") }
+        app.open(dep)
+        val dependency=checkNotNull(app.doc)
+        dependency.replace("42",dependency.text.indexOf('1'),dependency.text.indexOf('1')+1)
+        val run=root.resolve("run.lm").apply { writeText("outln 0;") }
         app.open(run)
+        run.writeText("#include \"run-dependency.lm\"\noutln answer;")
         app.run()
         withTimeout(60000) { while(app.output.running) delay(50) }
+        check(app.doc?.text==run.readText() && !dependency.dirty && d.dirty)
         check("42" in app.output.text && "exit code 0" in app.output.text) { app.output.text }
+        app.closeTab(dependency)
         println("PASS  C++ source map and compile/run")
         val plan=steps(Task("Echo","echo @AT_FILE\nSLEEP: 0.02\nOPEN: run.lm"),f,root)
         var opened:File?=null
         app.output.sequence(plan,root) {opened=it}
         withTimeout(8000) {while(app.output.running) delay(50)}
         check(f.name in app.output.text && opened==run) { app.output.text }
-        app.preview(Extra.Split)
-        app.focused=d
-        check(app.active===d)
+        val runDoc=checkNotNull(app.doc)
+        app.split()
+        val left=checkNotNull(app.panes.owner(d))
+        val right=checkNotNull(app.panes.owner(runDoc))
+        check(left!==right && app.active===runDoc)
+        app.show(d)
+        check(app.active===d && app.panes.current===left)
         app.settingsTab()
-        app.dropTab(SettingsTab,SplitEdge.Bottom)
-        check(app.settingsInSide && app.secondary==null && d in app.tabs && app.doc?.path==run)
-        app.dropTab(d,SplitEdge.Right)
-        check(app.secondary===d && app.settingsOpen && !app.settingsInSide)
-        app.dropTab(SettingsTab,SplitEdge.Left)
+        app.dropTab(SettingsTab,left,SplitEdge.Bottom)
+        val tree=app.panes.root as PaneSplit
+        check(!tree.stacked && (tree.first as PaneSplit).stacked && tree.second===right)
+        app.dropTab(d,right,SplitEdge.Right)
+        check(tree.first===app.panes.owner(SettingsTab) && (tree.second as PaneSplit).first===right)
+        app.settingsTab()
         app.closeActive()
-        check(!app.settingsOpen && app.extra==null && app.doc?.path==run && d in app.tabs)
-        println("PASS  Swap a split file with Settings and close the focused settings pane")
+        check(!app.settingsOpen && app.panes.root===tree.second && app.doc===runDoc && d in app.tabs)
+        app.unsplit(checkNotNull(app.panes.owner(d)))
+        check(app.panes.root===right && right.items.toSet()==setOf(runDoc,d))
+        app.split(right,SplitEdge.Left)
+        app.preview(Extra.Snap)
+        check(app.extra==Extra.Snap)
+        app.closeSide()
+        check(app.panes.root is PaneSplit)
+        app.unsplit(app.panes.current)
+        app.show(runDoc)
+        println("PASS  Nested split, move file, close Settings and preserve sibling subtree")
         println("PASS  Task execution, path with spaces, delayed open and split editor")
         if(System.getenv("SOLAR_CHECK_SERVERS")=="1") {
             val cases=listOf("calc.cpp" to "int twice(int x) {return 2*x;}\nint main(){return twice(3);}\n",
@@ -457,8 +862,27 @@ suspend fun verifyLineNumbers(window:androidx.compose.ui.awt.ComposeWindow,w:Wor
             withTimeout(6000) { while(doc.analysis.marks.isEmpty()) delay(60) }
             samples.add(top())
             check(samples==setOf(initial)) { "Line 61 moved during typing (wrap=$wrapped): $initial -> $samples" }
+
+            fun linePitch():Float {
+                val field=checkNotNull(window.findControl(doc.text))
+                val results=mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+                check(field.config[SemanticsActions.GetTextLayoutResult].action!!.invoke(results))
+                val layout=results.first()
+                return layout.getLineTop(3)-layout.getLineTop(2)
+            }
+            // Compare against the unrounded 25 sp base pitch. Scaling a measured
+            // pixel height would amplify rounding at fractional display scales.
+            val normal=25.0*window.graphicsConfiguration.defaultTransform.scaleY
+            for(target in listOf(9,24,15)) {
+                opts.zoomBy(target-opts.size)
+                delay(180)
+                val actual=linePitch()
+                check(kotlin.math.abs(actual-normal*target/15f)<=1.5f) {
+                    "Unexpected line pitch at $target sp (wrap=$wrapped): $actual, base $normal"
+                }
+            }
         }
-        println("PASS  Stable line numbers while editing scrolled and wrapped code")
+        println("PASS  Stable line numbers and proportional line spacing with and without wrapping")
     } finally {
         opts.size=size
         opts.spacing=spacing
@@ -613,8 +1037,8 @@ suspend fun verifyNavigation(window:androidx.compose.ui.awt.ComposeWindow,w:Work
 suspend fun verifyThemes(window:androidx.compose.ui.awt.ComposeWindow,w:Workspace,capture:suspend (String)->Unit) {
     val original=w.prefs.colors
     val doc=w.doc
-    suspend fun hoverClose() {
-        val center=checkNotNull(window.findControl("Close")).boundsInWindow.center
+    suspend fun hover(label:String) {
+        val center=checkNotNull(window.findControl(label)).boundsInWindow.center
         val scale=window.graphicsConfiguration.defaultTransform
         val pane=window.contentPane
         val point=java.awt.Point((center.x/scale.scaleX).toInt(),(center.y/scale.scaleY).toInt())
@@ -625,13 +1049,51 @@ suspend fun verifyThemes(window:androidx.compose.ui.awt.ComposeWindow,w:Workspac
         }
         delay(180)
     }
+    val density=window.graphicsConfiguration.defaultTransform.scaleY.toFloat()
+    for(label in listOf("Main menu","Run  F5","Run actions","Go to file  Ctrl+P","Settings  Ctrl+,")) {
+        val button=checkNotNull(window.findControl(label)) { label }
+        val bounds=button.boundsInWindow
+        check(button.config.contains(androidx.compose.ui.semantics.SemanticsActions.OnClick) &&
+            minOf(bounds.width,bounds.height)>=32*density-1 && kotlin.math.abs(bounds.center.y-22*density)<=1f) {
+            "Expected a centered toolbar button with a 32 dp click target for $label, got $bounds"
+        }
+    }
+    hover("Run  F5")
+    capture("toolbar-run-hover")
+    hover("run-selector")
+    capture("run-selector-hover")
+    hover("Settings  Ctrl+,")
+    capture("settings-hover")
+    hover("CodeSnap")
+    capture("right-rail-hover")
+    hover("Main menu")
+    capture("main-menu-hover")
+    hover("project-selector")
+    capture("project-selector-hover")
+    hover("Structure  Ctrl+Q")
+    capture("structure-hover")
+    hover("Project  Ctrl+B")
+    capture("project-hover")
     w.prefs.colors=w.prefs.themes.first { it.name=="Lumen Daylight" }
     delay(350)
-    hoverClose()
+    capture("daylight-project-hover")
+    hover("Run actions")
+    capture("daylight-run-actions-hover")
+    hover("CodeSnap")
+    capture("daylight-right-rail-hover")
+    hover("Project actions")
+    capture("daylight-project-actions-hover")
+    hover("New file  Ctrl+N")
+    capture("daylight-editor-new-hover")
+    hover("Close")
     capture("daylight")
     w.settingsTab()
     delay(350)
     capture("daylight-settings")
+    window.clickControl("nav:Themes")
+    delay(350)
+    w.settingsState?.filter="Moss"
+    delay(250)
     window.clickControl("Moss & Honey")
     delay(350)
     check(w.settings && w.prefs.colors.name=="Moss & Honey")
@@ -639,7 +1101,19 @@ suspend fun verifyThemes(window:androidx.compose.ui.awt.ComposeWindow,w:Workspac
     window.clickControl("Close")
     delay(350)
     check(!w.settingsOpen && w.doc===doc)
-    hoverClose()
+    hover("Project  Ctrl+B")
+    capture("moss-project-hover")
+    hover("Run actions")
+    capture("moss-run-actions-hover")
+    hover("Settings  Ctrl+,")
+    capture("moss-settings-hover")
+    hover("CodeSnap")
+    capture("moss-right-rail-hover")
+    hover("New file")
+    capture("moss-project-new-hover")
+    hover("Editor actions")
+    capture("moss-editor-actions-hover")
+    hover("Close")
     capture("moss")
     w.prefs.colors=original
     println("PASS  Live light and dark themes in Settings and editor")
@@ -663,7 +1137,7 @@ suspend fun verifyProjectDivider(window:androidx.compose.ui.awt.ComposeWindow,w:
     val scale=window.graphicsConfiguration.defaultTransform.scaleX.toFloat()
     suspend fun drag(dx:Float) {
         val initial=area()
-        val start=androidx.compose.ui.geometry.Offset(initial.left-2.5f*scale,initial.center.y)
+        val start=androidx.compose.ui.geometry.Offset(initial.left-Ui.gap.value*.5f*scale,initial.center.y)
         val times=mutableListOf<Long>()
         val before=layout()
         window.clickAt(start,MouseEvent.BUTTON1,start+androidx.compose.ui.geometry.Offset(dx*scale,0f),dragStep={
@@ -692,6 +1166,7 @@ suspend fun verifyProjectDivider(window:androidx.compose.ui.awt.ComposeWindow,w:
 
 suspend fun verifyLargeFolding(window:androidx.compose.ui.awt.ComposeWindow,w:Workspace,capture:suspend (String)->Unit) {
     w.prefs.lsp=System.getenv("SOLAR_TEST_FOLD")=="clangd"
+    w.prefs.hints=true
     w.prefs.wrap=false
     w.prefs.size=14
     w.open(home.resolve("lumen-lsp.cpp"))
@@ -763,12 +1238,14 @@ suspend fun verifyLargeFolding(window:androidx.compose.ui.awt.ComposeWindow,w:Wo
         delay(400)
         check((bottomBrace in d.collapsed)==(pass==0) && d.value.selection.start==0)
         check(bottomArrow()!=null) { "Lost line "+(bottomRow+1)+" after folding at EOF" }
-        println("EOF fold, line "+(bottomRow+1)+" is visible")
         d.analysis=if(pass==0) savedAnalysis.copy(hints=savedAnalysis.hints+Insert(d.offsets[1],"hint: ")) else savedAnalysis
         delay(500)
         check(bottomArrow()!=null) { "Lost line "+(bottomRow+1)+" after inlay update" }
     }
-    println("PASS  Folding at EOF with an off-screen caret and delayed inlays")
+    // Explicit navigation to the unchanged caret position must still work.
+    d.jump(0)
+    withTimeout(3000) { while(window.findControl("2")==null || bottomArrow()!=null) delay(50) }
+    println("PASS  Folding at EOF with an off-screen caret, delayed inlays and explicit navigation")
     w.prefs.wrap=true
     d.jump(d.offsets[row],d.offsets[row]+6)
     delay(800)
@@ -882,10 +1359,27 @@ suspend fun verifyZoom(window:androidx.compose.ui.awt.ComposeWindow,w:Workspace,
     }
     try {
         val height=numberHeight()
+        w.prefs.wheelZoom=false
+        wheel(preview.center.x,-1)
+        check(w.prefs.size==original && numberHeight()==height)
+        w.prefs.wheelZoom=true
+        w.prefs.zoomAll=false
+        delay(150)
+        repeat(3) {wheel(preview.center.x,-1)}
+        check(w.prefs.size==original && numberHeight()>height)
+        w.prefs.zoomAll=true
+        delay(150)
+        check(numberHeight()==height)
         wheel(preview.center.x,-1)
         check(w.prefs.size==original+1) { "Ctrl+wheel in C++ preview: "+w.prefs.size }
         wheel((area.left+preview.left)/2,1)
         check(w.prefs.size==original) { "Ctrl+wheel in editor: "+w.prefs.size }
+        w.prefs.size=16
+        delay(180)
+        val full=numberHeight()
+        w.prefs.zoomBy(-8)
+        delay(180)
+        check(kotlin.math.abs(numberHeight()-full/2f)<=1.5f) { "C++ preview spacing did not scale with zoom" }
         w.prefs.size=35
         delay(200)
         wheel(preview.left+25,-1)
@@ -913,7 +1407,7 @@ suspend fun verifyDiagnosticTip(window:androidx.compose.ui.awt.ComposeWindow,w:W
         val scale=window.graphicsConfiguration.defaultTransform
         suspend fun hover(x:Int) {
             val point=java.awt.Point((field.left/scale.scaleX).toInt()+x,
-                (field.top/scale.scaleY+2.5*(w.prefs.size+4+w.prefs.spacing)).toInt())
+                (field.top/scale.scaleY+2.5*w.prefs.codeLineHeight(w.prefs.size)).toInt())
             val target=checkNotNull(javax.swing.SwingUtilities.getDeepestComponentAt(window.contentPane,point.x,point.y))
             val at=javax.swing.SwingUtilities.convertPoint(window.contentPane,point,target)
             java.awt.EventQueue.invokeLater {
@@ -921,25 +1415,34 @@ suspend fun verifyDiagnosticTip(window:androidx.compose.ui.awt.ComposeWindow,w:W
             }
             delay(650)
         }
-        hover(6)
-        check(doc.tip==HoverTip(error.message,true) && window.findControl(error.message)!=null) { "Error hover: "+doc.tip }
-        hover(150)
-        check(doc.tip==null) { "Error tooltip leaked into empty space" }
-        doc.analysis=doc.analysis.copy(issues=listOf(error.copy(warning=true)))
-        hover(3)
-        check(doc.tip==HoverTip(error.message,false)) { "Warning hover: "+doc.tip }
-        hover(150)
-        println("PASS  Error tooltip on const reassignment, warning styling and empty space")
-        fun captureDocs(name:String) {
+        fun captureDocs(name:String,tag:String="hover-docs") {
             if(System.getenv("SOLAR_CAPTURE_DOCS")!="1" || !window.isActive) return
             val origin=window.contentPane.locationOnScreen
-            val bounds=checkNotNull(window.findControl("hover-docs")).boundsInWindow
+            val bounds=checkNotNull(window.findControl(tag)).boundsInWindow
             val rect=java.awt.Rectangle(origin.x+(bounds.left/scale.scaleX).toInt(),
                 origin.y+(bounds.top/scale.scaleY).toInt(),(bounds.width/scale.scaleX).toInt(),(bounds.height/scale.scaleY).toInt())
             val shot=java.awt.Robot(window.graphicsConfiguration.device).createMultiResolutionScreenCapture(rect)
             javax.imageio.ImageIO.write(shot.resolutionVariants.last() as java.awt.image.BufferedImage,
                 "png",home.resolve("build_input/jewel-hover-$name.png"))
         }
+        hover(6)
+        check(doc.tip==HoverTip(error.message,HoverKind.Error) && window.findControl(error.message)!=null) { "Error hover: "+doc.tip }
+        hover(150)
+        check(doc.tip==null) { "Error tooltip leaked into empty space" }
+        doc.edit(TextFieldValue("final let a = 10;\n\n#warning \"This is Warning\""))
+        try {
+            withTimeout(6000) { while(doc.analysis.issues.none { it.warning && it.row==2 }) delay(80) }
+            val warning=doc.analysis.issues.first { it.warning && it.row==2 }
+            check(warning.message=="This is Warning") { warning.message }
+            hover(6)
+            check(doc.tip==HoverTip(warning.message,HoverKind.Warning) && window.findControl(warning.message)!=null) {
+                "Warning hover: "+doc.tip
+            }
+            captureDocs("warning","hover-message")
+            hover(150)
+            capture("warning-row")
+        } finally { doc.history(true) }
+        println("PASS  Error tooltip on const reassignment, warning styling and empty space")
         doc.edit(TextFieldValue("let a = 10;\n\noutln a;"))
         try {
             withTimeout(6000) { while(doc.analysis.marks.isEmpty()) delay(80) }
@@ -952,7 +1455,7 @@ suspend fun verifyDiagnosticTip(window:androidx.compose.ui.awt.ComposeWindow,w:W
             }
             captureDocs("signature")
             val generic="fn identity[T](value) -> *T"
-            doc.tip=HoverTip("**$generic**\n\n---\n\n**fn read(p: *i64) -> *i64**",markdown=true)
+            doc.tip=HoverTip("**$generic**\n\n---\n\n**fn read(p: *i64) -> *i64**",HoverKind.Markdown)
             withTimeout(3000) { while(window.findControl(generic)==null) delay(50) }
             check(window.findControl("fn read(p: *i64) -> *i64")!=null)
             hover(150)
@@ -964,14 +1467,14 @@ suspend fun verifyDiagnosticTip(window:androidx.compose.ui.awt.ComposeWindow,w:W
             hover(62)
             withTimeout(6000) { while(window.findControl("hover-docs")==null) delay(80) }
             val tip=checkNotNull(doc.tip)
-            check(tip.markdown && tip.text.startsWith("**typeof**")) { tip }
+            check(tip.kind==HoverKind.Markdown && tip.text.startsWith("**typeof**")) { tip }
             check(window.findControl("typeof")!=null)
             val example=tip.text.substringAfter("```lumen\n").substringBefore("\n```")
             check("echo typeof(x)" in example && window.findControl(example)!=null) { example }
             captureDocs("docs")
             println("PASS  Real typeof Markdown title and highlighted Lumen example")
             doc.tip=HoverTip("# Scroll test\n\n- **Item**\n\n| Key | Data |\n| --- | --- |\n| a | 1 |\n\n"+
-                (1..45).joinToString("\n\n") { "Paragraph "+it },markdown=true)
+                (1..45).joinToString("\n\n") { "Paragraph "+it },HoverKind.Markdown)
             withTimeout(3000) { while(window.findControl("Scroll test")==null) delay(50) }
             check(window.findControl("Item")!=null && window.findControl("Data")!=null)
             val mid=checkNotNull(window.findControl("hover-docs")).boundsInWindow.center
@@ -997,6 +1500,23 @@ suspend fun verifyDiagnosticTip(window:androidx.compose.ui.awt.ComposeWindow,w:W
             println("PASS  Markdown lists, tables and scrollable documentation")
             hover(180)
         } finally { doc.history(true) }
+        val pair="""final fn create_person(name: str, age: i64) -> Namespace : {
+    ret namespace {};
+}
+
+let p1 = create_person("Ivan", 20)
+outln p1::name
+outln p1::age;
+"""
+        doc.edit(TextFieldValue(pair))
+        try {
+            withTimeout(6000) { while(doc.analysis.issues.count { !it.warning }<2) delay(80) }
+            val display=Display(pair,w.prefs.colors,doc.offsets,doc.analysis,w.prefs.hints,emptyMap(),emptySet())
+            check(display.lenses.size>=2) { doc.analysis.issues }
+            delay(250)
+            capture("error-lens-pair")
+            println("PASS  Multiple ErrorLens rows for missing semicolons")
+        } finally { doc.history(true) }
         val sample="const strict let a: auto = 10;\n\noutln a\n\noutln typeof(a);"
         doc.edit(TextFieldValue(sample))
         try {
@@ -1006,7 +1526,7 @@ suspend fun verifyDiagnosticTip(window:androidx.compose.ui.awt.ComposeWindow,w:W
             delay(200)
             capture("missing-semicolon")
             hover(54)
-            check(doc.tip==HoverTip(point.message,true)) { "Missing semicolon hover: "+doc.tip }
+            check(doc.tip==HoverTip(point.message,HoverKind.Error)) { "Missing semicolon hover: "+doc.tip }
             hover(150)
             println("PASS  Lumen missing semicolon tooltip on last visible character")
         } finally { doc.history(true) }
@@ -1023,70 +1543,84 @@ suspend fun verifyTabDrag(window:androidx.compose.ui.awt.ComposeWindow,w:Workspa
     delay(450)
     fun bounds(label:String)=checkNotNull(window.findControl(label)) { "Missing "+label }.boundsInWindow
     val area=bounds("editor-area")
-    val left=area.center.copy(x=area.left+area.width*.22f)
-    val right=area.center.copy(x=area.left+area.width*.81f)
-    val top=area.center.copy(y=area.top+area.height*.18f)
-    val bottom=area.center.copy(y=area.top+area.height*.82f)
-    fun checkZone(point:androidx.compose.ui.geometry.Offset) {
-        val zone=checkNotNull(window.findControl("tab-drop-zone"))
-        check(zone.boundsInWindow.contains(point) && zone.children.isEmpty())
-    }
+    fun point(x:Float,y:Float)=androidx.compose.ui.geometry.Offset(area.left+area.width*x,area.top+area.height*y)
     val tab="tab:"+main.name
-    window.clickAt(bounds(tab).center,MouseEvent.BUTTON1,area.center)
-    check(w.doc===test && w.extra==null) { "Invalid drop changed tabs" }
-    window.clickAt(bounds(tab).center,MouseEvent.BUTTON1,right) {
-        capture("drag")
-        checkZone(right)
+    val other="tab:"+test.name
+    suspend fun drag(label:String,x:Float,y:Float,shot:String?=null) {
+        val dest=point(x,y)
+        window.clickAt(bounds(label).center,MouseEvent.BUTTON1,dest) {
+            val zone=bounds("tab-drop-zone")
+            check(zone.contains(dest) && window.findControl("tab-drop-zone")!!.children.isEmpty()) {
+                "Wrong drop preview for "+label+" at "+dest+": "+zone
+            }
+            if(shot!=null) capture(shot)
+        }
+        delay(160)
     }
-    delay(400)
-    check(w.doc===test && w.secondary===main && w.extra==Extra.Split && w.active===main)
+    window.clickAt(bounds(tab).center,MouseEvent.BUTTON1,area.center)
+    check(w.doc===test && w.panes.root is TabGroup) { "Invalid drop changed tabs" }
+    drag(tab,.88f,.5f,"drag")
+    val root=w.panes.root as PaneSplit
+    val left=root.first as TabGroup
+    val right=root.second as TabGroup
+    check(left.selected===test && right.selected===main && w.active===main)
     check(test.dirty && test.value==before && bounds(tab).center.x>area.center.x)
     capture("dropped")
     w.newFile()
     val third=checkNotNull(w.doc)
+    val thirdTab="tab:"+third.name
     delay(250)
-    window.clickAt(bounds("tab:"+test.name).center,MouseEvent.BUTTON1,right) {
-        checkZone(right)
-    }
-    check(w.doc===third && w.secondary===test && bounds(tab).center.x<area.center.x)
-    check(test.value==before && test.dirty)
-    window.clickAt(bounds(tab).center,MouseEvent.BUTTON1,right)
-    check(w.doc===third && w.secondary===main)
+    check(w.panes.owner(third)===right)
+    drag(thirdTab,.78f,.87f)
+    val rightBranch=root.second as PaneSplit
+    check(rightBranch.stacked && rightBranch.first===right && root.first===left)
+    check(bounds(thirdTab).top>area.center.y && bounds(tab).top<area.center.y)
+    val savedDir=w.dir
+    val grid=dir.resolve("00-grid.lm").apply { writeText("outln 42;\n".repeat(240)) }
+    w.dir=dir
+    val fileTag="project-file:"+grid.path
+    withTimeout(5000) { while(window.findControl(fileTag)==null) delay(50) }
+    drag(fileTag,.25f,.12f,"drag-top")
+    val fourth=checkNotNull(w.doc)
+    check(fourth.path==grid.canonicalFile && w.tabs.size==4)
+    check(root.second===rightBranch && (root.first as PaneSplit).second===left)
+    val fourthTab="tab:"+fourth.name
+    check(bounds(fourthTab).bottom<bounds(other).top && bounds(other).right<bounds(thirdTab).left)
+    capture("nested-grid")
+    fourth.view.y.scrollTo(1250)
+    delay(200)
+    check(fourth.view.y.value==1250)
+    drag(other,.79f,.25f)
+    check(root.first===w.panes.owner(fourth) && root.second===rightBranch)
+    check(fourth.view.y.value==1250) { "Scroll changed when the neighboring group was removed" }
+    check(w.panes.owner(test)===right && right.selected===test && test.value==before && test.dirty)
+    window.clickControl(tab)
+    check(w.doc===main && right.selected===main)
     w.closeTab(third)
-    delay(180)
-    check(w.doc===test && w.secondary===main)
-    window.clickAt(bounds(tab).center,MouseEvent.BUTTON1,left)
-    check(w.extra==null && w.secondary==null && w.doc===main)
-    window.clickControl("tab:"+test.name)
-    check(w.doc===test && test.value==before)
-    window.clickAt(bounds("tab:"+test.name).center,MouseEvent.BUTTON1,right)
-    check(w.doc===main && w.secondary===test && test.value==before)
-    window.clickControl("Unsplit editor")
-    check(w.doc===main && w.extra==null && test in w.tabs)
-    val other="tab:"+test.name
-    window.clickAt(bounds(other).center,MouseEvent.BUTTON1,top) {
-        checkZone(top)
-        capture("drag-top")
-    }
+    check(root.second===right && w.doc===main)
+    w.closeTab(fourth)
     delay(250)
-    check(w.splitEdge==SplitEdge.Top && w.secondary===test && w.active===test)
-    check(bounds(other).bottom<bounds(tab).top && bounds(tab).top>area.top+area.height*.4f)
-    capture("stacked")
-    window.clickAt(bounds(other).center,MouseEvent.BUTTON1,left)
-    check(w.splitEdge==SplitEdge.Left && bounds(other).right<bounds(tab).left)
-    window.clickAt(bounds(other).center,MouseEvent.BUTTON1,bottom) {
-        checkZone(bottom)
-    }
-    check(w.splitEdge==SplitEdge.Bottom && bounds(other).top>area.top+area.height*.4f)
-    check(w.active===test && test.value==before && test.dirty)
-    window.clickAt(bounds(other).center,MouseEvent.BUTTON1,top)
-    check(w.extra==null && w.doc===test && test.value==before)
-    println("PASS  Split above, left and below, change orientation and merge")
+    check(w.panes.root===right && test.value==before)
+    drag(other,.12f,.5f)
+    check(bounds(other).right<bounds(tab).left && w.active===test)
+    window.clickControl("Unsplit editor")
+    check(w.panes.root is TabGroup && w.tabs.size==2)
     test.history(true)
     check(!test.dirty)
     w.closeTab(test)
-    println("PASS  Tab drag, invalid drop, split preview, move back, click, unsaved edits and undo")
     check(w.tabs.single()===main)
+    println("PASS  Nested four-pane grid, Project drag, center merge, unsplit, unsaved edits and undo")
+    delay(200)
+    window.clickControl("Editor actions")
+    window.clickControl("Split down")
+    check(w.panes.current.items.isEmpty() && (w.panes.root as PaneSplit).stacked)
+    drag(fileTag,.5f,.77f)
+    val below=checkNotNull(w.doc)
+    check(below.path==grid.canonicalFile && bounds(fourthTab).top>area.center.y)
+    w.closeActive()
+    check(w.doc===main && w.panes.root is TabGroup)
+    w.dir=savedDir
+    println("PASS  Split a single file, drop from Project into empty pane and close it")
     val settings="tab:Settings"
     val source=main.value
     w.settingsTab()
@@ -1094,30 +1628,27 @@ suspend fun verifyTabDrag(window:androidx.compose.ui.awt.ComposeWindow,w:Workspa
     state.filter="Moss"
     delay(350)
     window.clickAt(bounds(settings).center,MouseEvent.BUTTON1,area.center)
-    check(w.settingsInMain && w.extra==null)
-    window.clickAt(bounds(settings).center,MouseEvent.BUTTON1,right) {
-        checkZone(right)
-    }
-    delay(250)
-    check(w.settingsInSide && w.doc===main && bounds(settings).left>bounds(tab).right)
-    check(window.findControl("Moss & Honey")!=null && window.findControl("Save and close")!=null)
+    check(w.settings && w.panes.root is TabGroup)
+    drag(settings,.86f,.5f)
+    check(w.settings && bounds(settings).left>bounds(tab).right)
+    check(window.findControl("Moss & Honey")!=null && window.findControl("settings-ok")!=null)
     capture("settings-right")
     window.clickControl(tab)
-    check(!w.settings && w.settingsInSide)
+    check(!w.settings && w.active===main)
     window.clickControl(settings)
-    check(w.settings && w.settingsInSide)
-    window.clickAt(bounds(settings).center,MouseEvent.BUTTON1,bottom)
-    check(w.splitEdge==SplitEdge.Bottom && bounds(settings).top>bounds(tab).bottom)
-    window.clickAt(bounds(settings).center,MouseEvent.BUTTON1,left) { checkZone(left) }
-    check(w.splitEdge==SplitEdge.Left && bounds(settings).right<bounds(tab).left)
-    window.clickAt(bounds(settings).center,MouseEvent.BUTTON1,top)
-    check(w.splitEdge==SplitEdge.Top && bounds(settings).bottom<bounds(tab).top)
-    window.clickAt(bounds(settings).center,MouseEvent.BUTTON1,bottom) { checkZone(bottom) }
-    check(w.settingsInMain && w.extra==null && w.settingsState?.filter=="Moss")
-    window.clickAt(bounds(tab).center,MouseEvent.BUTTON1,left)
-    check(w.settingsInSide && w.splitEdge==SplitEdge.Right)
-    window.clickControl("Save and close")
-    check(!w.settingsOpen && w.extra==null && w.doc===main && main.value==source)
+    check(w.settings)
+    drag(settings,.27f,.87f)
+    check((w.panes.root as PaneSplit).stacked && bounds(settings).top>bounds(tab).bottom)
+    drag(settings,.12f,.25f)
+    check(bounds(settings).right<bounds(tab).left)
+    drag(settings,.78f,.12f)
+    check(bounds(settings).bottom<bounds(tab).top)
+    drag(settings,.5f,.77f)
+    check(w.settings && w.panes.root is TabGroup && w.settingsState?.filter=="Moss")
+    drag(tab,.12f,.5f)
+    check(bounds(tab).right<bounds(settings).left)
+    window.clickControl("settings-ok")
+    check(!w.settingsOpen && w.panes.root is TabGroup && w.doc===main && main.value==source)
     println("PASS  Settings tab drag on all edges, merge, focus, filter and closing beside a single file")
 }
 
@@ -1125,6 +1656,7 @@ suspend fun verifyCompletion(window:androidx.compose.ui.awt.ComposeWindow,d:Docu
     val old=d.text
     val code="""
 struct Stack { let size; }
+//? Returns the supplied value.
 fn start(value: i64) -> i64 : ret value;
 fn status() -> str : ret "ok";
 let stamp = 42;
@@ -1151,7 +1683,19 @@ outln state;
     }
     delay(240)
     request()
+    val startIndex=d.proposals.indexOfFirst { it.name=="start" }
+    check(startIndex>=0)
+    repeat(startIndex) { press(java.awt.event.KeyEvent.VK_DOWN) }
+    withTimeout(4500) { while(window.findControl("Returns the supplied value.")==null) delay(50) }
+    val menu=checkNotNull(window.findControl("completion-popup")).boundsInWindow
+    val docs=checkNotNull(window.findControl("completion-docs")).boundsInWindow
+    check(!menu.overlaps(docs) && d.text==code && d.value.selection.end==pos)
     capture("completion")
+    press(java.awt.event.KeyEvent.VK_DOWN)
+    withTimeout(4500) {
+        while(window.findControl("completion-docs")==null || window.findControl("Returns the supplied value.")!=null) delay(50)
+    }
+    repeat(d.chosen) { press(java.awt.event.KeyEvent.VK_UP) }
     press(java.awt.event.KeyEvent.VK_DOWN)
     check(d.chosen==1)
     press(java.awt.event.KeyEvent.VK_UP)
@@ -1167,6 +1711,8 @@ outln state;
     request()
     press(java.awt.event.KeyEvent.VK_ESCAPE)
     check(d.proposals.isEmpty() && d.text==code)
+    check(window.findControl("completion-docs")==null)
+    println("PASS  Completion docs resolve a partial word, follow selection and close with the menu")
     request()
     window.clickControl("Next Tip")
     check(window.findControl("↑ and ↓ to select")!=null)
@@ -1201,7 +1747,7 @@ outln state;
     check(d.text==old)
     println("PASS  Compact keyword completion and adaptive width for signatures")
     d.replace("#include ",0,old.length)
-    suspend fun typePath(s:String) {
+    suspend fun typeChars(s:String) {
         for(c in s) {
             val owner=checkNotNull(window.focusOwner)
             java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().redispatchEvent(owner,
@@ -1217,23 +1763,197 @@ outln state;
         }==true) { "Missing $name in ${d.text}, choices: ${d.proposals.map { it.name }}" }
     }
     delay(180)
-    typePath("\"")
+    typeChars("\"")
+    check(d.text=="#include \"\"" && d.value.selection.end==d.text.lastIndex) { d.text }
     waitFor("std/",visible=false) // May be below the first seven rows until filtered.
-    typePath("st")
+    typeChars("st")
     waitFor("std/")
     check(d.proposals.first().name=="std/")
     capture("include")
     press(java.awt.event.KeyEvent.VK_ENTER)
     waitFor("Stream/")
-    check(d.text=="#include \"std/")
+    check(d.text=="#include \"std/\"" && d.value.selection.end==d.text.lastIndex)
     capture("include-std")
     window.clickControl("Stream/")
     waitFor("Output.lm")
-    typePath("Out")
+    typeChars("Out")
     waitFor("Output.lm")
     press(java.awt.event.KeyEvent.VK_TAB)
     check(d.text=="#include \"std/Stream/Output.lm\"" && d.proposals.isEmpty()) { d.text }
+    check(d.value.selection.end==d.text.length)
+    d.replace("",0,d.text.length)
+    delay(150)
+    typeChars("([")
+    check(d.text=="([])" && d.col==2) { d.text }
+    press(java.awt.event.KeyEvent.VK_BACK_SPACE)
+    check(d.text=="()" && d.col==1)
+    typeChars(")")
+    check(d.text=="()" && d.col==2)
+    typeChars("{")
+    press(java.awt.event.KeyEvent.VK_ENTER)
+    check(d.text=="(){\n    \n}" && d.row==1 && d.col==4) { d.text }
+    println("PASS  Typed pairs, skipping closers, paired Backspace and Enter between braces")
     d.replace(old,0,d.text.length)
     d.jump(0)
     println("PASS  Typed #include, folder traversal via Enter and mouse, file insertion via Tab")
+}
+
+internal suspend fun verifySettingsUI(window:androidx.compose.ui.awt.ComposeWindow,w:Workspace,capture:suspend (String)->Unit) {
+    w.settingsTab()
+    delay(500)
+    capture("prefs-editor")
+    val initial=w.prefs.size
+    suspend fun step(name:String,up:Boolean) {
+        window.clickControl("number:"+name)
+        val input=checkNotNull(window.focusOwner)
+        java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().redispatchEvent(input,
+            java.awt.event.KeyEvent(input,java.awt.event.KeyEvent.KEY_PRESSED,System.currentTimeMillis(),
+                0,if(up) KeyEvent.VK_UP else KeyEvent.VK_DOWN,KeyEvent.CHAR_UNDEFINED))
+        delay(150)
+    }
+    window.clickControl("nav:Font")
+    delay(200)
+    step("Font size",true)
+    check(w.prefs.size==initial+1)
+    window.clickControl("settings-Back")
+    check(w.settingsState?.page=="General")
+    window.clickControl("settings-Forward")
+    check(w.settingsState?.page=="Font")
+    window.clickControl("Pin as start page")
+    window.clickControl("settings-apply")
+    check(w.settings && Options(w.data).size==initial+1 && Options(w.data).pinnedSetting=="Font")
+    step("Font size",false)
+    check(w.prefs.size==initial)
+    window.clickControl("settings-cancel")
+    check(!w.settingsOpen && w.prefs.size==initial+1)
+    w.settingsTab()
+    delay(300)
+    check(w.settingsState?.page=="Font")
+    window.clickControl("Unpin page")
+    for(page in listOf("Appearance","Themes","Saving","Terminal","Languages","Keys","About")) {
+        val category=when(page) {
+            "Appearance","Saving" -> "Appearance & Behavior"
+            "Terminal" -> "Tools"
+            else -> null
+        }
+        if(category!=null) window.clickControl("branch:"+category)
+        delay(180)
+        window.clickControl("nav:"+page)
+        delay(300)
+        check(w.settingsState?.page==page)
+        if(page=="Themes") {
+            val list=checkNotNull(w.settingsState).list
+            window.clickControl("themes-Light")
+            delay(180)
+            check(list.firstVisibleItemIndex==w.prefs.themes.indexOfFirst { !it.dark })
+            window.clickControl("themes-Dark")
+            delay(180)
+            check(list.firstVisibleItemIndex==0)
+        }
+        capture("prefs-"+page)
+        if(category!=null) window.clickControl("branch:"+category)
+        if(page=="Keys") {
+            window.clickControl("Ctrl+N")
+            check(w.settingsState?.recording=="file.new")
+            val input=checkNotNull(window.focusOwner)
+            java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().redispatchEvent(input,
+                java.awt.event.KeyEvent(input,java.awt.event.KeyEvent.KEY_PRESSED,System.currentTimeMillis(),
+                    java.awt.event.InputEvent.CTRL_DOWN_MASK or java.awt.event.InputEvent.ALT_DOWN_MASK,
+                    java.awt.event.KeyEvent.VK_N,'n'))
+            delay(150)
+            check(w.prefs.keyLabel("file.new")=="Ctrl+Alt+N")
+            window.clickControl("Restore Ctrl+N")
+            check(w.prefs.keyLabel("file.new")=="Ctrl+N")
+        }
+    }
+    val state=checkNotNull(w.settingsState)
+    for(page in listOf("Lumen","Cpp","Python","Rust","Lisp")) {
+        window.clickControl("nav:"+page)
+        delay(150)
+        check(state.page==page)
+        check((window.findControl("option:Inlay hints")!=null)==(page!="Lisp"))
+        check(window.findControl("option:Inline diagnostics (ErrorLens)")!=null)
+        if(page=="Lumen") capture("prefs-lumen")
+    }
+    state.filter="inlay hints"
+    delay(250)
+    check(window.findControl("nav:Python")!=null && window.findControl("nav:Lisp")==null)
+    capture("prefs-search")
+    state.filter="terminal font size"
+    delay(250)
+    val size=w.prefs.terminalSize
+    step("Terminal font size",true)
+    window.clickControl("settings-ok")
+    check(!w.settingsOpen && Options(w.data).terminalSize==size+1)
+    println("PASS  Preferences hierarchy, history, apply, cancel, search and OK")
+}
+
+private suspend fun verifyPreferences(dir:File)=kotlinx.coroutines.coroutineScope {
+    dir.mkdirs()
+    val file=dir.resolve("preferences.json")
+    file.writeText("""{"jewel.autosave":false,"editor.tab_width":12,"general.ui_font_size":11,"lsp.python.hover":false,
+        "lsp.clangd_args":"--log=verbose\n--query=one two","shortcuts.file.new":"Ctrl+Alt+N","custom":3}""")
+    val app=Workspace(dir,dir,this)
+    try {
+        val opts=app.prefs
+        check(!opts.autosave && opts.tabSize==12 && opts.uiSize==11)
+        check(!opts.server("python").hover)
+        check(opts.serverCommand("cpp").takeLast(2)==listOf("--log=verbose","--query=one two"))
+        check(opts.bind("file.open","Ctrl+Alt+N")!=null)
+        check(opts.bind("file.open","Ctrl+Alt+O")==null)
+        opts.server("lumen").deep=false
+        opts.server("rust").checkSave=false
+        opts.server("cpp").standard="c++20"
+        opts.server("python").typeCheck="strict"
+        opts.uiFont="Consolas"
+        opts.spotlight=true
+        opts.terminalSize=18
+        opts.interval=35
+        opts.trim=true
+        opts.eol="crlf"
+        opts.foldOpen="level1"
+        opts.foldMargin=true
+        opts.completionDocs=false
+        opts.save()
+        val copy=Options(dir)
+        check(copy.uiFont=="Consolas" && copy.terminalSize==18 && copy.spotlight && !copy.completionDocs)
+        check(copy.serverSnapshot()==opts.serverSnapshot() && !copy.server("lumen").deep)
+        check(copy.keyLabel("file.open")=="Ctrl+Alt+O" && copy.interval==35 && json(file).num("custom")==3)
+        app.newFile()
+        check(app.doc?.eol=="\r\n")
+        val src=dir.resolve("sample.txt")
+        src.writeText("one {  \n  two {\n  }\n}\n")
+        app.open(src)
+        val d=checkNotNull(app.doc)
+        check(d.collapsed.single()==d.text.lastIndexOf('{'))
+        check(app.save(d) && src.readText()=="one {\n  two {\n  }\n}\n")
+        val py=Document(null,"test.py","x = da")
+        py.jump(6)
+        py.complete(Suggestion("date","",importEdits=listOf(SourceEdit(0,0,"from datetime import date\n"))))
+        check(py.text=="from datetime import date\nx = date" && py.value.selection.end==py.text.length)
+        py.history(true)
+        check(py.text=="x = da")
+        if(System.getenv("SOLAR_TEST_PROFILES")=="1") {
+            val lisp=dir.resolve("check.lisp").apply { writeText("(+ 1 2)") }
+            app.open(lisp)
+            val doc=checkNotNull(app.doc)
+            app.checkLisp(doc,true)
+            check(app.status=="SBCL · Forms parsed") {app.status}
+            doc.edit(TextFieldValue("(+ 1"))
+            app.checkLisp(doc,true)
+            check(doc.lispIssue!=null)
+            opts.server("cpp").args=""
+            for((name,code) in listOf("probe.cpp" to "int answer = 42;","probe.py" to "answer = 42")) {
+                val source=dir.resolve(name).apply {writeText(code)}
+                app.open(source)
+                val target=checkNotNull(app.doc)
+                val server=app.service(target)
+                server.analyze(target,dir)
+                check(server.state=="Ready") {name+" · "+server.state}
+                println("PASS  "+name+" server with configured options")
+            }
+            println("PASS  SBCL valid and incomplete forms")
+        }
+        println("PASS  Settings migration, per-language options, shortcuts, trimming, folding and completion imports")
+    } finally {app.dispose()}
 }

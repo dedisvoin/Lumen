@@ -3,7 +3,6 @@ package solar
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
@@ -134,8 +133,10 @@ fun snapshot(code:String,name:String,fontName:String,p:Palette,semantic:List<Mar
 
 @Composable fun CppPane(w:Workspace,d:Document) {
     val p=w.prefs.colors
-    val style=TextStyle(fontFamily=codeFont,fontSize=w.prefs.size.sp,
-        lineHeight=(w.prefs.size+4+w.prefs.spacing).sp)
+    val localSize=remember(d,w.prefs.size,w.prefs.zoomGeneration,w.prefs.zoomAll) { mutableIntStateOf(w.prefs.size) }
+    val size=if(w.prefs.zoomAll) w.prefs.size else localSize.intValue
+    val style=TextStyle(fontFamily=codeFont,fontSize=size.sp,
+        lineHeight=w.prefs.codeLineHeight(size).sp)
     var data by remember(d) { mutableStateOf<Cpp?>(null) }
     var error by remember(d) { mutableStateOf("") }
     LaunchedEffect(d,d.revision,w.dir) {
@@ -161,7 +162,7 @@ fun snapshot(code:String,name:String,fontName:String,p:Palette,semantic:List<Mar
     val digits=rows.size.toString().length
     val numberWidth=remember(measurer,style,digits) { measurer.measure("0".repeat(digits),style).size.width }
     val gutter=maxOf(55.dp,with(LocalDensity.current) { numberWidth.toDp() }+20.dp)
-    Box(Modifier.fillMaxSize().testTag("cpp-preview").codeZoom(w.prefs)) {
+    Box(Modifier.fillMaxSize().testTag("cpp-preview").codeZoom(w.prefs,localSize)) {
         SelectionContainer(Modifier.background(p.bg)) {
             LazyColumn(Modifier.fillMaxSize().horizontalScroll(horizontal),state=state) {
                 itemsIndexed(rows) { i,s ->
@@ -182,43 +183,39 @@ fun snapshot(code:String,name:String,fontName:String,p:Palette,semantic:List<Mar
     }
 }
 
-@Composable fun SideEditor(w:Workspace,d:Document,mode:Extra,drag:TabDrag) {
+@Composable fun SideEditor(w:Workspace,d:Document,mode:Extra) {
     Column(Modifier.fillMaxSize().background(palette.bg)) {
-        if(mode==Extra.Split) Tabs(w,drag,secondary=true)
-        else Row(Modifier.fillMaxWidth().height(41.dp).background(palette.bg).padding(horizontal=10.dp),
+        Row(Modifier.panelHeader(),
             verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(9.dp)) {
             IconLine(if(mode==Extra.Cpp) Glyph.Code else Glyph.Camera,palette.accent)
             Txt(if(mode==Extra.Cpp) "C++ preview" else "CodeSnap",bold=true)
             Txt(d.name,c=palette.muted,size=12)
             Spacer(Modifier.weight(1f))
-            Tool(Glyph.Close,"Close panel",dim=25) { w.closeSide() }
+            Tool(Glyph.Close,"Close panel") { w.closeSide() }
         }
         HRule()
         when(mode) {
             Extra.Cpp -> CppPane(w,d)
             Extra.Snap -> SnapPane(w,d)
-            Extra.Split -> if(w.settingsInSide) Preferences(w) else w.secondary?.let { Editor(w,it,secondary=true) }
         }
     }
 }
 
-@Composable fun BottomPanel(w:Workspace,mode:Bottom) {
+@Composable fun BottomPanel(w:Workspace,mode:Bottom,drag:TabDrag) {
     val p=palette
     if(mode==Bottom.Find) { ProjectFind(w);return }
-    val console=if(mode==Bottom.Terminal)w.terminal else w.output
-    Column(Modifier.fillMaxSize().background(p.bg)) {
-        Row(Modifier.height(38.dp).fillMaxWidth().padding(horizontal=8.dp),
+    val console=w.output
+    if(mode==Bottom.Terminal) { TerminalToolWindow(w,drag);return }
+    if(mode==Bottom.Output) console.session?.let { TerminalToolWindow(w,drag,it);return }
+    Column(Modifier.fillMaxSize().background(p.toolWindow)) {
+        Row(Modifier.panelHeader(8.dp),
             verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(3.dp)) {
             Txt(if(mode==Bottom.Output)"Run" else mode.name,Modifier.padding(horizontal=6.dp),bold=true)
-            Txt(when(mode) {
-                Bottom.Output -> "Console"
-                Bottom.Problems -> w.active?.name ?: "Current file"
-                else -> "Local"
-            },Modifier.clip(RoundedCornerShape(5.dp)).background(p.selection).padding(horizontal=10.dp,vertical=5.dp))
+            Txt(if(mode==Bottom.Output)"Console" else w.active?.name ?: "Current file",
+                Modifier.clip(Ui.controlShape).background(p.inactiveTab).padding(horizontal=10.dp,vertical=5.dp))
             Spacer(Modifier.weight(1f))
             if(mode!=Bottom.Problems) {
                 if(console.running) Tool(Glyph.Stop,"Stop",color=p.red){console.stop()}
-                if(mode==Bottom.Terminal) Tool(Glyph.Refresh,"Restart shell"){console.start(listOf("cmd.exe","/D","/Q"),w.dir)}
                 Tool(Glyph.Clear,"Clear output"){console.text=""}
             }
             Tool(Glyph.Minus,"Hide tool window"){w.bottom=null;w.doc?.focus++}

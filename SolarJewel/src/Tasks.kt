@@ -51,9 +51,26 @@ fun steps(task:Task,source:File?,dir:File):List<Step> {
     }
 }
 
+internal fun Workspace.runTask(task:Task) {
+    if(output.running) {status="A task is already running";return}
+    runCatching {
+        val d=active
+        if(d!=null && (d.dirty || d.path==null) && !save(d)) return
+        val plan=steps(task,d?.path,dir)
+        require(plan.isNotEmpty()) { "Add a command first." }
+        output.sequence(plan,dir) {open(it)}
+        lastTask=task.name
+        taskPanel=false
+        bottom=Bottom.Output
+    }.onFailure {status=it.message.orEmpty()}
+}
+
 @Composable fun Tasks(w:Workspace) {
     var items by remember { mutableStateOf(tasks(w.data)) }
     var selected by remember {mutableStateOf(items.indexOfFirst { it.name==w.lastTask }.coerceAtLeast(0))}
+    LaunchedEffect(w.newTask) {
+        if(w.newTask!=0) { items=items+Task("New task","");selected=items.lastIndex;w.newTask=0 }
+    }
     var error by remember { mutableStateOf("") }
     Column(Modifier.fillMaxSize().padding(20.dp)) {
         Row(verticalAlignment=Alignment.CenterVertically) {
@@ -89,16 +106,8 @@ fun steps(task:Task,source:File?,dir:File):List<Step> {
                                 .onFailure {error=it.message.orEmpty()}
                         },enabled=name.isNotBlank()) {Text("Save task")}
                         DefaultButton(onClick={
-                            runCatching {
-                                val d=w.active
-                                if(d!=null && (d.dirty || d.path==null) && !w.save(d)) return@runCatching
-                                val plan=steps(Task(name,commands.text),d?.path,w.dir)
-                                require(plan.isNotEmpty()) { "Add a command first." }
-                                w.output.sequence(plan,w.dir) {w.open(it)}
-                                w.lastTask=name
-                                w.taskPanel=false
-                                w.bottom=Bottom.Output
-                            }.onFailure {error=it.message.orEmpty()}
+                            w.runTask(Task(name,commands.text,task.type))
+                            if(w.taskPanel) error=w.status
                         },enabled=!w.output.running && commands.text.isNotBlank()) {Text("Run task")}
                     }
                 }

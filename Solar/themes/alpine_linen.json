@@ -1,0 +1,168 @@
+{
+  "name": "Alpine Linen",
+  "dark": false,
+  "colors": {
+    "background": "#f3f6ed",
+    "editor_background": "#f3f6ed",
+    "foreground": "#223128",
+    "caret": "#24634a",
+    "caret_line": "#e6ece2",
+    "selection": "#c8d7cb",
+    "accent": "#24634a",
+    "margin_background": "#f3f6ed",
+    "margin_foreground": "#636b64",
+    "folding_background": "#f3f6ed",
+    "folding_foreground": "#636b64",
+    "inlay_hint": "#5f6a63",
+    "border": "#cdd3ca",
+    "menu_background": "#e5e9e0",
+    "menu_foreground": "#223128",
+    "title_bar_background": "#e0e9de",
+    "brace_match_background": "#c8d7cb",
+    "brace_match_foreground": "#223128",
+    "brace_mismatch_background": "#e2cbc6",
+    "brace_mismatch_foreground": "#223128",
+    "error": "#a4313e",
+    "warning": "#94520e",
+    "doc_inline_code_background": "#ced9ce",
+    "inline_hint_background": "#dfe7de"
+  },
+  "terminal": {
+    "black": "#23262d",
+    "red": "#a4313e",
+    "green": "#386430",
+    "yellow": "#94520e",
+    "blue": "#205593",
+    "magenta": "#873c73",
+    "cyan": "#0e686a",
+    "white": "#223128",
+    "bright_black": "#5f6a63",
+    "bright_red": "#862833",
+    "bright_green": "#2e5227",
+    "bright_yellow": "#79430b",
+    "bright_blue": "#1a4679",
+    "bright_magenta": "#6f315e",
+    "bright_cyan": "#0b5557",
+    "bright_white": "#1c2821"
+  },
+  "styles": {
+    "default": {
+      "color": "#223128",
+      "background": "#f3f6ed",
+      "size": 11,
+      "bold": false,
+      "italic": false
+    },
+    "keyword": {
+      "color": "#346e51",
+      "bold": true
+    },
+    "self": {
+      "color": "#346e51"
+    },
+    "string": {
+      "color": "#7b521b"
+    },
+    "string_char": {
+      "color": "#7b521b"
+    },
+    "string_single": {
+      "color": "#7b521b"
+    },
+    "string_triple": {
+      "color": "#7b521b"
+    },
+    "string_tripledouble": {
+      "color": "#7b521b"
+    },
+    "number": {
+      "color": "#944572"
+    },
+    "literal": {
+      "color": "#944572"
+    },
+    "escape": {
+      "color": "#944572"
+    },
+    "comment": {
+      "color": "#5f6a63",
+      "italic": true
+    },
+    "commentline": {
+      "color": "#5f6a63",
+      "italic": true
+    },
+    "commentblock": {
+      "color": "#5f6a63",
+      "italic": true
+    },
+    "comment_doc": {
+      "color": "#3a6e62",
+      "italic": false
+    },
+    "commentdoc": {
+      "color": "#3a6e62",
+      "italic": false
+    },
+    "commentlinedoc": {
+      "color": "#3a6e62",
+      "italic": true
+    },
+    "comment_question": {
+      "color": "#3a6e62",
+      "italic": true
+    },
+    "comment_warning": {
+      "color": "#94520e"
+    },
+    "operator": {
+      "color": "#2b483d",
+      "normalize": false
+    },
+    "class_name": {
+      "color": "#7a4236",
+      "bold": true
+    },
+    "type": {
+      "color": "#7a4236"
+    },
+    "modifier": {
+      "color": "#7a4236",
+      "italic": true
+    },
+    "type_parameter": {
+      "color": "#575844",
+      "italic": true
+    },
+    "function_name": {
+      "color": "#27548e",
+      "bold": false
+    },
+    "dunder_method": {
+      "color": "#27548e"
+    },
+    "namespace": {
+      "color": "#27548e"
+    },
+    "variable": {
+      "color": "#223128"
+    },
+    "special": {
+      "color": "#24634a"
+    },
+    "macro_function": {
+      "color": "#24634a",
+      "bold": true
+    },
+    "preprocessor": {
+      "color": "#24634a"
+    },
+    "directive": {
+      "color": "#24634a"
+    },
+    "define_macro": {
+      "color": "#24634a",
+      "underline": true
+    }
+  }
+}
