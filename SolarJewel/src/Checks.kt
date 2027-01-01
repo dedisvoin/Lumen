@@ -372,6 +372,25 @@ private fun verifyHighlighting() {
     doc.replace("str",auto,auto+4)
     check(doc.analysis.hints.single().text==" b: ")
 
+    val cpp="auto sit = structs->find(String(es.name));"
+    val labels=listOf(Insert(cpp.indexOf(" =")," : const_iterator "),
+        Insert(cpp.indexOf("String")," Keyval: ",true),Insert(cpp.indexOf("es.name")," utf8: ",true))
+    val info=Analysis(marks=lexical(cpp),hints=labels)
+    for((viewport,ordered) in listOf(false to false,true to false,true to true)) {
+        val display=Display(cpp,jetBrainsDark,starts(cpp),info,true,emptyMap(),emptySet(),
+            viewportColors=viewport,orderedMarks=ordered)
+        val row=display.section(0,display.annotated.length)
+        val backgrounds=row.spanStyles.filter { it.item.background==jetBrainsDark.inlineHint }
+        check(backgrounds.map { it.start until it.end }==display.inlineSpans)
+        check(backgrounds.map { row.text.substring(it.start,it.end) }==labels.map { it.text })
+        check(row.spanStyles.all { it.item.fontSize==androidx.compose.ui.unit.TextUnit.Unspecified })
+        val middle=display.inlineSpans[1]
+        val part=display.section(middle.first+1,middle.last)
+        val bg=part.spanStyles.single { it.item.background==jetBrainsDark.inlineHint }
+        check(bg.start==0 && bg.end==part.length)
+    }
+    println("PASS  Inline backgrounds cover exactly the type and both parameter hints")
+
     // Count token reads rather than timing the test on a particular GPU.
     val big="let x = 1;\n".repeat(10000)
     var reads=0
@@ -825,6 +844,104 @@ private fun androidx.compose.ui.awt.ComposeWindow.findControl(label:String):Sema
     return semanticsOwners.firstNotNullOfOrNull { find(it.unmergedRootSemanticsNode) }
 }
 
+suspend fun verifyProjectMenu(window:androidx.compose.ui.awt.ComposeWindow,w:Workspace,dir:File,capture:suspend (String)->Unit) {
+    val root=dir.resolve("tree project").apply { mkdirs() }
+    val folder=root.resolve("lib").apply { mkdirs() }
+    val file=root.resolve("example.lm").apply { writeText("outln 1;") }
+    val previous=w.dir
+    w.drawer=Drawer.Files
+    w.dir=root
+    val current=w.doc
+    suspend fun rightClick(tag:String) {
+        withTimeout(5000) { while(window.findControl(tag)==null) delay(50) }
+        delay(150)
+        val rect=checkNotNull(window.findControl(tag)).boundsInWindow
+        window.clickAt(androidx.compose.ui.geometry.Offset(rect.right-10f,rect.center.y),MouseEvent.BUTTON3)
+        check(window.findControl("Show in Explorer")!=null) { "Missing project menu on "+tag }
+    }
+    suspend fun press(code:Int) {
+        val owner=checkNotNull(window.focusOwner)
+        for(id in listOf(KeyEvent.KEY_PRESSED,KeyEvent.KEY_RELEASED))
+            java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().redispatchEvent(owner,
+                KeyEvent(owner,id,System.currentTimeMillis(),0,code,KeyEvent.CHAR_UNDEFINED))
+        delay(200)
+    }
+    suspend fun beginRename(tag:String,end:Int) {
+        val row=checkNotNull(window.findControl(tag)).boundsInWindow
+        window.clickControl("Rename…")
+        delay(180)
+        check(window.findControl("project-submit")==null && w.editingProjectName) { "Expected focused inline rename" }
+        val field=checkNotNull(window.findControl("project-rename"))
+        check(field.boundsInWindow.center in row)
+        check(field.config[SemanticsProperties.TextSelectionRange]==androidx.compose.ui.text.TextRange(0,end))
+    }
+    suspend fun rename(name:String) {
+        val field=checkNotNull(window.findControl("project-rename"))
+        check(field.config[SemanticsActions.SetText].action!!.invoke(androidx.compose.ui.text.AnnotatedString(name)))
+        delay(90)
+        press(KeyEvent.VK_ENTER)
+    }
+    suspend fun submit(name:String) {
+        val field=checkNotNull(window.findControl("project-name"))
+        check(field.config[SemanticsActions.SetText].action!!.invoke(androidx.compose.ui.text.AnnotatedString(name)))
+        delay(100)
+        window.clickControl("project-submit")
+        delay(220)
+    }
+    try {
+        rightClick("project-file:"+file.path)
+        check(w.doc===current && window.findControl("Open in Right Split")!=null) { "Expected file menu without opening the file" }
+        beginRename("project-file:"+file.path,7)
+        capture("project-rename")
+        val owner=checkNotNull(window.focusOwner)
+        java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().redispatchEvent(owner,
+            KeyEvent(owner,KeyEvent.KEY_TYPED,System.currentTimeMillis(),0,KeyEvent.VK_UNDEFINED,'x'))
+        delay(120)
+        val edited=checkNotNull(window.findControl("project-rename"))
+        check(edited.config[SemanticsProperties.EditableText].text=="x.lm")
+        window.clickAt(edited.boundsInWindow.center,MouseEvent.BUTTON1)
+        check(w.doc===current && w.editingProjectName)
+        press(KeyEvent.VK_ESCAPE)
+        check(file.exists() && !w.editingProjectName && window.findControl("project-rename")==null)
+        rightClick("project-file:"+file.path)
+        beginRename("project-file:"+file.path,7)
+        rename(folder.name)
+        check(file.exists() && w.editingProjectName)
+        rename("renamed file.lm")
+        val renamed=root.resolve("renamed file.lm")
+        check(renamed.readText()=="outln 1;" && !file.exists())
+        rightClick("project-file:"+renamed.path)
+        window.clickControl("Delete…")
+        check(window.findControl("Move to Recycle Bin")!=null)
+        window.clickControl("project-cancel")
+        check(renamed.isFile)
+        rightClick("project-folder:"+folder.path)
+        check(window.findControl("Expand")!=null)
+        window.clickControl("New File…")
+        submit("nested.lm")
+        val nested=folder.resolve("nested.lm")
+        check(nested.isFile && w.doc?.path==nested.canonicalFile)
+        rightClick("project-file:"+nested.path)
+        window.clickControl("Open")
+        val opened=checkNotNull(w.doc)
+        rightClick("project-folder:"+folder.path)
+        beginRename("project-folder:"+folder.path,folder.name.length)
+        press(KeyEvent.VK_LEFT)
+        check(window.findControl("project-file:"+nested.path)!=null) { "Caret movement collapsed the folder" }
+        rename("src.v2")
+        val moved=root.resolve("src.v2/nested.lm")
+        check(opened.path==moved.canonicalFile && moved.exists())
+        withTimeout(4000) { while(window.findControl("project-file:"+moved.path)==null) delay(50) }
+        w.closeTab(opened)
+        rightClick("project-root")
+        check(window.findControl("Delete…")==null && window.findControl("Rename…")==null)
+        window.clickControl("New Folder…")
+        submit("more")
+        check(root.resolve("more").isDirectory)
+        println("PASS  Project menus, inline rename for files and folders, collision, Escape, creation and cancelled deletion")
+    } finally { w.dir=previous }
+}
+
 suspend fun verifyLineNumbers(window:androidx.compose.ui.awt.ComposeWindow,w:Workspace,dir:File) {
     val opts=w.prefs
     val size=opts.size
@@ -863,26 +980,58 @@ suspend fun verifyLineNumbers(window:androidx.compose.ui.awt.ComposeWindow,w:Wor
             samples.add(top())
             check(samples==setOf(initial)) { "Line 61 moved during typing (wrap=$wrapped): $initial -> $samples" }
 
-            fun linePitch():Float {
+            fun layout():androidx.compose.ui.text.TextLayoutResult {
                 val field=checkNotNull(window.findControl(doc.text))
                 val results=mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
                 check(field.config[SemanticsActions.GetTextLayoutResult].action!!.invoke(results))
-                val layout=results.first()
-                return layout.getLineTop(3)-layout.getLineTop(2)
+                return results.first()
+            }
+            val scroll=doc.view.y
+            val before=layout()
+            val line=before.getLineForOffset(doc.offsets[49]) + if(wrapped) 1 else 0
+            val lineTop=before.getLineTop(line)
+            val pitch=before.getLineBottom(line)-lineTop
+            scroll.scrollTo((lineTop+pitch*.35f).roundToInt())
+            delay(100)
+            val startY=scroll.value
+            val anchor=before.getLineStart(line)
+            fun checkTop(target:Int) {
+                val result=layout()
+                val expected=result.getLineForOffset(anchor)
+                val actual=result.getLineForVerticalPosition(scroll.value.toFloat())
+                check(actual==expected) { "Zoom to $target sp (wrap=$wrapped) shifted top from $expected to $actual at y=${scroll.value}" }
+                val top=result.getLineTop(actual)
+                val fraction=(scroll.value-top)/(result.getLineBottom(actual)-top)
+                check(kotlin.math.abs(fraction-.35f)<.06f) { "Top line moved within the viewport: $fraction" }
             }
             // Compare against the unrounded 25 sp base pitch. Scaling a measured
             // pixel height would amplify rounding at fractional display scales.
             val normal=25.0*window.graphicsConfiguration.defaultTransform.scaleY
             for(target in listOf(9,24,15)) {
                 opts.zoomBy(target-opts.size)
-                delay(180)
-                val actual=linePitch()
+                delay(if(wrapped) 400 else 180)
+                checkTop(target)
+                val result=layout()
+                val actual=result.getLineTop(3)-result.getLineTop(2)
                 check(kotlin.math.abs(actual-normal*target/15f)<=1.5f) {
                     "Unexpected line pitch at $target sp (wrap=$wrapped): $actual, base $normal"
                 }
             }
+            check(kotlin.math.abs(scroll.value-startY)<=1) { "Zoom round trip drifted from $startY to ${scroll.value}" }
+            scroll.scrollTo(scroll.maxValue)
+            delay(100)
+            val bottom=layout()
+            val offset=bottom.getLineStart(bottom.getLineForVerticalPosition(scroll.value.toFloat()))
+            opts.zoomBy(-6)
+            delay(400)
+            val smaller=layout()
+            check(smaller.getLineForVerticalPosition(scroll.value.toFloat())==smaller.getLineForOffset(offset)) {
+                "Zooming out near EOF lost the top line (wrap=$wrapped)"
+            }
+            opts.zoomBy(6)
+            delay(400)
         }
-        println("PASS  Stable line numbers and proportional line spacing with and without wrapping")
+        println("PASS  Stable top line, partial row, EOF and proportional spacing with and without wrapping")
     } finally {
         opts.size=size
         opts.spacing=spacing
@@ -1193,7 +1342,7 @@ suspend fun verifyLargeFolding(window:androidx.compose.ui.awt.ComposeWindow,w:Wo
         check(field.config[SemanticsActions.GetTextLayoutResult].action!!.invoke(results))
         val result=results.first()
         check(result.lineCount==display.visibleRows.size)
-        check(result.layoutInput.text.spanStyles.size==display.inlineSpans.size)
+        check(result.layoutInput.text.spanStyles.isEmpty())
         if(it==0) capture("folded")
         check(!d.dirty && d.value.selection==selection)
     }

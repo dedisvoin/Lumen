@@ -1,8 +1,21 @@
-final fn create_person(name: str, age: i64) -> Namespace : {
-    ret namespace {};
+#include "std/Stream/Output.lm"
+
+struct[T] Pointer {
+    private strict let _p: *T;
+}
+//? This is my function
+fn split[A](ref a: A, ref b: A) -> ref typeis(a) : {
+    let c = a;
+    a = b;
+    b = c;
+    ret a;
 }
 
-let p1 = create_person("Ivan", 10);
+let a = 10;
+let b = 20;
 
-outln p1::name;
-outln p1::age;
+
+split(a, b);
+
+outln a;
+outln b;

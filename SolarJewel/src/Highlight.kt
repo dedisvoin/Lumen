@@ -4,7 +4,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.*
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.input.*
-import androidx.compose.ui.unit.em
 
 private val syntax = java.util.regex.Pattern.compile("""//[^\r\n]*|/\*|["']|#\w+|\b(?:0x[\da-fA-F]+|\d+(?:\.\d+)?)\b|[a-zA-Z_]\w*|[{}]""")
 private val keywords="let fn ret if else while break continue for of echo out outln exit eval struct namespace enum new del append as typeof sizeof null false true class return void int double float const val var fun def public import from static private in try catch switch case using".split(" ").toSet()
@@ -297,13 +296,11 @@ class TextProjection(text:String,lines:IntArray,hints:List<Insert>,folds:Map<Int
         }.sortedBy { it.start }
         fieldText=if(changes.isEmpty()) AnnotatedString(text) else buildAnnotatedString {
             var cursor=0
-            val hintStyle=SpanStyle(fontSize=.85.em)
             for(edit in changes) {
                 if(edit.start<cursor || edit.end>text.length || edit.label.isEmpty()) continue
                 append(text,cursor,edit.start)
                 val pos=length
                 append(edit.label)
-                addStyle(hintStyle,pos,length)
                 patches.add(edit)
                 inlineSpans.add(pos until length)
                 cursor=edit.end
@@ -355,6 +352,19 @@ class Display(text:String, private val p:Palette, lines:IntArray, analysis:Analy
     private val local=if(viewportColors && orderedMarks) marks else null
     private fun tokenStyle(kind:String)=SpanStyle(color=p.style(kind),
         textDecoration=if(underline && kind=="macro_function") androidx.compose.ui.text.style.TextDecoration.Underline else null)
+    // Paint each inline label and its background in the same shaped text run.
+    // The full field and the colored viewport can have different glyph bounds.
+    // Inherit the code font size so a hint character occupies exactly one code cell.
+    private val hintStyle=SpanStyle(color=androidx.compose.ui.graphics.lerp(p.muted,p.fg,.5f),background=p.inlineHint)
+    private fun AnnotatedString.Builder.paintHints(start:Int,end:Int) {
+        val index=inlineSpans.binarySearchBy(start) { it.last }
+        var i=if(index<0) -index-1 else index
+        while(i<inlineSpans.size) {
+            val span=inlineSpans[i++]
+            if(span.first>=end) break
+            addStyle(hintStyle,maxOf(start,span.first)-start,minOf(end,span.last+1)-start)
+        }
+    }
     // Caret blinking redraws the same viewport without changing any colors.
     private var cachedStart=-1
     private var cachedBlock:AnnotatedString?=null
@@ -368,10 +378,7 @@ class Display(text:String, private val p:Palette, lines:IntArray, analysis:Analy
         val index=list.binarySearchBy(from) { it.from }
         return buildAnnotatedString {
             append(block)
-            if(annotated===projection.fieldText) {
-                val ink=SpanStyle(color=androidx.compose.ui.graphics.lerp(p.muted,p.fg,.5f))
-                for(span in block.spanStyles) addStyle(ink,span.start,span.end)
-            }
+            if(annotated===projection.fieldText) paintHints(start,end)
             var i=if(index<0) (-index-2).coerceAtLeast(0) else index
             while(i<list.size) {
                 val mark=list[i++]
@@ -389,8 +396,7 @@ class Display(text:String, private val p:Palette, lines:IntArray, analysis:Analy
     }
     init {
         val builder=if(local!=null && search.isBlank()) null else AnnotatedString.Builder(projection.fieldText)
-        val hintStyle=SpanStyle(color=androidx.compose.ui.graphics.lerp(p.muted,p.fg,.5f))
-        if(builder!=null) for(span in inlineSpans) builder.addStyle(hintStyle,span.first,span.last+1)
+        builder?.paintHints(0,projection.fieldText.length)
         fun paint(a:Int,b:Int,style:SpanStyle) {
             if (builder==null || a<0 || b>text.length || a>=b) return
             val start=originalToTransformed(a)

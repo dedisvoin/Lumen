@@ -25,7 +25,7 @@ import org.jetbrains.jewel.ui.component.VerticalSplitLayout
 import org.jetbrains.jewel.ui.component.rememberSplitLayoutState
 
 fun Workspace.shortcuts(e:KeyEvent):Boolean {
-    if(e.type!=KeyEventType.KeyDown) return false
+    if(editingProjectName || e.type!=KeyEventType.KeyDown) return false
     if(dispatchKey(e)) return true
     val ctrl=e.isCtrlPressed
     val shift=e.isShiftPressed
@@ -123,7 +123,7 @@ fun Workspace.shortcuts(e:KeyEvent):Boolean {
                     }
                     Txt(item.name,Modifier.widthIn(max=if(w.panes.root is PaneSplit) 135.dp else 195.dp),if(highlighted)p.accent else p.fg)
                     if(d?.dirty==true) Box(Modifier.size(5.dp).background(p.accent,CircleShape))
-                    if(current || state.isHovered) Tool(Glyph.Close,"Close",dim=Ui.closeButton,color=p.muted,hoverColor=p.accent) { close() }
+                    if(current || state.isHovered) TabCloseButton("Close") { close() }
                     else Spacer(Modifier.width(Ui.closeButton.dp))
                     if(item is TerminalSession) drag.TerminalMenu(item)
                 }

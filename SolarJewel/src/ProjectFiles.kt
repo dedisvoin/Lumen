@@ -4,6 +4,7 @@ import java.awt.Desktop
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.StandardCopyOption
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -56,10 +57,11 @@ internal fun Workspace.renameProjectItem(file:File,name:String):File {
         "The destination is already open in another tab."
     }
     if(file==target && Files.exists(target.toPath(),LinkOption.NOFOLLOW_LINKS)) {
-        // On Windows Files.move may treat a change in letter case as a no-op.
-        check(Files.isSameFile(file.toPath(),target.toPath()) && file.renameTo(target)) {
-            "Could not change the case of this name."
-        }
+        // Windows treats differently cased paths as equal even for case-sensitive
+        // directories. Only use the native atomic rename for the same disk entry.
+        fun File.diskName()=toPath().toRealPath(LinkOption.NOFOLLOW_LINKS).toString()
+        require(file.diskName()==target.diskName()) { "An item with that name already exists." }
+        Files.move(file.toPath(),target.toPath(),StandardCopyOption.ATOMIC_MOVE)
     } else Files.move(file.toPath(),target.toPath())
     for((doc,path) in paths) rebind(doc,path)
     refresh++

@@ -6,6 +6,7 @@ import androidx.compose.animation.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.interaction.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CornerSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
@@ -24,6 +25,7 @@ import org.jetbrains.jewel.foundation.theme.JewelTheme
 import org.jetbrains.jewel.intui.standalone.styling.dark
 import org.jetbrains.jewel.intui.standalone.styling.light
 import org.jetbrains.jewel.ui.component.styling.IconButtonColors
+import org.jetbrains.jewel.ui.component.styling.IconButtonMetrics
 import org.jetbrains.jewel.ui.component.styling.IconButtonStyle
 import org.jetbrains.jewel.ui.theme.iconButtonStyle
 import org.jetbrains.jewel.ui.component.Text
@@ -144,6 +146,15 @@ internal val LocalOnBackdrop=staticCompositionLocalOf { false }
 
 @Composable internal fun HeaderTool(g:Glyph,label:String,action:()->Unit) {
     Tool(g,label,style=toolButtonStyle(overBlur=true),action=action)
+}
+
+@Composable internal fun TabCloseButton(label:String,action:()->Unit) {
+    val base=toolButtonStyle(overBlur=true)
+    val style=remember(base) {
+        val metrics=base.metrics
+        IconButtonStyle(base.colors,IconButtonMetrics(CornerSize(50),metrics.borderWidth,metrics.padding,metrics.minSize))
+    }
+    Tool(Glyph.Close,label,dim=Ui.closeButton,color=palette.muted,hoverColor=palette.accent,style=style,action=action)
 }
 
 @Composable fun Tool(g:Glyph,label:String,active:Boolean=false,dim:Int=Ui.toolButton,color:Color=Color.Unspecified,

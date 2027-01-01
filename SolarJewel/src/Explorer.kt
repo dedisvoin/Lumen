@@ -13,6 +13,9 @@ import androidx.compose.ui.input.key.*
 import androidx.compose.ui.unit.*
 import androidx.compose.ui.input.pointer.*
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
@@ -52,9 +55,10 @@ private fun listing(dir:File,open:Set<File>):List<Entry> = buildList {
         rememberTreeState(list,org.jetbrains.jewel.foundation.lazy.SelectableLazyListState(list,SelectionMode.Single))
     }
     val expanded=treeState.openNodes.filterIsInstance<File>().toSet()
-    val entries by produceState(emptyList<Entry>(),expanded,w.dir,w.refresh) {
+    var entries by remember(w.dir) { mutableStateOf(emptyList<Entry>()) }
+    LaunchedEffect(expanded,w.dir,w.refresh) {
         val dir=w.dir
-        value=withContext(Dispatchers.IO) { listing(dir,expanded) }
+        entries=withContext(Dispatchers.IO) { listing(dir,expanded) }
     }
     val tree=remember(entries,w.dir) {
         val children=entries.groupBy { it.f.parentFile }
@@ -89,7 +93,14 @@ private fun listing(dir:File,open:Set<File>):List<Entry> = buildList {
         HRule()
         when(drawer) {
             Drawer.Files -> {
-                ProjectTree(w,drag,list,tree,treeState)
+                ProjectTree(w,drag,list,tree,treeState) { file,target ->
+                    // Jewel prunes unknown node IDs. Rebase the current tree and its
+                    // expanded paths together, before the next directory scan.
+                    fun moved(path:File)=if(path.under(file)) path.rebased(file,target) else path
+                    entries=entries.map { Entry(moved(it.f),it.folder) }
+                    treeState.openNodes=treeState.openNodes.filterIsInstance<File>().map(::moved).toSet()
+                    treeState.selectedKeys=setOf(target)
+                }
             }
             Drawer.Bookmarks -> LazyColumn {
                 if(w.tabs.none { it.bookmarks.isNotEmpty() }) item { Txt("F2  ·  Toggle bookmark",Modifier.padding(14.dp),p.muted) }
@@ -109,16 +120,18 @@ private fun listing(dir:File,open:Set<File>):List<Entry> = buildList {
 }
 
 private enum class ProjectAction(val title:String) {
-    Rename("Rename"),Delete("Delete"),NewFile("New File"),NewFolder("New Folder")
+    Delete("Delete"),NewFile("New File"),NewFolder("New Folder")
 }
 
 @Composable
-private fun ProjectTree(w:Workspace,drag:TabDrag,list:LazyListState,tree:Tree<Entry>,treeState:TreeState) {
+private fun ProjectTree(w:Workspace,drag:TabDrag,list:LazyListState,tree:Tree<Entry>,treeState:TreeState,
+                        renamed:(File,File)->Unit) {
     val p=palette
     var rootOpen by remember(w.dir) { mutableStateOf(true) }
     var rootHeight by remember { mutableIntStateOf(0) }
     var menu by remember(w.dir) { mutableStateOf<Pair<File,IntOffset>?>(null) }
     var prompt by remember(w.dir) { mutableStateOf<Pair<File,ProjectAction>?>(null) }
+    var renaming by remember(w.dir) { mutableStateOf<File?>(null) }
     // Hit-test the whole row, including its indent and the empty area after the name.
     Box(Modifier.fillMaxSize().onPointerEvent(PointerEventType.Press,PointerEventPass.Initial) { event ->
         if(event.button!=PointerButton.Secondary) return@onPointerEvent
@@ -129,6 +142,8 @@ private fun ProjectTree(w:Workspace,drag:TabDrag,list:LazyListState,tree:Tree<En
             y>=it.offset && y<it.offset+it.size
         }
         val file=item?.key as? File ?: w.dir
+        if(file==renaming) return@onPointerEvent
+        renaming=null
         change.consume()
         treeState.selectedKeys=if(file==w.dir) emptySet() else setOf(file)
         menu=file to point
@@ -143,31 +158,61 @@ private fun ProjectTree(w:Workspace,drag:TabDrag,list:LazyListState,tree:Tree<En
                 Txt(w.dir.name.ifBlank { w.dir.path },bold=true)
             }
             if(rootOpen) {
-                BasicLazyTree(tree=tree,treeState=treeState,selectionMode=SelectionMode.Single,
-                    modifier=Modifier.fillMaxSize().onPreviewKeyEvent {
-                        if(it.key==Key.Enter && it.type==KeyEventType.KeyDown) {
-                            val file=treeState.selectedKeys.firstOrNull() as? File ?: return@onPreviewKeyEvent false
-                            if(file.isDirectory) treeState.toggleNode(file) else w.open(file)
-                            true
-                        } else false
-                    },
-                    onElementClick={ if(menu==null && !it.data.folder) w.open(it.data.f) },
-                    onElementDoubleClick={ if(menu==null && !it.data.folder) w.open(it.data.f) },
-                    onSelectionChange={},elementBackgroundFocused=androidx.compose.ui.graphics.Color.Transparent,
-                    elementBackgroundSelectedFocused=p.listHighlight,elementBackgroundSelected=p.listHighlight,
-                    indentSize=16.dp,elementBackgroundCornerSize=CornerSize(5.dp),
-                    elementPadding=PaddingValues(horizontal=6.dp),elementContentPadding=PaddingValues(start=18.dp,end=6.dp),
-                    elementMinHeight=27.dp,chevronContentGap=4.dp,
-                    chevronContent={ IconLine(if(it.isExpanded) Glyph.Down else Glyph.Arrow,p.muted,14) }) { node ->
-                    val file=node.data.f
-                    Row(Modifier.fillMaxWidth().then(if(node.data.folder) Modifier.testTag("project-folder:"+file.path) else drag.fileSource(file))
-                        .padding(start=if(node.data.folder)0.dp else 18.dp),
-                        verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(7.dp)) {
-                        if(node.data.folder) IconLine(Glyph.Folder) else FileBadge(file.name)
-                        Txt(file.name,c=if(w.doc?.path==file && !w.settings)p.accent else p.fg)
+                var origin by remember { mutableStateOf(IntOffset.Zero) }
+                var slot by remember(renaming) { mutableStateOf<IntRect?>(null) }
+                Box(Modifier.fillMaxSize().clipToBounds().onGloballyPositioned { origin=it.positionInRoot().round() }) {
+                    BasicLazyTree(tree=tree,treeState=treeState,selectionMode=SelectionMode.Single,
+                        modifier=Modifier.fillMaxSize().onPreviewKeyEvent {
+                            if(renaming==null && it.key==Key.Enter && it.type==KeyEventType.KeyDown) {
+                                val file=treeState.selectedKeys.firstOrNull() as? File ?: return@onPreviewKeyEvent false
+                                if(file.isDirectory) treeState.toggleNode(file) else w.open(file)
+                                true
+                            } else false
+                        },
+                        onElementClick={ if(menu==null && renaming!=it.data.f && !it.data.folder) w.open(it.data.f) },
+                        onElementDoubleClick={ if(menu==null && renaming!=it.data.f && !it.data.folder) w.open(it.data.f) },
+                        onSelectionChange={},elementBackgroundFocused=androidx.compose.ui.graphics.Color.Transparent,
+                        elementBackgroundSelectedFocused=p.listHighlight,elementBackgroundSelected=p.listHighlight,
+                        indentSize=16.dp,elementBackgroundCornerSize=CornerSize(5.dp),
+                        elementPadding=PaddingValues(horizontal=6.dp),elementContentPadding=PaddingValues(start=18.dp,end=6.dp),
+                        elementMinHeight=27.dp,chevronContentGap=4.dp,
+                        chevronContent={ IconLine(if(it.isExpanded) Glyph.Down else Glyph.Arrow,p.muted,14) }) { node ->
+                        val file=node.data.f
+                        val editing=renaming==file
+                        val source=when {
+                            node.data.folder -> Modifier.testTag("project-folder:"+file.path)
+                            editing -> Modifier
+                            else -> drag.fileSource(file)
+                        }
+                        Row(Modifier.fillMaxWidth().then(source)
+                            .padding(start=if(node.data.folder)0.dp else 18.dp),
+                            verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(7.dp)) {
+                            if(node.data.folder) IconLine(Glyph.Folder) else FileBadge(file.name)
+                            if(editing) {
+                                Spacer(Modifier.weight(1f).height(25.dp).onGloballyPositioned {
+                                    slot=IntRect(it.positionInRoot().round(),it.size)
+                                })
+                            } else Txt(file.name,c=if(w.doc?.path==file && !w.settings)p.accent else p.fg)
+                        }
                     }
+                    // Keep the text field over the name slot but outside Jewel's row
+                    // gesture handlers, so selecting text cannot open a file or toggle a folder.
+                    renaming?.let { file ->
+                        LaunchedEffect(file,list) {
+                            snapshotFlow { list.layoutInfo.visibleItemsInfo.none { it.key==file } }
+                                .collect { if(it) renaming=null }
+                        }
+                        slot?.let { bounds ->
+                            Box(Modifier.offset { bounds.topLeft-origin }.width(with(LocalDensity.current) { bounds.width.toDp() })) {
+                                ProjectNameField(w,file) { target ->
+                                    renaming=null
+                                    if(target!=null) renamed(file,target)
+                                }
+                            }
+                        }
+                    }
+                    VerticalScrollbar(rememberScrollbarAdapter(list),Modifier.align(Alignment.CenterEnd).fillMaxHeight())
                 }
-                VerticalScrollbar(rememberScrollbarAdapter(list),Modifier.align(Alignment.CenterEnd).fillMaxHeight())
             }
         }
         menu?.let { (file,point) ->
@@ -203,7 +248,7 @@ private fun ProjectTree(w:Workspace,drag:TabDrag,list:LazyListState,tree:Tree<En
                     if(file!=w.dir) {
                         item("Copy Relative Path") { copy(file.relativeTo(w.dir).path) }
                         separator()
-                        item("Rename…") { prompt=file to ProjectAction.Rename }
+                        item("Rename…") { renaming=file }
                         item("Delete…") { prompt=file to ProjectAction.Delete }
                     } else item("Refresh") { w.refresh++ }
                 }
@@ -213,7 +258,6 @@ private fun ProjectTree(w:Workspace,drag:TabDrag,list:LazyListState,tree:Tree<En
             ProjectPrompt(w,file,action,{prompt=null}) { target ->
                 val opened=treeState.openNodes.filterIsInstance<File>()
                 treeState.openNodes=when(action) {
-                    ProjectAction.Rename -> opened.map { if(it.under(file)) it.rebased(file,checkNotNull(target)) else it }.toSet()
                     ProjectAction.Delete -> opened.filterNot { it.under(file) }.toSet()
                     else -> {
                         rootOpen=true
@@ -227,6 +271,54 @@ private fun ProjectTree(w:Workspace,drag:TabDrag,list:LazyListState,tree:Tree<En
     }
 }
 
+private fun Exception.projectMessage()=when(this) {
+    is java.nio.file.FileAlreadyExistsException -> "A file or folder with that name already exists."
+    is java.nio.file.AccessDeniedException -> "Access denied. The item may be in use."
+    else -> message ?: "The operation failed."
+}
+
+@Composable
+private fun ProjectNameField(w:Workspace,file:File,finish:(File?)->Unit) {
+    val focus=remember { FocusRequester() }
+    var input by remember(file) {
+        val name=file.name
+        val end=if(file.isDirectory) name.length else name.lastIndexOf('.').takeIf { it>0 } ?: name.length
+        mutableStateOf(TextFieldValue(name,TextRange(0,end)))
+    }
+    var error by remember(file) { mutableStateOf("") }
+    var focused by remember { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth()) {
+        TextField(value=input,onValueChange={input=it;error=""},
+            modifier=Modifier.fillMaxWidth().height(25.dp).testTag("project-rename")
+                .focusRequester(focus).onFocusChanged {
+                    if(focused && !it.hasFocus) finish(null)
+                    focused=it.hasFocus
+                    w.editingProjectName=focused
+                }.onPreviewKeyEvent { event ->
+                    if(event.type!=KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                    when(event.key) {
+                        Key.Escape -> { finish(null);true }
+                        Key.Enter,Key.NumPadEnter -> {
+                            if(input.composition!=null) return@onPreviewKeyEvent false
+                            try { finish(w.renameProjectItem(file,input.text)) }
+                            catch(e:Exception) { error=e.projectMessage() }
+                            true
+                        }
+                        else -> false
+                    }
+                })
+        if(error.isNotBlank()) Text(error,modifier=Modifier.fillMaxWidth().background(palette.toolWindow).padding(4.dp),color=palette.red)
+    }
+    LaunchedEffect(file) {
+        // Let Jewel restore focus after dismissing the context menu.
+        withFrameNanos { }
+        focus.requestFocus()
+    }
+    DisposableEffect(file) {
+        onDispose { w.editingProjectName=false }
+    }
+}
+
 private object PromptPosition:PopupPositionProvider {
     override fun calculatePosition(anchorBounds:IntRect,windowSize:IntSize,layoutDirection:LayoutDirection,
                                    popupContentSize:IntSize)=Alignment.Center.align(popupContentSize,windowSize,layoutDirection)
@@ -235,13 +327,8 @@ private object PromptPosition:PopupPositionProvider {
 @Composable
 private fun ProjectPrompt(w:Workspace,file:File,action:ProjectAction,close:()->Unit,done:(File?)->Unit) {
     val deleting=action==ProjectAction.Delete
-    val rename=action==ProjectAction.Rename
     val focus=remember { FocusRequester() }
-    var input by remember {
-        val name=if(rename) file.name else ""
-        val end=if(file.isDirectory) name.length else name.lastIndexOf('.').takeIf { it>0 } ?: name.length
-        mutableStateOf(TextFieldValue(name,TextRange(0,end)))
-    }
+    var input by remember { mutableStateOf(TextFieldValue()) }
     var error by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     fun submit() {
@@ -251,17 +338,12 @@ private fun ProjectPrompt(w:Workspace,file:File,action:ProjectAction,close:()->U
             try {
                 val result=when(action) {
                     ProjectAction.Delete -> { w.trashProjectItem(file);null }
-                    ProjectAction.Rename -> w.renameProjectItem(file,input.text)
                     else -> w.createProjectItem(file,input.text,action==ProjectAction.NewFolder)
                 }
                 done(result)
             } catch(e:Exception) {
                 busy=false
-                error=when(e) {
-                    is java.nio.file.FileAlreadyExistsException -> "A file or folder with that name already exists."
-                    is java.nio.file.AccessDeniedException -> "Access denied. The item may be in use."
-                    else -> e.message ?: "The operation failed."
-                }
+                error=e.projectMessage()
                 if(!deleting) focus.requestFocus()
             }
         }
@@ -284,8 +366,7 @@ private fun ProjectPrompt(w:Workspace,file:File,action:ProjectAction,close:()->U
                     if(w.tabs.any { it.dirty && it.path?.under(file)==true })
                         Text("Unsaved changes will stay open as drafts.",color=palette.muted)
                 } else {
-                    val parent=if(rename) file.parentFile else file
-                    Txt(parent.relativeTo(w.dir).path.ifEmpty { w.dir.name },c=palette.muted)
+                    Txt(file.relativeTo(w.dir).path.ifEmpty { w.dir.name },c=palette.muted)
                     TextField(value=input,onValueChange={input=it;error=""},
                         modifier=Modifier.fillMaxWidth().focusRequester(focus).testTag("project-name"))
                 }
@@ -294,7 +375,7 @@ private fun ProjectPrompt(w:Workspace,file:File,action:ProjectAction,close:()->U
                     OutlinedButton(onClick=close,enabled=!busy,modifier=Modifier.testTag("project-cancel")) { Text("Cancel") }
                     DefaultButton(onClick=::submit,enabled=!busy && (deleting || input.text.isNotBlank()),
                         modifier=Modifier.testTag("project-submit")) {
-                        Text(if(deleting) "Move to Recycle Bin" else if(rename) "Rename" else "Create")
+                        Text(if(deleting) "Move to Recycle Bin" else "Create")
                     }
                 }
             }

@@ -65,7 +65,7 @@ private fun RowScope.ShellTabs(tabs:TerminalTabs,tab:TerminalSession,drag:TabDra
                     else -> p.muted
                 },CircleShape))
                 Txt(item.title,c=if(focused)p.accent else p.fg)
-                Tool(Glyph.Close,"Close "+item.title,dim=Ui.closeButton,color=p.muted,hoverColor=p.accent) { tabs.close(item) }
+                TabCloseButton("Close "+item.title) { tabs.close(item) }
                 drag.TerminalMenu(item)
             }
         }

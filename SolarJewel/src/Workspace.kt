@@ -490,6 +490,7 @@ class Workspace(project: File,val data: File,val scope: CoroutineScope,val paren
     var taskPanel by mutableStateOf(false)
     var lastTask by mutableStateOf("")
     var foundCount by mutableStateOf(0)
+    internal var editingProjectName=false
     var projectFocus by mutableStateOf(0)
     var projectQuery by mutableStateOf("")
     var finder by mutableStateOf(false)

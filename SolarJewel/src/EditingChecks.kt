@@ -3,6 +3,7 @@ package solar
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import java.io.File
+import java.nio.file.Files
 import javax.swing.JOptionPane
 import kotlinx.coroutines.*
 
@@ -47,8 +48,38 @@ private fun verifyPairs() {
     println("PASS  Bracket and quote pairs, reversed selection, escapes, undo, comments and paste")
 }
 
+private suspend fun verifyProjectFiles(root:File)=coroutineScope {
+    root.mkdirs()
+    val app=Workspace(root,root,this)
+    try {
+        val folder=app.createProjectItem(root,"src",true)
+        val file=app.createProjectItem(folder,"sample.lm",false)
+        val dirty=checkNotNull(app.doc)
+        dirty.replace("outln 42;")
+        dirty.bookmarks.add(0)
+        val other=app.createProjectItem(folder,"other.lm",false)
+        val clean=checkNotNull(app.doc)
+        check(runCatching { app.renameProjectItem(file,other.name) }.isFailure)
+        check(runCatching { app.renameProjectItem(file,"../outside.lm") }.isFailure)
+        check(runCatching { app.renameProjectItem(root,"outside") }.isFailure)
+        val renamed=app.renameProjectItem(file,"Sample.lm")
+        check(renamed.name in folder.list().orEmpty() && dirty.name=="Sample.lm")
+        val src=app.renameProjectItem(folder,"new src")
+        check(dirty.path==src.resolve("Sample.lm") && clean.path==src.resolve(other.name))
+        check(dirty.dirty && dirty.bookmarks.single()==0 && dirty.text=="outln 42;")
+        check(runCatching { app.trashProjectItem(src) { false } }.isFailure)
+        check(src.isDirectory && app.tabs.size==2)
+        app.trashProjectItem(src) { Files.move(it.toPath(),root.resolve("mock bin").toPath());true }
+        check(app.tabs.single()===dirty && dirty.path==null && dirty.dirty)
+        check(dirty.text=="outln 42;" && dirty.name=="Sample.lm")
+        check(!src.exists() && app.panes.owner(clean)==null)
+        println("PASS  Project rename, overwrite protection, draft preservation and trash failure")
+    } finally { app.dispose() }
+}
+
 internal suspend fun verifyEditing(root:File)=coroutineScope {
     verifyPairs()
+    verifyProjectFiles(root.resolve("project operations"))
     root.mkdirs()
     val app=Workspace(root,root,this)
     val f=root.resolve("main.lm").apply { writeText("outln 1;") }

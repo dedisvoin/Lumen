@@ -162,6 +162,11 @@ fun main(args:Array<String>) {
                             val image=layer?.toImageBitmap()?.toAwtImage() ?: return
                             javax.imageio.ImageIO.write(image,"png",home.resolve("build_input/jewel-"+name+".png"))
                         }
+                        if(System.getenv("SOLAR_TEST_PROJECT")=="1") {
+                            verifyProjectMenu(window,w,temp!!,::capture)
+                            exitApplication()
+                            return@LaunchedEffect
+                        }
                         if(System.getenv("SOLAR_TEST_SETTINGS")=="1") {
                             delay(650)
                             verifySettingsUI(window,w,::capture)
@@ -182,6 +187,11 @@ fun main(args:Array<String>) {
                         }
                         if(System.getenv("SOLAR_TEST_DIVIDER")=="1") {
                             verifyProjectDivider(window,w)
+                            exitApplication()
+                            return@LaunchedEffect
+                        }
+                        if(System.getenv("SOLAR_TEST_ZOOM")=="anchor") {
+                            verifyLineNumbers(window,w,temp!!)
                             exitApplication()
                             return@LaunchedEffect
                         }
@@ -295,6 +305,7 @@ fun main(args:Array<String>) {
                         capture("spec")
                         verifyCommentColors(w,temp,::capture)
                         verifyLineNumbers(window,w,temp)
+                        verifyProjectMenu(window,w,temp,::capture)
                         println("PASS  Jewel window, editing, CodeSnap, C++ preview, settings, diagnostics, tasks, split and file finder")
                     } catch(t:Throwable) {
                         smokeFailure=t

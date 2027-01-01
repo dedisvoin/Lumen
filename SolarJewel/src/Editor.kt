@@ -65,6 +65,66 @@ private fun Modifier.zoomViewport(zoom:Float,frozen:IntSize,wrapWidth:Int) = lay
     }
 }
 
+// Keep a text position, rather than a pixel count, across changes of line height
+// and soft wrapping. Reuse the same offset throughout a zoom gesture to avoid drift.
+private class TopLineAnchor {
+    private var previous:TextLayoutResult?=null
+    private var scale=1f
+    private var offset=0
+    private var fraction=0f
+    private var anchoredY=-1
+    private var extra=0
+    var viewportHeight=0
+    var pendingY:Int?=null
+
+    fun contentHeight(result:TextLayoutResult?,zoom:Float,scroll:ScrollState,height:Int):Int {
+        val old=previous
+        val resized=zoom!=scale
+        scale=zoom
+        previous=result
+        if(old==null || result==null || old.layoutInput.text.text!=result.layoutInput.text.text) {
+            anchoredY=-1
+            extra=0
+        } else if(resized || old.layoutInput.style.fontSize!=result.layoutInput.style.fontSize ||
+            old.layoutInput.style.lineHeight!=result.layoutInput.style.lineHeight ||
+            old.layoutInput.constraints.maxWidth!=result.layoutInput.constraints.maxWidth) {
+            val y=scroll.value
+            if(y!=anchoredY) {
+                val line=old.getLineForVerticalPosition(y.toFloat())
+                offset=old.getLineStart(line)
+                val top=old.getLineTop(line)
+                fraction=((y-top)/(old.getLineBottom(line)-top).coerceAtLeast(1f)).coerceIn(0f,1f)
+            }
+            val line=result.getLineForOffset(offset)
+            val top=result.getLineTop(line)
+            val bottom=result.getLineBottom(line)
+            anchoredY=(top+fraction*(bottom-top)).roundToInt()
+                .coerceIn(kotlin.math.ceil(top).toInt(),kotlin.math.ceil(bottom).toInt()-1)
+            pendingY=anchoredY
+            // At EOF the newly visible space belongs below the last line.
+            extra=(anchoredY+viewportHeight-height).coerceAtLeast(0)
+        }
+        return height+extra
+    }
+}
+
+// Compute the new scroll range before verticalScroll clamps its value, then
+// correct the offset after measurement and before the first frame is placed.
+private fun Modifier.anchoredScroll(y:ScrollState,anchor:TopLineAnchor,zoom:Float,
+                                    textLayout:()->TextLayoutResult?)=layout { measurable,constraints ->
+    anchor.viewportHeight=constraints.maxHeight
+    val child=measurable.measure(constraints)
+    anchor.pendingY?.let { target ->
+        anchor.pendingY=null
+        if(target!=y.value) y.dispatchRawDelta((target-y.value).toFloat())
+    }
+    layout(child.width,child.height) { child.place(0,0) }
+}.verticalScroll(y).layout { measurable,constraints ->
+    val child=measurable.measure(constraints)
+    val height=anchor.contentHeight(textLayout(),zoom,y,child.height)
+    layout(child.width,height) { child.place(0,0) }
+}
+
 // Intercept Ctrl+wheel before the nested vertical and horizontal scroll handlers.
 fun Modifier.codeZoom(opts:Options,local:MutableIntState?=null)=onPointerEvent(PointerEventType.Scroll,PointerEventPass.Initial) { event ->
     if(!opts.wheelZoom || !event.keyboardModifiers.isCtrlPressed) return@onPointerEvent
@@ -267,8 +327,7 @@ internal class EditorViewState {
     val localSize=view.fontSize(opts)
     val targetSize=if(opts.zoomAll) opts.size else localSize.intValue
     var layout by remember { mutableStateOf<TextLayoutResult?>(null) }
-    var reflowAnchor by remember(d.revision,d.reveal,opts.wrap,d.collapsed) { mutableStateOf<Int?>(null) }
-    fun firstVisibleOffset()=layout?.let { it.getLineStart(it.getLineForVerticalPosition(y.value.toFloat())) }
+    val topLine=remember(d.revision,d.reveal,opts.wrap,d.collapsed) { TopLineAnchor() }
     val size=when {
         !large -> targetSize
         !opts.wrap -> opts.baseSize
@@ -278,7 +337,6 @@ internal class EditorViewState {
             LaunchedEffect(targetSize) {
                 if(measuredSize==targetSize) return@LaunchedEffect
                 delay(180)
-                reflowAnchor=firstVisibleOffset()
                 measuredSize=targetSize
             }
             measuredSize
@@ -422,13 +480,6 @@ internal class EditorViewState {
             if(target!=y.value) y.scrollTo(target)
             return@LaunchedEffect
         }
-        reflowAnchor?.let { offset ->
-            if(result.layoutInput.style.fontSize!=size.sp) return@LaunchedEffect
-            reflowAnchor=null
-            val line=result.getLineForOffset(offset.coerceAtMost(result.layoutInput.text.length))
-            y.scrollTo(result.getLineTop(line).roundToInt())
-            return@LaunchedEffect
-        }
         if(view.lastNavigation==navigation) return@LaunchedEffect
         view.lastNavigation=navigation
         val r=result.getCursorRect(display.originalToTransformed(caretOffset))
@@ -498,10 +549,7 @@ internal class EditorViewState {
                         LaunchedEffect(d.revision,d.reveal,d.collapsed) {
                             snapshotFlow { available }.collectLatest { width ->
                                 if(width<=0 || width==wrapWidth) return@collectLatest
-                                if(wrapWidth>0) {
-                                    delay(120)
-                                    reflowAnchor=firstVisibleOffset()
-                                }
+                                if(wrapWidth>0) delay(120)
                                 wrapWidth=width
                             }
                         }
@@ -511,7 +559,7 @@ internal class EditorViewState {
                     val scale=if(large || opts.wrap) Modifier.zoomViewport(zoom,frozen,wrapWidth) else Modifier
                     val codeScroll=if(opts.wrap) Modifier.fillMaxWidth() else Modifier.horizontalScroll(x)
                     CodeViewport(Modifier.fillMaxSize().then(resize).then(scale).onSizeChanged { viewport=it }
-                        .verticalScroll(y).then(codeScroll)) {
+                        .anchoredScroll(y,topLine,zoom) { layout }.then(codeScroll)) {
                         BasicTextField(value=d.value,onValueChange=d::onEditorInput,
                             textStyle=if(viewportColors) style.copy(color=Color.Transparent) else style,
                             visualTransformation=display.transformation,
@@ -605,21 +653,6 @@ internal class EditorViewState {
                                                 i+=step
                                                 depth++
                                             }
-                                        }
-                                        val from=result.getLineStart(first)
-                                        val end=result.getLineEnd(last)
-                                        val spans=display.inlineSpans
-                                        val spanIndex=spans.binarySearchBy(from) { it.last }
-                                        var nextSpan=if(spanIndex<0) -spanIndex-1 else spanIndex
-                                        while(nextSpan<spans.size) {
-                                            val span=spans[nextSpan++]
-                                            if(span.first>=end) break
-                                            val a=result.getBoundingBox(span.first)
-                                            val b=result.getBoundingBox(span.last)
-                                            if(b.right<=a.left || b.top!=a.top) continue
-                                            drawRoundRect(p.inlineHint,Offset(a.left,a.top+2.dp.toPx()),
-                                                androidx.compose.ui.geometry.Size(b.right-a.left,(a.height-4.dp.toPx()).coerceAtLeast(1f)),
-                                                androidx.compose.ui.geometry.CornerRadius(4.dp.toPx()))
                                         }
                                         if(viewportColors) {
                                             if(!d.value.selection.collapsed) drawContent()
